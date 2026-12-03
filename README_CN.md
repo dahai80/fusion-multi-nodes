@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.14
+version: 0.20.15
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,16 +23,26 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.14-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.15-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1584%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1586%20passed-brightgreen" alt="Tests">
 </p>
 
-> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.14。
+> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.15。
 
 ---
+
+> **🔧 v0.20.15（2026-12-03）— 已审批节点重注册修复（#133）**
+>
+> v0.20.14 #128 的实机后续：节点首次注册成功即被授予 WORKER 角色，但该角色
+> 缺 `NODE_REGISTER` 权限 — 注册路由在角色已存在时会重查路径权限，导致 agent
+> 每次重启都陷入 `403` 重试循环、节点永久离线。现 `NODE_REGISTER` 已归入
+> WORKER 权限集（注册是节点生命周期重宣告，非提权路径；cluster-token 鉴权
+> 不变）。agent 注册被拒时记录 status + 响应体（此前 403 循环在 agent 日志
+> 完全不可见）。1586 项测试通过，ruff 无告警。详见
+> [CHANGELOG](docs/CHANGELOG.md)。
 
 > **🔧 v0.20.14（2026-12-03）— 双机开箱体验修复（#125-#130）**
 >
@@ -45,7 +55,7 @@ source_of_truth:
 > `ModuleNotFoundError`（#129）；fusion-mlx 默认端口全仓对齐 **11434**
 > （原 11432 是 fusion-gateway 端口），旧配置自动迁移，另增 token/配置来源
 > 日志便于排障（#130）；`start.sh` 兼容 `FUSION_MULTINODE_ROLE`（旧 `ROLE`
-> 仍可用，#127）。1584 测试全过，ruff 干净。详见
+> 仍可用，#127）。1586 测试全过，ruff 干净。详见
 > [CHANGELOG](docs/CHANGELOG.md)。
 
 > **🛰️ v0.20.0（2026-10-24）— 集群侧共享会话存储 + sandbox 运行委派，支撑 agent-studio 跨节点 resume（#84）**
@@ -65,7 +75,7 @@ source_of_truth:
 > - E2E 验证：节点 A checkpoint 的会话在节点 B 水化、委派运行只在指定节点执行、B 侧更新 A 侧可读。
 >   100% 局域网/离线 — 无云、无新依赖。
 >
-> 1584 项测试通过，ruff 无告警。详见 [CHANGELOG](docs/CHANGELOG.md)。
+> 1586 项测试通过，ruff 无告警。详见 [CHANGELOG](docs/CHANGELOG.md)。
 
 ---
 

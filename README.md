@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.14
+version: 0.20.15
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,11 +23,11 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.14-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.15-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1584%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1586%20passed-brightgreen" alt="Tests">
 </p>
 
 ---
@@ -46,6 +46,17 @@ source_of_truth:
 > plus token/config provenance logging for faster diagnosis (#130); `start.sh`
 > accepts `FUSION_MULTINODE_ROLE` (legacy `ROLE` still works, #127).
 > 1584 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
+
+> **🔧 v0.20.15 (2026-12-03) — Approved node re-register fix (#133)**
+>
+> Live cluster follow-up to #128: a node that registered once got the WORKER
+> role assigned, but that role lacked `NODE_REGISTER` — the register route
+> re-checks path access once a role exists, so every agent restart hit an
+> endless `403` retry loop and stayed offline. `NODE_REGISTER` now belongs to
+> the WORKER permission set (registration is the lifecycle re-announce, not a
+> privilege escalation; cluster-token auth unchanged). Agent register
+> rejections now log status + response body (a 403 loop was previously
+> invisible). 1586 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
 
 > **🛰️ v0.20.0 (2026-10-24) — Shared session store + sandbox run delegation for agent-studio cross-node resume (#84)**
 >
