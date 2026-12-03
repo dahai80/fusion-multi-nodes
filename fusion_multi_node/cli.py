@@ -18,7 +18,7 @@ from . import __app_name__, __version__
 from .agent import NodeAgent
 from .config import ClusterConfig
 from .distributed_mlx import CavemanManager, KVSharingManager
-from .master import ClusterMaster, ClusterTask, NodeStatus, ParallelMode, TaskStatus
+from .master import ClusterMaster, ClusterTask, ParallelMode, TaskStatus
 from .observability import ClusterObservability
 from .utils import NetworkTopologyDetector, setup_logger
 
@@ -65,8 +65,11 @@ def list_nodes(online: bool):
 
 
 async def _async_list_nodes(online_only: bool):
-    master = _get_master()
-    nodes = await master.get_online_nodes() if online_only else await master.snapshot_nodes()
+    #126: 原用 _get_master() 本地实例 — agent/远程机上恒空集群。改走 Master HTTP API (带 Bearer)。
+    data = await _master_http("GET", "/api/nodes")
+    nodes = data.get("nodes", [])
+    if online_only:
+        nodes = [n for n in nodes if n.get("status") == "online"]
 
     if not nodes:
         click.echo("暂无节点")
@@ -77,56 +80,64 @@ async def _async_list_nodes(online_only: bool):
     click.echo("-" * 90)
 
     for n in nodes:
+        status = n.get("status", "unknown")
         status_icon = {
-            NodeStatus.ONLINE: "🟢",
-            NodeStatus.OFFLINE: "🔴",
-            NodeStatus.BUSY: "🟡",
-            NodeStatus.ERROR: "⛔",
-        }.get(n.status, "⚪")
-        mem_str = f"{n.available_memory_gb:.1f}/{n.total_memory_gb:.1f}"
-        load_str = f"{n.active_tasks}/{n.max_tasks}"
+            "online": "🟢",
+            "offline": "🔴",
+            "busy": "🟡",
+            "error": "⛔",
+        }.get(status, "⚪")
+        mem_str = f"{n.get('available_memory_gb', 0.0):.1f}/{n.get('total_memory_gb', 0.0):.1f}"
+        load_str = f"{n.get('active_tasks', 0)}/{n.get('max_tasks', 0)}"
+        if n.get("draining"):
+            status = f"{status} (draining)"
         click.echo(
-            f"{n.node_id:<20} {n.hostname:<20} {n.ip_address:<16} "
-            f"{status_icon} {n.status.value:<8} {mem_str:<12} {load_str:<8}"
+            f"{n.get('node_id', ''):<20} {n.get('hostname', ''):<20} {n.get('ip_address', ''):<16} "
+            f"{status_icon} {status:<8} {mem_str:<12} {load_str:<8}"
         )
 
     click.echo()
-    click.echo(f"总计: {len(nodes)} 节点")
+    click.echo(f"总计: {len(nodes)} 节点 (在线 {data.get('online', '?')})")
 
 
 # 查看节点详细信息。
 @node.command("info", help="查看节点详细信息。")
 @click.argument("node_id")
 def node_info(node_id: str):
-    master = _get_master()
-    node = master.nodes.get(node_id)
+    asyncio.run(_async_node_info(node_id))
+
+
+async def _async_node_info(node_id: str):
+    #126: 原读本地 _get_master().nodes — 改走 Master HTTP API。
+    data = await _master_http("GET", "/api/nodes")
+    node = next((n for n in data.get("nodes", []) if n.get("node_id") == node_id), None)
     if not node:
         click.echo(f"节点不存在: {node_id}")
         return
 
     click.echo()
     click.echo(f"节点信息: {node_id}")
-    click.echo(f"  主机名:      {node.hostname}")
-    click.echo(f"  IP:          {node.ip_address}:{node.port}")
-    click.echo(f"  架构:        {node.arch}")
-    click.echo(f"  MLX 版本:    {node.mlx_version or '未知'}")
-    click.echo(f"  GPU 核心:    {node.gpu_cores}")
-    click.echo(f"  CPU 核心:    {node.cpu_cores}")
-    click.echo(f"  总内存:      {node.total_memory_gb:.1f} GB")
-    click.echo(f"  可用内存:    {node.available_memory_gb:.1f} GB")
-    click.echo(f"  状态:        {node.status.value}")
-    click.echo(f"  活跃任务:    {node.active_tasks}/{node.max_tasks}")
-    click.echo(f"  网络延迟:    {node.network_rtt_ms:.1f} ms")
-    click.echo(f"  标签:        {', '.join(node.tags) if node.tags else '无'}")
+    click.echo(f"  主机名:      {node.get('hostname', '')}")
+    click.echo(f"  IP:          {node.get('ip_address', '')}:{node.get('port', '')}")
+    click.echo(f"  设备型号:    {node.get('device_model') or '未知'}")
+    click.echo(f"  角色:        {node.get('role', 'worker')}")
+    click.echo(f"  GPU 核心:    {node.get('gpu_cores', 0)}")
+    click.echo(f"  CPU 核心:    {node.get('cpu_cores', 0)}")
+    click.echo(f"  总内存:      {node.get('total_memory_gb', 0.0):.1f} GB")
+    click.echo(f"  可用内存:    {node.get('available_memory_gb', 0.0):.1f} GB")
+    click.echo(f"  状态:        {node.get('status', '')}")
+    click.echo(f"  活跃任务:    {node.get('active_tasks', 0)}/{node.get('max_tasks', 0)}")
+    click.echo(f"  调度分:      {node.get('score', 0.0):.3f}")
+    click.echo(f"  驱动:        {', '.join(node.get('drivers', [])) or '无'}")
 
 
 # 启动节点服务。
 @node.command("start")
 @click.option("--role", type=click.Choice(["master", "agent"]), required=True, help="节点角色")
-@click.option("--host", default="127.0.0.1", help="监听地址")
+@click.option("--host", default=None, help="监听地址 (缺省读 config.json)")
 @click.option("--port", default=0, help="监听端口 (0=默认)")
-@click.option("--master-host", default="localhost", help="Master 地址 (agent)")
-@click.option("--master-port", default=11452, help="Master 端口 (agent)")
+@click.option("--master-host", default=None, help="Master 地址 (agent, 缺省读 config.json)")
+@click.option("--master-port", default=None, type=int, help="Master 端口 (agent, 缺省读 config.json)")
 @click.option(
     "--transport",
     type=click.Choice(["http", "fmp"]),
@@ -137,10 +148,10 @@ def node_info(node_id: str):
 @click.option("--auto-discover", is_flag=True, help="Agent 自动发现 Master")
 def node_start(
     role: str,
-    host: str,
+    host: str | None,
     port: int,
-    master_host: str,
-    master_port: int,
+    master_host: str | None,
+    master_port: int | None,
     transport: str,
     no_mdns: bool,
     auto_discover: bool,
@@ -161,10 +172,10 @@ def node_start(
 
 async def _async_node_start(
     role: str,
-    host: str,
+    host: str | None,
     port: int,
-    master_host: str,
-    master_port: int,
+    master_host: str | None,
+    master_port: int | None,
     transport: str,
     no_mdns: bool,
     auto_discover: bool,
@@ -174,6 +185,7 @@ async def _async_node_start(
     click.echo(f"🚀 启动 {role} 节点 (transport={transport})")
 
     if role == "master":
+        host = host or "127.0.0.1"
         actual_port = port or 11452
         _master = ClusterMaster(host=host, port=actual_port)
         with_mdns = not no_mdns
@@ -214,15 +226,18 @@ async def _async_node_start(
             f"✅ Master 已启动: {host}:{actual_port} (mDNS={'ON' if with_mdns else 'OFF'}, transport={transport})"
         )
     else:
-        from .agent import AgentConfig
-
-        actual_port = port or 11458
-        config = AgentConfig(
-            master_host=master_host,
-            master_port=master_port,
-            agent_host=host,
-            agent_port=actual_port,
-        )
+        #125: agent 分支原先裸构造 AgentConfig — config.json (mlx 鉴权/node_id/心跳间隔等) 全被绕过。
+        # 现在 config.json 为基线, CLI 显式 flag 覆盖 (flag 缺省 None = 未传)。
+        cfg = _get_config()
+        config = cfg.to_node_agent_config()
+        if host:
+            config.agent_host = host
+        if port:
+            config.agent_port = port
+        if master_host:
+            config.master_host = master_host
+        if master_port:
+            config.master_port = master_port
         _agent = NodeAgent(config)
         await _agent.start(with_server=True, auto_discover=auto_discover)
 
@@ -398,8 +413,8 @@ def cluster_status():
 
 
 async def _async_cluster_status():
-    master = _get_master()
-    stats = await master.get_stats()
+    #126: 原用 _get_master() 本地实例 — agent/远程机上恒空集群。改走 Master HTTP API。
+    stats = await _master_http("GET", "/api/cluster/stats")
 
     click.echo()
     click.echo("📊 集群状态")

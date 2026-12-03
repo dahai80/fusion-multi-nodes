@@ -1,12 +1,12 @@
 #!/bin/bash
 # fusion-multi-node lifecycle manager (start|stop|restart|status)
-# 默认启动集群 Master (127.0.0.1:11452)；ROLE=agent 启动 Worker Agent (11458)。
+# 默认启动集群 Master (127.0.0.1:11452)；FUSION_MULTINODE_ROLE=agent 启动 Worker Agent (11458)。
 # Port 11452 对齐 fusion-studio multiNodePort；11458 为 Node Agent 端口。
 # Callers: fusion-studio UpstreamServiceManager (manual start; optional service).
 # Affected API: start.sh start|stop|restart|status; status exits 0 if running, 1 if not.
 # Data schemas: PID file .fusion-multi-node.{master,agent}.pid; logs/{stdout,stderr}_{master,agent}.log。
 # Env:
-#   ROLE (master|agent, default master)
+#   FUSION_MULTINODE_ROLE (master|agent, default master; legacy ROLE also accepted)
 #   FUSION_MULTINODE_HOST / FUSION_MULTINODE_PORT (master)
 #   FUSION_AGENT_HOST / FUSION_AGENT_PORT (agent, default 127.0.0.1/11458)
 #   FUSION_MASTER_HOST / FUSION_MASTER_PORT (agent 回连 master, default 127.0.0.1/11452)
@@ -19,7 +19,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 VENV="${SCRIPT_DIR}/.venv"
-ROLE="${FUSION_MULTINODE_ROLE:-master}"
+#127: code reads FUSION_MULTINODE_ROLE; bare ROLE kept as legacy fallback (docs once claimed ROLE).
+ROLE="${FUSION_MULTINODE_ROLE:-${ROLE:-master}}"
 HOST="${FUSION_MULTINODE_HOST:-127.0.0.1}"
 PORT="${FUSION_MULTINODE_PORT:-11452}"
 # Agent 角色 env

@@ -10,10 +10,18 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+#129: fastapi/pydantic 仅声明于可选 [web] extra — 裸 core 安装直接启动 agent 时给可操作报错,
+# 不再裸 ModuleNotFoundError (CLAUDE.md: servers lazy-import web deps)。
+try:
+    from fastapi import FastAPI, HTTPException, Request
+    from pydantic import BaseModel
+    from starlette.responses import StreamingResponse
+except ImportError as _e:
+    raise RuntimeError(
+        "AgentServer requires the [web] extra (fastapi/pydantic/starlette). "
+        "Install with: pip install -e '.[web]'"
+    ) from _e
 from fusion_core.config import client_key
-from pydantic import BaseModel
-from starlette.responses import StreamingResponse
 
 from fusion_multi_node.agent import NodeAgent
 from fusion_multi_node.distributed_mlx import KVSharingManager
@@ -763,7 +771,13 @@ class AgentServer:
             return {"status": "ok", "epoch": self._rule_epoch}
 
     async def start(self, host: str = "127.0.0.1", port: int = 11458, ssl_context=None) -> None:
-        import uvicorn
+        try:
+            import uvicorn
+        except ImportError as e:
+            #129: uvicorn 属可选 [web] extra — 裸 core 安装给可操作报错。
+            raise RuntimeError(
+                "AgentServer.start requires uvicorn ([web] extra). Install with: pip install -e '.[web]'"
+            ) from e
 
         self._host = host
         # P1-9: 启动恢复本地 KV 缓存 (审计 §6.3) — 落盘文件存在则读回预热。

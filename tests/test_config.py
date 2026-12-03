@@ -3,6 +3,7 @@
 # 测试 ClusterConfig 的所有方法。
 # 用户指令：要求测试覆盖率90%+。
 
+import json
 import os
 import tempfile
 
@@ -90,6 +91,33 @@ class TestClusterConfigToNodeAgentConfig:
         agent_config = config.to_node_agent_config()
         assert agent_config is not None
         assert hasattr(agent_config, "master_host") or isinstance(agent_config, dict)
+
+    def test_node_id_default_empty(self):
+        #125: node.node_id 默认空 — agent 启动时随机生成, 不跨重启固定。
+        config = ClusterConfig()
+        agent_config = config.to_node_agent_config()
+        assert agent_config.node_id == ""
+
+    def test_node_id_mapping(self, tmp_path):
+        #125: config.json node.node_id 映射到 AgentConfig — agent 分支不再绕过配置。
+        path = str(tmp_path / "config.json")
+        config = ClusterConfig(config_path=path)
+        config.set("node.node_id", "fixed-node-1")
+        config2 = ClusterConfig(config_path=path)
+        agent_config = config2.to_node_agent_config()
+        assert agent_config.node_id == "fixed-node-1"
+
+    def test_mlx_port_default_11434(self):
+        #130: fusion-mlx 实际默认端口 11434 (11432 是 fusion-gateway)。
+        config = ClusterConfig()
+        assert config.get("mlx.fusion_mlx_port") == 11434
+
+    def test_mlx_port_stale_11432_migrated(self, tmp_path):
+        #130: 旧配置 mlx.fusion_mlx_port=11432 自动迁移到 11434。
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps({"mlx": {"fusion_mlx_port": 11432}}))
+        config = ClusterConfig(config_path=str(path))
+        assert config.get("mlx.fusion_mlx_port") == 11434
 
 
 # ── E4: 配置类型/范围校验 + schema_version + 批量 set ──
