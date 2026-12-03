@@ -202,3 +202,18 @@ class TestConfigValidationE4:
         with open(path) as f:
             persisted = json.load(f)
         assert persisted["cluster"]["master_port"] == 11452
+
+
+class TestBindHost:
+    #137: master 绑定地址持久化 — start.sh 读 cluster.bind_host, 重启不再依赖 env 重导。
+
+    def test_default_empty(self):
+        config = ClusterConfig()
+        assert config.get("cluster.bind_host") == ""
+
+    def test_set_and_persist(self, tmp_path):
+        path = str(tmp_path / "config.json")
+        config = ClusterConfig(config_path=path)
+        config.set("cluster.bind_host", "0.0.0.0")
+        config2 = ClusterConfig(config_path=path)
+        assert config2.get("cluster.bind_host") == "0.0.0.0"

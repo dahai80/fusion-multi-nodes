@@ -21,7 +21,22 @@ cd "$SCRIPT_DIR"
 VENV="${SCRIPT_DIR}/.venv"
 #127: code reads FUSION_MULTINODE_ROLE; bare ROLE kept as legacy fallback (docs once claimed ROLE).
 ROLE="${FUSION_MULTINODE_ROLE:-${ROLE:-master}}"
-HOST="${FUSION_MULTINODE_HOST:-127.0.0.1}"
+#137: bind address precedence: env > config.json cluster.bind_host > 127.0.0.1.
+# Persisted in config so restarts (start.sh restart / supervisor-managed) no longer
+# depend on re-exporting FUSION_MULTINODE_HOST in every shell.
+read_bind_host() {
+    python3 - <<'PY' 2>/dev/null
+import json, os, pathlib
+p = pathlib.Path(os.path.expanduser("~/.fusion/multi-node/config.json"))
+try:
+    v = json.loads(p.read_text()).get("cluster", {}).get("bind_host", "")
+    print(v if isinstance(v, str) else "")
+except Exception:
+    pass
+PY
+}
+_CFG_BIND_HOST="$(read_bind_host)"
+HOST="${FUSION_MULTINODE_HOST:-${_CFG_BIND_HOST:-127.0.0.1}}"
 PORT="${FUSION_MULTINODE_PORT:-11452}"
 # Agent 角色 env
 AGENT_HOST="${FUSION_AGENT_HOST:-127.0.0.1}"
@@ -110,6 +125,10 @@ start() {
     ensure_venv
 
     if [[ "$ROLE" == "agent" ]]; then
+        #136: nohup mode does not survive operator-session recycle (group SIGKILL, zero trace).
+        if [[ ! -t 1 ]]; then
+            log_warn "nohup mode (stdout not a TTY): process dies silently on session recycle — long-running agent should be supervisor-managed (fusion-sv)."
+        fi
         log_info "starting multi-node agent on ${AGENT_HOST}:${AGENT_PORT} (master ${MASTER_HOST}:${MASTER_PORT})..."
         # P1-16 (审计 §6.4): 应用日志走 RotatingFileHandler (10MB×5 有界) 落 ${LOG_DIR}/app_${ROLE}.log,
         # stdout 重定向 /dev/null (避免 nohup stdout.log 与文件 handler 重复无界增长); stderr 仍落盘捕获崩溃栈。
@@ -123,6 +142,15 @@ start() {
         echo "$pid" > "$PID_FILE"
         log_info "launched agent (PID ${pid}), waiting for health..."
     else
+        #137: loopback bind = LAN nodes get ECONNREFUSED while local health still passes — warn loudly.
+        if [[ "$HOST" == "127.0.0.1" || "$HOST" == "localhost" || "$HOST" == "::1" ]]; then
+            log_warn "master binds loopback ${HOST} — LAN nodes CANNOT connect (ECONNREFUSED)."
+            log_warn "Multi-machine cluster: set config cluster.bind_host=0.0.0.0 (fusion-multi-node config set cluster.bind_host 0.0.0.0) or export FUSION_MULTINODE_HOST=0.0.0.0."
+        fi
+        #136: nohup mode does not survive operator-session recycle (group SIGKILL, zero trace).
+        if [[ ! -f "$HOME/Library/LaunchAgents/com.dahai80.fusion-multi-node.plist" ]]; then
+            log_warn "nohup mode: process dies silently if this session is recycled — long-running master should use ./start.sh install-launchd (KeepAlive) or fusion-sv."
+        fi
         log_info "starting multi-node master on ${HOST}:${PORT}..."
         # P1-16 (审计 §6.4): 应用日志走 RotatingFileHandler (10MB×5 有界) 落 ${LOG_DIR}/app_${ROLE}.log,
         # stdout 重定向 /dev/null (避免 nohup stdout.log 与文件 handler 重复无界增长); stderr 仍落盘捕获崩溃栈。

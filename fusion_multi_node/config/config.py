@@ -73,6 +73,8 @@ _FIELD_VALIDATORS: dict[str, Any] = {
     "cluster.heartbeat_interval": _validate_positive_float,
     "cluster.report_interval": _validate_positive_float,
     "cluster.master_host": _validate_str,
+    #137: master 监听绑定地址 (空=127.0.0.1 回退; 0.0.0.0 = LAN 可连)。
+    "cluster.bind_host": _validate_str,
     "cluster.name": _validate_str,
     "parallel.pipeline_timeout": _validate_positive_float,
     "parallel.data_parallel_timeout": _validate_positive_float,
@@ -116,6 +118,9 @@ class ClusterConfig:
         "cluster": {
             "name": "fusion-cluster",
             "master_host": "127.0.0.1",
+            #137: master 监听绑定地址 — 空串 = 沿用 127.0.0.1; 多机部署设 0.0.0.0,
+            # start.sh 读此键, 重启/supervisor 托管不再依赖每次导 FUSION_MULTINODE_HOST。
+            "bind_host": "",
             "master_port": 11452,
             "discovery_port": 11450,
             "agent_port": 11458,

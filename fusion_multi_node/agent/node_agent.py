@@ -374,6 +374,8 @@ class NodeAgent:
         self._hardware_task: asyncio.Task | None = None
         #128: 注册重试任务 (首次注册失败时启动, 指数退避直到成功/停机)。
         self._registration_task: asyncio.Task | None = None
+        #138: 心跳连续失败计数 — 首次失败 WARNING, 恢复 INFO, 稳态失败 DEBUG (防日志风暴)。
+        self._hb_fail_streak = 0
         self._http_client: httpx.AsyncClient | None = None
         # R1: 准静态硬件信息缓存 (设备型号/GPU核数/MLX版本/IP 等)。启动时采集一次,
         # 心跳/硬件循环仅用 psutil 刷动态字段 (可用内存/CPU负载), 不再每 3s fork system_profiler。
@@ -665,6 +667,18 @@ class NodeAgent:
                 },
             )
             ok = resp.status_code == 200
+            #138: 心跳失败分级日志 — 首次失败 WARNING (节点将 flap offline, 必须可见),
+            # 连续失败降 DEBUG (防每 3s 刷屏); 恢复 (失败后首次成功) INFO。
+            if ok:
+                if self._hb_fail_streak > 0:
+                    logger.info(f"心跳恢复: 此前连续失败 {self._hb_fail_streak} 次, 已重新连上 Master")
+                self._hb_fail_streak = 0
+            else:
+                self._hb_fail_streak += 1
+                if self._hb_fail_streak == 1:
+                    logger.warning(f"心跳被 Master 拒绝: HTTP {resp.status_code} (连续失败 {self._hb_fail_streak})")
+                else:
+                    logger.debug(f"心跳被 Master 拒绝: HTTP {resp.status_code} (连续失败 {self._hb_fail_streak})")
 
             # R5: 同步五维负载到 LoadRouter (心跳路径, 无需单独定时器)
             # #64: 补 metal_util (VRAM_FIRST weight 0.2) + gpu_memory_*_gb (端点展示)。
@@ -686,7 +700,16 @@ class NodeAgent:
                 logger.debug(f"负载上报失败 (不影响心跳): {le}")
             return ok
         except Exception as e:
-            logger.debug(f"心跳发送失败: {e}")
+            #138: 首次连接失败 WARNING (含异常类型, 排查 ConnectError/errno);
+            # 连续失败降 DEBUG 防刷屏 — 节点 flap offline 不再无迹可寻。
+            self._hb_fail_streak += 1
+            if self._hb_fail_streak == 1:
+                logger.warning(
+                    f"心跳发送失败 (连续第 {self._hb_fail_streak} 次): {type(e).__name__}: {e} "
+                    f"(master={self.config.master_host}:{self.config.master_port})"
+                )
+            else:
+                logger.debug(f"心跳发送失败 (连续第 {self._hb_fail_streak} 次): {type(e).__name__}: {e}")
             return False
 
     # 向 Master 上报完整硬件信息。

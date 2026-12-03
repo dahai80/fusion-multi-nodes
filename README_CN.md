@@ -354,6 +354,14 @@ fusion-multi-node cluster status
 fusion-multi-node node list
 ```
 
+> **长期运行部署（#136）**：`start.sh start` 走 `nohup`，**扛不住** operator 会话回收
+> （进程组被 SIGKILL，应用日志零痕迹）。长期运行的 master 请用
+> `./start.sh install-launchd`（launchd KeepAlive）或交给 `fusion-supervisor`
+> （`fusion-sv`）托管。master 的 LAN 绑定地址持久化在 `config.json`
+> （`cluster.bind_host`，默认回环）— 多机集群设为 `0.0.0.0`，重启不再需要重新导出
+> `FUSION_MULTINODE_HOST`（#137）。可达性诊断用
+> `fusion-multi-node network doctor`。
+
 ### CLI 速查
 
 ```bash
