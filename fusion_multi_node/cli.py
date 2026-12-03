@@ -183,6 +183,12 @@ async def _async_node_start(
     global _master, _agent
 
     click.echo(f"🚀 启动 {role} 节点 (transport={transport})")
+    #136: 记录进程组/会话 id — 事后分辨 "operator 会话回收组杀" 与 "应用崩溃"
+    # (组杀无任何应用日志, 只有 pid 文件留死 pid; 崩溃必有 traceback/shutdown 日志)。
+    logger.info(
+        f"进程生命周期标识: pid={os.getpid()} pgid={os.getpgrp()} sid={os.getsid(0)} "
+        f"(无崩溃日志的进程消失 = 会话回收组杀, 长期运行应走 launchd/fusion-sv 托管)"
+    )
 
     if role == "master":
         host = host or "127.0.0.1"
@@ -791,6 +797,72 @@ async def _async_network_detect():
         click.echo(f"   推荐压缩策略: {detector.get_recommended_compression()}")
     if detector.is_thunderbolt_available():
         click.echo("⚡ Thunderbolt 高速链路可用，推荐 RDMA 传输")
+
+
+#137: master 跨机可达性自检 — loopback 通但本机 LAN IP 不通 = 绑定回环/防火墙问题。
+@network.command(
+    "doctor",
+    help="master 可达性自检: 分别经 loopback 与本机 LAN IP 连 master 端口, 区分绑定/防火墙问题。",
+)
+@click.option("--host", default=None, help="Master 地址 (缺省读 config cluster.master_host)")
+@click.option("--port", default=None, type=int, help="Master 端口 (缺省读 config cluster.master_port)")
+def network_doctor(host: str | None, port: int | None):
+    asyncio.run(_async_network_doctor(host, port))
+
+
+async def _async_network_doctor(host: str | None, port: int | None):
+    import socket
+
+    cfg = _get_config()
+    master_host = host or os.environ.get("FUSION_MULTINODE_HOST") or cfg.get("cluster.master_host", "127.0.0.1")
+    master_port = port or service_port("multinode", cfg.get("cluster.master_port", 11452))
+
+    click.echo()
+    click.echo("🩺 Master 可达性自检")
+    click.echo(f"  master: {master_host}:{master_port}")
+
+    # 本机 LAN IP — UDP connect 选路由 (无包发出, 只取源地址), 失败不致命。
+    lan_ip = ""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(2.0)
+        s.connect(("10.255.255.255", 1))
+        lan_ip = s.getsockname()[0]
+        s.close()
+    except Exception as e:
+        logger.debug(f"LAN IP 探测失败: {e}")
+    click.echo(f"  本机 LAN IP: {lan_ip or '未知'}")
+
+    loopback_ok = False
+    lan_ok = False
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", master_port), timeout=3.0)
+        writer.close()
+        loopback_ok = True
+        click.echo(f"  loopback 127.0.0.1:{master_port} → 可达")
+    except Exception as e:
+        click.echo(f"  loopback 127.0.0.1:{master_port} → 不可达 ({type(e).__name__})")
+    if lan_ip:
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(lan_ip, master_port), timeout=3.0)
+            writer.close()
+            lan_ok = True
+            click.echo(f"  LAN {lan_ip}:{master_port} → 可达")
+        except Exception as e:
+            click.echo(f"  LAN {lan_ip}:{master_port} → 不可达 ({type(e).__name__})")
+
+    click.echo()
+    if loopback_ok and lan_ok:
+        click.echo("✅ 两种路径均可达 — master 绑定与防火墙无阻断")
+    elif loopback_ok and lan_ip and not lan_ok:
+        click.echo("⚠️  loopback 可达但 LAN IP 不可达 — 远端节点将 ECONNREFUSED。排查:")
+        click.echo("  1. master 绑定: config cluster.bind_host 应为 0.0.0.0 (多机部署), 当前绑定回环只听本机")
+        click.echo("  2. macOS 应用防火墙按 python 解释器逐个放行 — 检查并放行当前解释器:")
+        click.echo("     sudo /usr/libexec/ApplicationFirewall/socketfilterfw --listapps")
+        click.echo("     sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add <python> && --unblockapp <python>")
+    elif not loopback_ok:
+        click.echo("⚠️  master 本机即不可达 — 服务未启动或端口不符 (./start.sh status)")
+
 
 
 # ── Caveman 压缩命令 ──

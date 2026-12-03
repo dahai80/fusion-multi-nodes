@@ -770,3 +770,65 @@ class TestWebExtraImportGuard:
         with patch.dict(sys.modules, {"uvicorn": None}):
             with pytest.raises(RuntimeError, match=r"\[web\]"):
                 await server.start(host="127.0.0.1", port=0)
+
+
+class TestHeartbeatFailStreak:
+    #138: 心跳失败分级日志 — 首次失败 WARNING, 连续失败 DEBUG (防刷屏), 恢复 INFO;
+    # streak 计数暴露于 /api/health/deep, 节点 flap offline 不再无迹可寻。
+
+    @pytest.mark.asyncio
+    async def test_first_failure_warning_streak_one(self, caplog):
+        import logging
+
+        agent = NodeAgent()
+        mock_ac_class = _make_mock_client(side_effect=Exception("connection refused"))
+        with patch("httpx.AsyncClient", mock_ac_class):
+            with caplog.at_level(logging.DEBUG, logger="fusion_multi_node.agent.node_agent"):
+                ok = await agent.send_heartbeat()
+        assert ok is False
+        assert agent._hb_fail_streak == 1
+        assert any(r.levelno == logging.WARNING and "心跳发送失败" in r.message for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_steady_failure_no_repeated_warning(self, caplog):
+        import logging
+
+        agent = NodeAgent()
+        agent._hb_fail_streak = 3
+        mock_ac_class = _make_mock_client(side_effect=Exception("down"))
+        with patch("httpx.AsyncClient", mock_ac_class):
+            with caplog.at_level(logging.DEBUG, logger="fusion_multi_node.agent.node_agent"):
+                await agent.send_heartbeat()
+        assert agent._hb_fail_streak == 4
+        assert not any(r.levelno == logging.WARNING for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_recovery_info_and_reset(self, caplog):
+        import logging
+
+        agent = NodeAgent()
+        agent._hb_fail_streak = 2
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_ac_class = _make_mock_client(mock_resp)
+        with patch("httpx.AsyncClient", mock_ac_class):
+            with caplog.at_level(logging.INFO, logger="fusion_multi_node.agent.node_agent"):
+                ok = await agent.send_heartbeat()
+        assert ok is True
+        assert agent._hb_fail_streak == 0
+        assert any(r.levelno == logging.INFO and "心跳恢复" in r.message for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_non_200_rejection_warning(self, caplog):
+        import logging
+
+        agent = NodeAgent()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 503
+        mock_ac_class = _make_mock_client(mock_resp)
+        with patch("httpx.AsyncClient", mock_ac_class):
+            with caplog.at_level(logging.DEBUG, logger="fusion_multi_node.agent.node_agent"):
+                ok = await agent.send_heartbeat()
+        assert ok is False
+        assert agent._hb_fail_streak == 1
+        assert any(r.levelno == logging.WARNING and "503" in r.message for r in caplog.records)

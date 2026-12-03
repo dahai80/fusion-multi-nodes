@@ -346,6 +346,15 @@ fusion-multi-node cluster status
 fusion-multi-node node list
 ```
 
+> **Long-running deployments (#136)**: `start.sh start` uses `nohup`, which does **not**
+> survive an operator-session recycle (the process group gets SIGKILLed with zero
+> application-log trace). For any long-running master use `./start.sh install-launchd`
+> (launchd KeepAlive) or manage it with `fusion-supervisor` (`fusion-sv`). Master LAN
+> bind address persists in `config.json` (`cluster.bind_host`, default loopback) —
+> set it to `0.0.0.0` for multi-machine clusters so restarts keep LAN reachability
+> without re-exporting `FUSION_MULTINODE_HOST` (#137). Diagnose reachability with
+> `fusion-multi-node network doctor`.
+
 ### CLI Quick Reference
 
 ```bash

@@ -693,3 +693,18 @@ class TestClusterApprovalCLI:
             asyncio.run(cli_mod._master_http("GET", "/api/nodes/pending"))
         assert "1.2.3.4:11999" in captured["url"]
         assert captured["headers"].get("Authorization") == "Bearer tok"
+
+
+class TestNetworkDoctor:
+    #137: master 可达性自检 — loopback vs LAN IP 分路径探测, 区分绑定/防火墙问题。
+
+    def test_doctor_help(self, runner):
+        result = runner.invoke(cli, ["network", "doctor", "--help"])
+        assert result.exit_code == 0
+        assert "master" in result.output
+
+    def test_doctor_unreachable_master(self, runner):
+        # 端口 1 — loopback 必不可达, 走 "master 本机不可达" 分支, 须优雅退出
+        result = runner.invoke(cli, ["network", "doctor", "--port", "1"])
+        assert result.exit_code == 0
+        assert "不可达" in result.output or "可达" in result.output

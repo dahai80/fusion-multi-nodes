@@ -411,7 +411,13 @@ class AgentServer:
             ok = all(checks.values())
             status = "ok" if ok else "degraded"
             logger.info(f"agent readiness: {status} checks={checks}")
-            return {"status": status, "role": "agent", "checks": checks}
+            #138: 心跳连续失败计数 — 节点 flap offline 的本机可观测信号。
+            return {
+                "status": status,
+                "role": "agent",
+                "checks": checks,
+                "heartbeat_fail_streak": getattr(self.agent, "_hb_fail_streak", 0),
+            }
 
         # ── 任务执行 ──
 
