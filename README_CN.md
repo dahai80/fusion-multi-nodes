@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.18
+version: 0.20.19
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,16 +23,24 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.18-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.19-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1617%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1623%20passed-brightgreen" alt="Tests">
 </p>
 
 > 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.17。
 
 ---
+
+> **🔧 v0.20.19（2026-12-04）— 跨 master 实例审批 merge-on-read / 引擎鉴权启动探测（#151, #152）**
+>
+> #151 从线上日志定位根因：升级期间双 master 实例并存，各自整快照写 `approvals.json`，
+> 互相抹掉对方写入的审批（运行中无重启却回退 pending）— 现所有入口 merge-on-read，
+> 管理员决定永不降级。#152：agent 启动时探测 fusion-mlx 鉴权状态，401 即告警并给出
+> 精确配置面（`mlx.fusion_mlx_api_key` / `FUSION_CLIENT_KEY`），不再派发中途才暴露。
+> 1623 项测试通过，ruff 无告警。详见 [CHANGELOG](docs/CHANGELOG.md)。
 
 > **🔧 v0.20.18（2026-12-03）— HTTP pipeline token 契约（#148）**
 >
