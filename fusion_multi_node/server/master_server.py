@@ -171,6 +171,14 @@ class TaskSubmitRequest(BaseModel):
         description="Pipeline shard spec (mode=pipeline only): one entry per shard with "
         "'layer_range': [start, end] (ints, 0 <= start < end) and optional 'shard_index'.",
     )
+    # #148: engine-level token contract for pipeline segment 0 — the upstream
+    # /distributed/pipeline_step requires input_ids when no hidden_states exist, and the
+    # master does not tokenize prompts, so HTTP pipeline submits must carry them.
+    input_ids: list[int] | None = Field(
+        default=None,
+        description="Token ids for the first pipeline shard (mode=pipeline required; "
+        "engine-level contract, no chat template applied).",
+    )
 
 
 class TaskCancelRequest(BaseModel):
@@ -1340,6 +1348,9 @@ class MasterServer:
                     "messages": req.messages,
                     "max_tokens": req.max_tokens,
                     "temperature": req.temperature,
+                    # #148: first-segment token ids — _dispatch_pipeline forwards it to
+                    # pipeline_step on shard 0 (None for non-pipeline tasks).
+                    "input_ids": req.input_ids,
                 },
                 batch_id=req.batch_id,
                 # #144: shard spec reaches the scheduler — pipeline dispatch builds
@@ -2560,6 +2571,9 @@ class MasterServer:
                     "messages": req.messages,
                     "max_tokens": req.max_tokens,
                     "temperature": req.temperature,
+                    # #148: first-segment token ids — _dispatch_pipeline forwards it to
+                    # pipeline_step on shard 0 (None for non-pipeline tasks).
+                    "input_ids": req.input_ids,
                 },
                 batch_id=req.batch_id,
                 # #144: shard spec reaches the scheduler — pipeline dispatch builds
@@ -3154,3 +3168,10 @@ def _validate_pipeline_request(req: TaskSubmitRequest) -> None:
                 status_code=400,
                 detail=f"model_shards[{i}].layer_range 非法: 须为 [start, end] 且 0 <= start < end",
             )
+    # #148: segment 0 needs engine-level token ids — the master never tokenizes prompts,
+    # and the upstream pipeline_step 400s on the first shard without input_ids.
+    if not req.input_ids or not all(isinstance(x, int) and not isinstance(x, bool) for x in req.input_ids):
+        raise HTTPException(
+            status_code=400,
+            detail="pipeline 模式需要 input_ids: 非空整数 token 列表 (引擎级契约, 不套 chat template)",
+        )

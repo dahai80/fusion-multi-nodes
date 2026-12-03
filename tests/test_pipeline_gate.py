@@ -71,6 +71,7 @@ async def test_pipeline_enabled_passes_gate(client, master_server):
             "mode": "pipeline",
             "model_name": "big-model",
             "model_shards": [{"shard_index": 0, "layer_range": [0, 8]}],
+            "input_ids": [10, 20, 30, 40],
         },
         headers=AUTH_HEADERS,
     )
@@ -228,6 +229,7 @@ async def test_pipeline_submit_with_valid_shards_passes_gate(client, master_serv
                 {"shard_index": 0, "layer_range": [0, 8]},
                 {"shard_index": 1, "layer_range": [8, 16]},
             ],
+            "input_ids": [10, 20, 30, 40],
         },
         headers=AUTH_HEADERS,
     )
@@ -241,3 +243,56 @@ async def test_pipeline_submit_with_valid_shards_passes_gate(client, master_serv
     assert body["model_shards"][0]["layer_range"] == [0, 8]
     # #144: zero candidates → diagnostic on task.error, visible via GET /api/tasks/{id}
     assert "无满足过滤条件的节点" in body["error"]
+
+
+@pytest.mark.asyncio
+async def test_pipeline_submit_without_input_ids_rejected_400(client, master_server):
+    # #148: segment 0 requires engine-level input_ids — the master never tokenizes prompts,
+    # so a pipeline submit without them would fail upstream with a 400 on the first shard.
+    master_server._cluster_config = _config(True)
+    master_server.master._cluster_config = _config(True)
+    resp = await client.post(
+        "/api/tasks/submit",
+        json={
+            "name": "t",
+            "mode": "pipeline",
+            "model_name": "big-model",
+            "model_shards": [{"shard_index": 0, "layer_range": [0, 8]}],
+        },
+        headers=AUTH_HEADERS,
+    )
+    assert resp.status_code == 400
+    assert "input_ids" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_pipeline_submit_non_integer_input_ids_rejected_400(client, master_server):
+    master_server._cluster_config = _config(True)
+    master_server.master._cluster_config = _config(True)
+    # #148: pydantic lax mode coerces "10" -> 10 (valid), so only non-coercible
+    # entries reach the gate: [] -> 400 (explicit check), others -> 422 (pydantic).
+    for bad, status in (([], 400), ([10.5], 422), ("102030", 422)):
+        resp = await client.post(
+            "/api/tasks/submit",
+            json={
+                "name": "t",
+                "mode": "pipeline",
+                "model_name": "big-model",
+                "model_shards": [{"shard_index": 0, "layer_range": [0, 8]}],
+                "input_ids": bad,
+            },
+            headers=AUTH_HEADERS,
+        )
+        assert resp.status_code == status, (bad, resp.status_code)
+    resp = await client.post(
+        "/api/tasks/submit",
+        json={
+            "name": "t",
+            "mode": "pipeline",
+            "model_name": "big-model",
+            "model_shards": [{"shard_index": 0, "layer_range": [0, 8]}],
+            "input_ids": ["10", 20],
+        },
+        headers=AUTH_HEADERS,
+    )
+    assert resp.status_code != 400 and resp.status_code != 422

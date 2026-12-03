@@ -379,6 +379,8 @@ class TestMasterServerTaskManagement:
                 # #144: pipeline over HTTP now requires an explicit shard spec
                 # (single shard: the test registers exactly one node, need == node count)
                 "model_shards": [{"shard_index": 0, "layer_range": [0, 16]}],
+                # #148: segment-0 token ids (engine-level contract)
+                "input_ids": [10, 20, 30, 40],
             },
             headers=AUTH_HEADERS,
         )
