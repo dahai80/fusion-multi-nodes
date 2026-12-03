@@ -663,6 +663,22 @@ class TestNodeApprovalAPI:
         assert resp.status_code == 200
 
     @pytest.mark.asyncio
+    async def test_reregister_after_role_assigned_ok(self, client2):
+        #133: 角色已分配的节点再次注册 (agent 重启重宣告) 须 200 —
+        # WORKER 权限集含 NODE_REGISTER; 修前第二次注册即 403 死循环永久离线。
+        resp = await client2.post("/api/nodes/register", json=_register_payload("re-reg-1"), headers=AUTH_HEADERS)
+        assert resp.status_code == 403  # 首次 pending
+        resp = await client2.post(
+            "/api/nodes/approve", json={"node_id": "re-reg-1", "approved_by": "admin"}, headers=AUTH_HEADERS
+        )
+        assert resp.status_code == 200
+        resp = await client2.post("/api/nodes/register", json=_register_payload("re-reg-1"), headers=AUTH_HEADERS)
+        assert resp.status_code == 200  # 注册成功, role=WORKER 已分配
+        # agent 重启 (同 node_id) 重宣告 — 修前此处 403 "权限不足: node register"
+        resp = await client2.post("/api/nodes/register", json=_register_payload("re-reg-1"), headers=AUTH_HEADERS)
+        assert resp.status_code == 200, f"re-register after role assigned: {resp.status_code} {resp.text}"
+
+    @pytest.mark.asyncio
     async def test_approve_nonexistent_returns_404(self, client2):
         resp = await client2.post("/api/nodes/approve", json={"node_id": "ghost"}, headers=AUTH_HEADERS)
         assert resp.status_code == 404
