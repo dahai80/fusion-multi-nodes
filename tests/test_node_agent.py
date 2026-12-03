@@ -832,3 +832,42 @@ class TestHeartbeatFailStreak:
         assert ok is False
         assert agent._hb_fail_streak == 1
         assert any(r.levelno == logging.WARNING and "503" in r.message for r in caplog.records)
+
+
+class TestHttpPoolSelfHeal:
+    #139: 长寿命共享 client 连接失败自愈 — keepalive_expiry 2s 低于 master keep-alive;
+    # ConnectError 后 _reset_http_client 丢池, 下次请求拿全新 client。
+
+    @pytest.mark.asyncio
+    async def test_reset_closes_and_clears_client(self):
+        agent = NodeAgent()
+        mock_client = AsyncMock()
+        mock_client.is_closed = False
+        agent._http_client = mock_client
+        await agent._reset_http_client()
+        mock_client.aclose.assert_awaited()
+        assert agent._http_client is None
+
+    @pytest.mark.asyncio
+    async def test_reset_noop_when_no_client(self):
+        agent = NodeAgent()
+        agent._http_client = None
+        await agent._reset_http_client()
+        assert agent._http_client is None
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_failure_resets_pool(self):
+        agent = NodeAgent()
+        mock_ac_class = _make_mock_client(side_effect=Exception("connection refused"))
+        with patch("httpx.AsyncClient", mock_ac_class):
+            await agent.send_heartbeat()
+        assert agent._http_client is None
+
+    @pytest.mark.asyncio
+    async def test_report_hardware_failure_resets_pool(self):
+        agent = NodeAgent()
+        mock_ac_class = _make_mock_client(side_effect=Exception("connection refused"))
+        with patch("httpx.AsyncClient", mock_ac_class):
+            ok = await agent.report_hardware()
+        assert ok is False
+        assert agent._http_client is None

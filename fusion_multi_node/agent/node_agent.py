@@ -640,8 +640,26 @@ class NodeAgent:
             headers = {}
             if self.config.cluster_token:
                 headers["Authorization"] = f"Bearer {self.config.cluster_token}"
-            self._http_client = httpx.AsyncClient(timeout=timeout, headers=headers, **mtls_client_kwargs())
+            #139: keepalive_expiry=2s 低于 master uvicorn keep-alive (默认 5s) —
+            # 池内空闲连接不跨服务端 keep-alive 过期, 消灭 "复用已被 master 关闭的连接
+            # → ConnectError 连环失败数分钟" 的长寿命 client 病灶。
+            # 经 httpx.Limits 传递 (CI 旧 httpx 的 AsyncClient 无 keepalive_expiry kwarg)。
+            self._http_client = httpx.AsyncClient(
+                timeout=timeout,
+                headers=headers,
+                limits=httpx.Limits(keepalive_expiry=2.0),
+                **mtls_client_kwargs(),
+            )
         return self._http_client
+
+    #139: 连接失败后丢弃并重建共享 client (自愈池) — 池内坏连接不再连累后续请求。
+    async def _reset_http_client(self) -> None:
+        if self._http_client and not self._http_client.is_closed:
+            try:
+                await self._http_client.aclose()
+            except Exception as e:
+                logger.debug(f"共享 client 关闭失败 (忽略): {e}")
+        self._http_client = None
 
     # 向 Master 发送心跳 + 五维负载。
     #
@@ -710,6 +728,8 @@ class NodeAgent:
                 )
             else:
                 logger.debug(f"心跳发送失败 (连续第 {self._hb_fail_streak} 次): {type(e).__name__}: {e}")
+            #139: ConnectError/ReadError 后重建共享 client — 池内坏连接自愈, 不连累下轮心跳。
+            await self._reset_http_client()
             return False
 
     # 向 Master 上报完整硬件信息。
@@ -757,6 +777,8 @@ class NodeAgent:
             return resp.status_code == 200
         except Exception as e:
             logger.error(f"硬件上报失败: {e}")
+            #139: 连接失败后重建共享 client (自愈池)。
+            await self._reset_http_client()
             return False
 
     # ── 任务执行 ──
@@ -1181,6 +1203,8 @@ class NodeAgent:
             return resp.status_code == 200
         except Exception as e:
             logger.error(f"故障上报失败: {e}")
+            #139: 连接失败后重建共享 client (自愈池)。
+            await self._reset_http_client()
             return False
 
     # ── 生命周期 ──
