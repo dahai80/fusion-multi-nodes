@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.16
+version: 0.20.17
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,16 +23,26 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.16-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.17-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1598%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1615%20passed-brightgreen" alt="Tests">
 </p>
 
-> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.16。
+> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.17。
 
 ---
+
+> **🔧 v0.20.17（2026-12-03）— 重启安全集群状态 / HTTP 可用 pipeline / 注释英文化（#143-#145）**
+>
+> 双机验收三项修复：审批状态跨 Master 重启持久化（已审批节点不再回退
+> pending；drain 意图、幂等键、agent fencing token 一并持久化，#143）；
+> `mode=pipeline` 可经 HTTP 指定 — `TaskSubmitRequest.model_shards` + 提交期
+> 校验，零候选任务把过滤原因写进 `task.error`，不再无声 PENDING（#144）；
+> pipeline e2e 从模型 `config.json` 读 `hidden_size`，不再硬编码 2048
+> （#145）。全仓代码注释英文化（运行时字符串保持中文）。1615 项测试通过，
+> ruff 无告警。详见 [CHANGELOG](docs/CHANGELOG.md)。
 
 > **🔧 v0.20.16（2026-12-03）— 运维生命周期 / LAN 可达性 / 心跳可见性 / HTTP 连接池自愈（#136-#139）**
 >
@@ -43,7 +53,7 @@ source_of_truth:
 > WARNING 带失败连击数，恢复也记录），失败连击数暴露为深度健康端点的
 > `heartbeat_fail_streak`（#138）；长生命周期 agent HTTP client 自愈 —
 > 池内 keep-alive 连接 2s 过期，连接失败即弃池重建，终结间歇性
-> `ConnectError` 链（#139）。1598 项测试通过，ruff 无告警。详见
+> `ConnectError` 链（#139）。1615 项测试通过，ruff 无告警。详见
 > [CHANGELOG](docs/CHANGELOG.md)。
 
 > **🔧 v0.20.15（2026-12-03）— 已审批节点重注册修复（#133）**
@@ -53,7 +63,7 @@ source_of_truth:
 > 每次重启都陷入 `403` 重试循环、节点永久离线。现 `NODE_REGISTER` 已归入
 > WORKER 权限集（注册是节点生命周期重宣告，非提权路径；cluster-token 鉴权
 > 不变）。agent 注册被拒时记录 status + 响应体（此前 403 循环在 agent 日志
-> 完全不可见）。1598 项测试通过，ruff 无告警。详见
+> 完全不可见）。1615 项测试通过，ruff 无告警。详见
 > [CHANGELOG](docs/CHANGELOG.md)。
 
 > **🔧 v0.20.14（2026-12-03）— 双机开箱体验修复（#125-#130）**
@@ -87,7 +97,7 @@ source_of_truth:
 > - E2E 验证：节点 A checkpoint 的会话在节点 B 水化、委派运行只在指定节点执行、B 侧更新 A 侧可读。
 >   100% 局域网/离线 — 无云、无新依赖。
 >
-> 1598 项测试通过，ruff 无告警。详见 [CHANGELOG](docs/CHANGELOG.md)。
+> 1615 项测试通过，ruff 无告警。详见 [CHANGELOG](docs/CHANGELOG.md)。
 
 ---
 
