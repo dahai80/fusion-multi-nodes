@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.15
+version: 0.20.16
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,11 +23,11 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.15-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.16-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1586%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1598%20passed-brightgreen" alt="Tests">
 </p>
 
 ---
@@ -46,6 +46,18 @@ source_of_truth:
 > plus token/config provenance logging for faster diagnosis (#130); `start.sh`
 > accepts `FUSION_MULTINODE_ROLE` (legacy `ROLE` still works, #127).
 > 1584 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
+
+> **🔧 v0.20.16 (2026-12-03) — Ops lifecycle, LAN reachability, heartbeat & HTTP pool self-heal (#136-#139)**
+>
+> Four production-ops fixes: `start.sh` warns on nohup mode and logs
+> `pid/pgid/sid` at startup (#136); new persisted `cluster.bind_host` config
+> key + loud loopback-bind warning + `network doctor` command — LAN nodes no
+> longer hit ECONNREFUSED against a loopback-bound master (#137); heartbeat
+> failures are graded and surfaced as `heartbeat_fail_streak` in deep health
+> (#138); long-lived agent HTTP client self-heals — pooled keep-alive
+> connections expire after 2s and the pool is rebuilt on connect failure,
+> ending intermittent `ConnectError` chains (#139).
+> 1598 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
 
 > **🔧 v0.20.15 (2026-12-03) — Approved node re-register fix (#133)**
 >
