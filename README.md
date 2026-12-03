@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.13
+version: 0.20.14
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,14 +23,29 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.13-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.14-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1533%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1584%20passed-brightgreen" alt="Tests">
 </p>
 
 ---
+
+> **🔧 v0.20.14 (2026-12-03) — Out-of-box 2-node setup fixes (#125-#130)**
+>
+> Live 2-node validation surfaced six friction points, all fixed: agent CLI now
+> honors `config.json` (`node start --role agent` builds from
+> `to_node_agent_config()`; new `node.node_id` key = stable identity, #125);
+> `node list` / `node info` / `cluster status` read the remote Master API so
+> they show the real cluster from any machine (#126); agent registration
+> retries with exponential backoff (2s→60s) — approval/self-heal needs no
+> restart (#128); missing `[web]` extra now errors with the install command
+> instead of a bare `ModuleNotFoundError` (#129); fusion-mlx default port
+> aligned to **11434** everywhere with auto-migration of stale `11432` configs,
+> plus token/config provenance logging for faster diagnosis (#130); `start.sh`
+> accepts `FUSION_MULTINODE_ROLE` (legacy `ROLE` still works, #127).
+> 1584 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
 
 > **🛰️ v0.20.0 (2026-10-24) — Shared session store + sandbox run delegation for agent-studio cross-node resume (#84)**
 >
@@ -50,7 +65,7 @@ source_of_truth:
 > - E2E verified: session checkpointed on node A hydrates on node B, delegated run executes only on the named node,
 >   B-side updates readable from A. 100% LAN/offline — no cloud, no new deps.
 >
-> 1533 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
+> 1584 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
 
 ---
 

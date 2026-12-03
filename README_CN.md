@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.13
+version: 0.20.14
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,16 +23,30 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.13-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.14-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1533%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1584%20passed-brightgreen" alt="Tests">
 </p>
 
-> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.13。
+> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.14。
 
 ---
+
+> **🔧 v0.20.14（2026-12-03）— 双机开箱体验修复（#125-#130）**
+>
+> 真实双机验证暴露的六个摩擦点全部修复：agent CLI 现在尊重 `config.json`
+> （`node start --role agent` 经 `to_node_agent_config()` 构建；新增
+> `node.node_id` 配置键 = 跨重启稳定身份，#125）；`node list` / `node info` /
+> `cluster status` 改读远程 Master API，任意机器都能看到真实集群（#126）；
+> agent 注册失败后台指数退避重试（2s→60s），审批通过/瞬时故障自愈，无需重启
+> （#128）；缺 `[web]` extra 时报错直接给出安装命令，不再是裸
+> `ModuleNotFoundError`（#129）；fusion-mlx 默认端口全仓对齐 **11434**
+> （原 11432 是 fusion-gateway 端口），旧配置自动迁移，另增 token/配置来源
+> 日志便于排障（#130）；`start.sh` 兼容 `FUSION_MULTINODE_ROLE`（旧 `ROLE`
+> 仍可用，#127）。1584 测试全过，ruff 干净。详见
+> [CHANGELOG](docs/CHANGELOG.md)。
 
 > **🛰️ v0.20.0（2026-10-24）— 集群侧共享会话存储 + sandbox 运行委派，支撑 agent-studio 跨节点 resume（#84）**
 >
@@ -51,7 +65,7 @@ source_of_truth:
 > - E2E 验证：节点 A checkpoint 的会话在节点 B 水化、委派运行只在指定节点执行、B 侧更新 A 侧可读。
 >   100% 局域网/离线 — 无云、无新依赖。
 >
-> 1533 项测试通过，ruff 无告警。详见 [CHANGELOG](docs/CHANGELOG.md)。
+> 1584 项测试通过，ruff 无告警。详见 [CHANGELOG](docs/CHANGELOG.md)。
 
 ---
 

@@ -7,8 +7,8 @@ doc_type: changelog
 title: {zh: "fusion-multi-node 完整更新日志", en: "fusion-multi-node Full Changelog"}
 audience: engineer
 status: draft
-version: 0.20.13
-updated: 2026-11-09
+version: 0.20.14
+updated: 2026-12-03
 owner: "@dahai"
 source_of_truth:
   - docs/CHANGELOG.md
@@ -20,6 +20,34 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.20.14] - 2026-12-03 — Out-of-box 2-node setup fixes (#125-#130)
+
+### Fixed
+- **#127** — `start.sh` accepts `FUSION_MULTINODE_ROLE` (code var) with legacy
+  `ROLE` kept as fallback; header doc matched to code.
+- **#125** — `node start --role agent` now builds `AgentConfig` from
+  `config.json` via `to_node_agent_config()` (CLI flags override when passed
+  explicitly); new `node.node_id` config key gives agents a stable
+  cross-restart identity (previously random per start).
+- **#126** — `node list` / `node info` / `cluster status` read the remote
+  Master HTTP API (Bearer auth) instead of an empty in-process
+  `ClusterMaster`; correct cluster view from any machine.
+- **#128** — agent registration retries in the background with exponential
+  backoff (2s→60s cap) instead of one-shot; pending-approval /
+  master-temporarily-down / token-mismatch self-heal without restarting.
+- **#129** — missing `fastapi`/`uvicorn` (bare core install) raises an
+  actionable `RuntimeError` pointing at `pip install -e ".[web]"`.
+- **#130** — fusion-mlx default port aligned to **11434** everywhere (was
+  11432 = fusion-gateway port): `FusionMLXBackend`, `AgentConfig`,
+  `ClusterConfig` defaults, `MLXKVTransport`, `distributed_bridge`,
+  `cluster_sync`; existing `config.json` auto-migrates `11432→11434` via
+  `_STALE_PORT_MAP`. Agent logs the cluster-token file path + shared-token
+  setup hint, a dedicated 401 diagnostic at registration, and the config
+  source path at load.
+
+Tests: 1584 passed / 0 failed / 8 skipped (random order), ruff clean,
+docstring gate clean.
 
 ## [0.20.13] - 2026-11-26 — No-docstring CI gate (refs #120, fusion#9)
 
