@@ -71,6 +71,10 @@ _ROLE_PERMISSIONS: dict[NodeRole, frozenset[Permission]] = {
     ),
     NodeRole.WORKER: frozenset(
         {
+            #133: NODE_REGISTER 须含于 WORKER — 注册是节点生命周期重宣告 (重启/审批后重连),
+            # 非提权路径 (仍受 cluster_token 鉴权门)。缺它 = 每 node_id 每进程只准注册一次,
+            # agent 重启即 403 循环永久离线。
+            Permission.NODE_REGISTER,
             Permission.NODE_HEARTBEAT,
             Permission.TASK_EXECUTE,
             Permission.KV_LOOKUP,

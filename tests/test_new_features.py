@@ -2634,3 +2634,16 @@ class TestKVSharingManagerFMP:
         manager = KVSharingManager(enable_compression=False)
         sync_msg = manager.sync_to_cluster("missing", "model", "n1")
         assert sync_msg.size_mb == 0.0
+
+
+class TestWorkerRegisterPermission:
+    #133: WORKER 权限集须含 NODE_REGISTER — 注册是节点生命周期重宣告 (重启/审批后重连),
+    # 非提权路径。缺它 = 每 node_id 每进程只准注册一次, agent 重启即 403 循环。
+
+    def test_worker_has_node_register(self):
+        from fusion_multi_node.security.permission import NodeRole, Permission, PermissionManager
+
+        pm = PermissionManager()
+        pm.assign_role("worker-re-reg", NodeRole.WORKER)
+        assert pm.has_permission("worker-re-reg", Permission.NODE_REGISTER) is True
+        assert pm.check_path_access("worker-re-reg", "/api/nodes/register", "POST") is True

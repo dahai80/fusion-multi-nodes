@@ -728,6 +728,9 @@ class NodeAgent:
                     "注册被 401 拒绝: agent 与 Master 集群密钥不一致 — "
                     "复制 Master 的 ~/.fusion/multi-node/.cluster_token 到本机同路径 (或设 FUSION_CLUSTER_TOKEN)"
                 )
+            #133: 403 等非 200 拒绝不再静默 False — 记 status + detail body, 重试循环可诊断。
+            elif resp.status_code != 200:
+                logger.error(f"注册被拒 (HTTP {resp.status_code}): {resp.text[:300]}")
             return resp.status_code == 200
         except Exception as e:
             logger.error(f"硬件上报失败: {e}")
