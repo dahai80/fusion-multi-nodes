@@ -7,7 +7,7 @@ doc_type: changelog
 title: {zh: "fusion-multi-node 完整更新日志", en: "fusion-multi-node Full Changelog"}
 audience: engineer
 status: draft
-version: 0.20.14
+version: 0.20.15
 updated: 2026-12-03
 owner: "@dahai"
 source_of_truth:
@@ -20,6 +20,23 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.20.15] - 2026-12-03 — Approved node re-register fix (#133)
+
+### Fixed
+- **#133** — approved worker node could not re-register: first successful
+  register assigns the WORKER role, but `_ROLE_PERMISSIONS[WORKER]` lacked
+  `NODE_REGISTER` while the register route re-checks path access once a role
+  exists. Net semantics were "one successful register per node_id per master
+  process lifetime" — every agent restart hit an endless `403` retry loop
+  (#128 backoff) and the node stayed offline. `NODE_REGISTER` added to the
+  WORKER permission set: registration is the node lifecycle re-announce, not
+  a privilege escalation (cluster-token auth gate unchanged).
+- Agent `report_hardware` logs non-200 register rejections with status +
+  response body — a 403 loop was previously invisible (silent `False`).
+
+Tests: 1586 passed / 0 failed / 8 skipped (random order), ruff clean,
+docstring gate clean.
 
 ## [0.20.14] - 2026-12-03 — Out-of-box 2-node setup fixes (#125-#130)
 
