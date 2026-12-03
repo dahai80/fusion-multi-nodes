@@ -2714,6 +2714,41 @@ class TestApprovalPersistence:
         m2 = NodeApprovalManager(persist_path=p)
         assert m2.is_approved("n1") is True
 
+    def test_concurrent_instance_save_does_not_clobber_approvals(self, tmp_path):
+        # #151: two master instances (double start during upgrade) each hold a manager;
+        # a full-snapshot save from the stale one must not erase the other's approval.
+        from fusion_multi_node.security.node_approval import NodeApprovalManager
+
+        p = str(tmp_path / "approvals.json")
+        m1 = NodeApprovalManager(persist_path=p)
+        m2 = NodeApprovalManager(persist_path=p)
+        m1.request_join("n1", "host1", "10.0.0.1", 11458)
+        assert m1.approve("n1") is True
+        m2.request_join("n2", "host2", "10.0.0.2", 11458)
+        assert m2.approve("n2") is True
+        assert m1.is_approved("n2") is True
+        assert m2.is_approved("n1") is True
+        m3 = NodeApprovalManager(persist_path=p)
+        assert m3.is_approved("n1") is True
+        assert m3.is_approved("n2") is True
+
+    def test_merge_adopts_decision_over_local_pending(self, tmp_path):
+        # #151: disk says approved (decided by another instance) while this instance
+        # still holds the node as pending — adopt the decision, drop the pending entry.
+        from fusion_multi_node.security.node_approval import NodeApprovalManager
+
+        p = str(tmp_path / "approvals.json")
+        m1 = NodeApprovalManager(persist_path=p)
+        m2 = NodeApprovalManager(persist_path=p)
+        m2.request_join("n1", "host1", "10.0.0.1", 11458)
+        m1.request_join("n1", "host1", "10.0.0.1", 11458)
+        assert m1.approve("n1") is True
+        req = m2.request_join("n2", "host2", "10.0.0.2", 11458)
+        assert req.status.value == "pending"
+        assert m2.is_approved("n1") is True
+        # n1's pending entry was replaced by the adopted approval; only the new n2 stays pending
+        assert [r.node_id for r in m2.get_pending()] == ["n2"]
+
     def test_save_failure_degrades_to_warning(self, tmp_path):
         from fusion_multi_node.security.node_approval import NodeApprovalManager
 

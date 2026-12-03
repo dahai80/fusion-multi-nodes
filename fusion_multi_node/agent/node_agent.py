@@ -600,6 +600,34 @@ class NodeAgent:
             pass
         return "127.0.0.1"
 
+    # #152: probe the upstream engine auth state once at startup. 401 without a
+    # configured key means every /v1/* and /distributed/* call will fail — warn with the
+    # exact config surface to fix instead of letting the failure surface mid-dispatch.
+    async def _probe_engine_auth(self) -> None:
+        try:
+            await asyncio.to_thread(self._probe_engine_auth_sync)
+        except Exception as e:
+            logger.debug(f"#152 引擎鉴权探测异常 (忽略): {e}")
+
+    def _probe_engine_auth_sync(self) -> None:
+        try:
+            resp = httpx.get(f"{self._backend.base_url}/v1/models", timeout=3.0)
+        except Exception as e:
+            logger.debug(f"#152 引擎未就绪, 跳过鉴权探测: {e}")
+            return
+        if resp.status_code != 401:
+            return
+        if self._backend.api_key:
+            logger.warning(
+                "#152 fusion-mlx 鉴权已启用且已配置 key, 但探测返回 401 — "
+                "请核对 mlx.fusion_mlx_api_key / FUSION_CLIENT_KEY 是否与引擎一致"
+            )
+        else:
+            logger.warning(
+                "#152 fusion-mlx 已启用鉴权但 agent 未配置 key, 推理任务将 401 — "
+                "请在 config.json 设置 mlx.fusion_mlx_api_key 或导出 FUSION_CLIENT_KEY"
+            )
+
     # Get the fusion-mlx backend version.
     def _get_mlx_version(self) -> str:
         try:
@@ -1268,6 +1296,10 @@ class NodeAgent:
     async def start(self, with_server: bool = True, auto_discover: bool = False) -> None:
         self._running = True
         logger.info(f"Node Agent 启动: {self.config.node_id}")
+        # #152: fail visibly on engine-auth mismatch — a fusion-mlx with auth enabled and
+        # no key configured 401s on /v1/* and /distributed/*, surfacing only deep inside
+        # dispatch errors. Probe once at startup; engine down → skip silently.
+        asyncio.create_task(self._probe_engine_auth())
 
         if auto_discover:
             await self._discover_master()

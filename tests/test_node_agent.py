@@ -875,3 +875,57 @@ class TestHttpPoolSelfHeal:
             ok = await agent.report_hardware()
         assert ok is False
         assert agent._http_client is None
+
+
+class TestEngineAuthProbe:
+    # #152: startup probe warns on engine-auth mismatch instead of failing mid-dispatch.
+
+    def _agent(self):
+        cfg = AgentConfig(node_id="n1", fusion_mlx_api_key="")
+        agent = NodeAgent(cfg)
+        return agent
+
+    @pytest.mark.asyncio
+    async def test_401_without_key_warns_with_config_surface(self, caplog):
+        import logging
+
+        agent = self._agent()
+        resp = MagicMock(status_code=401)
+        with patch("fusion_multi_node.agent.node_agent.httpx.get", return_value=resp):
+            with caplog.at_level(logging.WARNING, logger="fusion_multi_node.agent.node_agent"):
+                await agent._probe_engine_auth()
+        assert any("mlx.fusion_mlx_api_key" in r.message for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_401_with_key_warns_mismatch(self, caplog):
+        import logging
+
+        cfg = AgentConfig(node_id="n1", fusion_mlx_api_key="k")
+        agent = NodeAgent(cfg)
+        resp = MagicMock(status_code=401)
+        with patch("fusion_multi_node.agent.node_agent.httpx.get", return_value=resp):
+            with caplog.at_level(logging.WARNING, logger="fusion_multi_node.agent.node_agent"):
+                await agent._probe_engine_auth()
+        assert any("401" in r.message and "一致" in r.message for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_200_no_warning(self, caplog):
+        import logging
+
+        agent = self._agent()
+        resp = MagicMock(status_code=200)
+        with patch("fusion_multi_node.agent.node_agent.httpx.get", return_value=resp):
+            with caplog.at_level(logging.WARNING, logger="fusion_multi_node.agent.node_agent"):
+                await agent._probe_engine_auth()
+        assert not any(r.levelno == logging.WARNING for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_engine_down_silent(self, caplog):
+        import logging
+
+        agent = self._agent()
+        with patch("fusion_multi_node.agent.node_agent.httpx.get", side_effect=OSError("down")):
+            with caplog.at_level(logging.WARNING, logger="fusion_multi_node.agent.node_agent"):
+                await agent._probe_engine_auth()
+        # unrelated fusion_core client_key warning may propagate — only the probe must stay silent
+        assert not any("#152" in r.message for r in caplog.records)
