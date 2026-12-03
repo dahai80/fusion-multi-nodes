@@ -7,7 +7,7 @@ doc_type: changelog
 title: {zh: "fusion-multi-node 完整更新日志", en: "fusion-multi-node Full Changelog"}
 audience: engineer
 status: draft
-version: 0.20.15
+version: 0.20.16
 updated: 2026-12-03
 owner: "@dahai"
 source_of_truth:
@@ -20,6 +20,32 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.20.16] - 2026-12-03 — Ops lifecycle, LAN reachability, heartbeat & HTTP pool self-heal (#136-#139)
+
+### Fixed
+- **#136** — silent process death on session recycle: `start.sh` warns loudly
+  when running under nohup (master: launchd plist missing; agent: stdout not
+  a TTY) and `node start` logs `pid/pgid/sid` so post-mortems can tell
+  supervisor-managed from orphaned processes. Lifecycle docs updated.
+- **#137** — master bound to loopback while LAN nodes got ECONNREFUSED:
+  new persisted `cluster.bind_host` config key (`""` = 127.0.0.1 fallback),
+  `start.sh` reads it (env still wins) and warns loudly on loopback bind;
+  new `fusion-multi-node network doctor` command probes the master via
+  loopback vs LAN IP and diagnoses the split.
+- **#138** — heartbeat failures were invisible: `send_heartbeat` now grades
+  failures (first failure WARNING with master URL, repeats DEBUG), logs
+  recovery after a failure streak, tracks a fail streak exposed as
+  `heartbeat_fail_streak` in the agent deep-health endpoint.
+- **#139** — long-lived agent HTTP client hit intermittent `ConnectError`
+  chains: keep-alive connections outliving the server's keep-alive window
+  were reused stale. Pooled connections now expire after 2s
+  (`httpx.Limits(keepalive_expiry=2.0)` — portable across httpx versions)
+  and heartbeat/hardware/fault reporters drop and rebuild the shared client
+  on connect failure (self-healing pool).
+
+Tests: 1598 passed / 0 failed / 8 skipped (random order), ruff clean,
+docstring gate clean.
 
 ## [0.20.15] - 2026-12-03 — Approved node re-register fix (#133)
 
