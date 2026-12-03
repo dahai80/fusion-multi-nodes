@@ -643,10 +643,11 @@ class NodeAgent:
             #139: keepalive_expiry=2s 低于 master uvicorn keep-alive (默认 5s) —
             # 池内空闲连接不跨服务端 keep-alive 过期, 消灭 "复用已被 master 关闭的连接
             # → ConnectError 连环失败数分钟" 的长寿命 client 病灶。
+            # 经 httpx.Limits 传递 (CI 旧 httpx 的 AsyncClient 无 keepalive_expiry kwarg)。
             self._http_client = httpx.AsyncClient(
                 timeout=timeout,
                 headers=headers,
-                keepalive_expiry=2.0,
+                limits=httpx.Limits(keepalive_expiry=2.0),
                 **mtls_client_kwargs(),
             )
         return self._http_client
