@@ -7,7 +7,7 @@ doc_type: changelog
 title: {zh: "fusion-multi-node 完整更新日志", en: "fusion-multi-node Full Changelog"}
 audience: engineer
 status: draft
-version: 0.20.17
+version: 0.20.18
 updated: 2026-12-03
 owner: "@dahai"
 source_of_truth:
@@ -20,6 +20,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.20.18] - 2026-12-03 — Pipeline token contract over HTTP (#148)
+
+### Fixed
+- **#148** — `mode=pipeline` submits over HTTP could never dispatch: pipeline
+  segment 0 hits `/distributed/pipeline_step`, which requires `input_ids` when
+  no `hidden_states` exist, and the master never tokenizes prompts, so the
+  first shard always failed upstream with a 400. `TaskSubmitRequest` now takes
+  `input_ids` (engine-level token ids, no chat template applied),
+  `_validate_pipeline_request` rejects pipeline submits without a non-empty
+  int list (400; bools rejected, pydantic-lax coercible strings accepted), and
+  both submit routes forward it via `task.params` to `_dispatch_pipeline` on
+  shard 0. 1617 tests, ruff clean.
 
 ## [0.20.17] - 2026-12-03 — Restart-safe cluster state, pipeline over HTTP, English comments (#143-#145)
 
