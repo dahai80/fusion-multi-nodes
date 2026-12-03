@@ -164,6 +164,13 @@ class TaskSubmitRequest(BaseModel):
     tier: str = "general"
     # #79 test batch owning id (tasks of one batch share it; /api/test/batches aggregates status/report).
     batch_id: str = ""
+    # #144: pipeline shard spec — mode=pipeline requires one entry per shard with a valid
+    # layer_range [start, end]; validated at submit (400) instead of failing at dispatch.
+    model_shards: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Pipeline shard spec (mode=pipeline only): one entry per shard with "
+        "'layer_range': [start, end] (ints, 0 <= start < end) and optional 'shard_index'.",
+    )
 
 
 class TaskCancelRequest(BaseModel):
@@ -1299,6 +1306,8 @@ class MasterServer:
                         detail="pipeline 模式未启用: 上游 /distributed/* 未实现 (fusion-mlx#621); "
                         "设 parallel.pipeline_enabled=true 且上游落地后启用",
                     )
+                # #144: shard spec validation — fail at submit, not at dispatch.
+                _validate_pipeline_request(req)
             # F2: user token → task.user takes the authenticated identity (client req.user ignored, anti-forgery audit
             # actor).
             # cluster token → req.user (internally trusted self-declaration, HA/CLI/agent paths).
@@ -1333,6 +1342,9 @@ class MasterServer:
                     "temperature": req.temperature,
                 },
                 batch_id=req.batch_id,
+                # #144: shard spec reaches the scheduler — pipeline dispatch builds
+                # layer_range/shard_index per segment from it.
+                model_shards=list(req.model_shards),
                 # #84: sandbox hard-pinned node (scheduler dispatches only to it, no rerouting)
                 pinned_node_id=_pinned,
             )
@@ -2518,6 +2530,8 @@ class MasterServer:
                         detail="pipeline 模式未启用: 上游 /distributed/* 未实现 (fusion-mlx#621); "
                         "设 parallel.pipeline_enabled=true 且上游落地后启用",
                     )
+                # #144: shard spec validation — fail at submit, not at dispatch.
+                _validate_pipeline_request(req)
             effective_user = user_actor if user_actor else req.user
             await self._resolve_tenant_quota(effective_user)
             # #84 sandbox delegation: X-Fusion-Target-Node hard pin + X-Fusion-Run-Id registration
@@ -2548,6 +2562,9 @@ class MasterServer:
                     "temperature": req.temperature,
                 },
                 batch_id=req.batch_id,
+                # #144: shard spec reaches the scheduler — pipeline dispatch builds
+                # layer_range/shard_index per segment from it.
+                model_shards=list(req.model_shards),
                 # #84: sandbox hard-pinned node (scheduler dispatches only to it, no rerouting)
                 pinned_node_id=_pinned,
             )
@@ -3108,4 +3125,32 @@ def _task_to_resp(t: ClusterTask) -> dict[str, Any]:
         "sub_tasks": t.sub_tasks,
         "result": t.result,
         "batch_id": t.batch_id,
+        "model_shards": t.model_shards,
     }
+
+
+# #144: pipeline shard spec validation — mode=pipeline over HTTP used to accept a task
+# with empty model_shards, guaranteed to fail later at dispatch
+# ("pipeline_step 缺 model_id 或 layer_range"). Fail visibly at submit instead.
+def _validate_pipeline_request(req: TaskSubmitRequest) -> None:
+    if req.mode != "pipeline":
+        return
+    if not (req.model_id or req.model_name):
+        raise HTTPException(status_code=400, detail="pipeline 模式需要 model_id 或 model_name")
+    if not req.model_shards:
+        raise HTTPException(
+            status_code=400,
+            detail="pipeline 模式需要 model_shards: 每个 shard 一项, 含 layer_range [start, end] (整数, start < end)",
+        )
+    for i, shard in enumerate(req.model_shards):
+        lr = shard.get("layer_range") if isinstance(shard, dict) else None
+        if (
+            not isinstance(lr, list)
+            or len(lr) != 2
+            or not all(isinstance(x, int) and not isinstance(x, bool) for x in lr)
+            or not (0 <= lr[0] < lr[1])
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"model_shards[{i}].layer_range 非法: 须为 [start, end] 且 0 <= start < end",
+            )

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from typing import Any
@@ -41,6 +42,17 @@ _MODEL_PATH = os.environ.get(
     "FUSION_PIPELINE_MODEL",
     os.path.expanduser("~/.fusion-mlx/models/mlx-community-Llama-3.2-1B-Instruct-4bit"),
 )
+
+
+# #145: hidden size comes from the selected model's config.json — the env override
+# FUSION_PIPELINE_MODEL may point at any model (e.g. Qwen3-0.6B hidden_size=1024);
+# 2048 is only the default model's value.
+def _model_hidden_size() -> int:
+    try:
+        with open(os.path.join(_MODEL_PATH, "config.json")) as f:
+            return int(json.load(f).get("hidden_size", 2048))
+    except Exception:
+        return 2048
 
 
 def _mlx_alive() -> bool:
@@ -219,10 +231,10 @@ class TestPipelineE2E:
         assert final.status == TaskStatus.COMPLETED, f"期望 COMPLETED 实得 {final.status}: {final.error}"
         assert final.error == ""
         result = final.result
-        # both segments ran; last-segment output hidden_states non-empty with shape (1,4,2048)
+        # both segments ran; last-segment output hidden_states with shape (1,4,hidden_size)
         assert result["node_count"] == 2
         assert len(result["steps"]) == 2
-        assert result["shape"] == [1, 4, 2048], result["shape"]
+        assert result["shape"] == [1, 4, _model_hidden_size()], result["shape"]
         assert result["dtype"].startswith("mlx"), result["dtype"]
         assert isinstance(result["hidden_states"], str) and len(result["hidden_states"]) > 100
         # b64 decodes back to .npy with the right shape (tensor round-trip complete)
@@ -238,7 +250,7 @@ class TestPipelineE2E:
         arr = mx.load(npy_path)
         os.unlink(npy_path)
         mx.eval(arr)
-        assert list(arr.shape) == [1, 4, 2048], arr.shape
+        assert list(arr.shape) == [1, 4, _model_hidden_size()], arr.shape
         assert str(arr.dtype).startswith("mlx"), arr.dtype
         logger.info(f"P3 E2E 通过: final shape {arr.shape} dtype {arr.dtype}")
 

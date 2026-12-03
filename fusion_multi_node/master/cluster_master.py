@@ -1755,6 +1755,18 @@ class ClusterMaster:
         if len(nodes) < (len(task.model_shards) or 1):
             # P1-H: not enough nodes no longer 503 directly -> enqueue into the priority queue, drained when nodes free
             # up.
+            # #144: zero candidates = the role/capability/exclude/draining filters eliminated every node — the task
+            # would sit PENDING forever with no diagnostics. Surface the filter summary on task.error
+            # (GET /api/tasks/{id} exposes it) so operators see why nothing is scheduled.
+            if not nodes:
+                diag = (
+                    f"无满足过滤条件的节点 (在线 {len(self.nodes)}, 需要 {len(task.model_shards) or 1}, "
+                    f"mode={task.mode.value}, tier={task.tier}, "
+                    f"capability={task.required_capability!r}, exclude={task.exclude_nodes}, "
+                    f"pinned={task.pinned_node_id!r}) — 已入队等待, 节点上线且满足过滤条件后自动派发"
+                )
+                task.error = diag
+                logger.warning(f"#144 {task.task_id}: {diag}")
             logger.warning(f"可用节点不足: 需要 {len(task.model_shards) or 1}, 可用 {len(nodes)} → 入队等待")
             async with self._tasks_lock:
                 if task.task_id in {t.task_id for t in self._pending_queue}:

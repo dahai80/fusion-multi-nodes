@@ -62,11 +62,16 @@ async def test_pipeline_disabled_rejects_submit(client, master_server):
 async def test_pipeline_enabled_passes_gate(client, master_server):
     master_server._cluster_config = _config(True)
     master_server.master._cluster_config = _config(True)
-    # pipeline on + nodes available → not blocked at submit (falls through to assign_task scheduling; no ONLINE node →
-    # 503)
+    # pipeline on + valid shard spec → not blocked at submit (falls through to assign_task
+    # scheduling; no ONLINE node → queued). #144: shard spec is now mandatory at submit.
     resp = await client.post(
         "/api/tasks/submit",
-        json={"name": "t", "mode": "pipeline", "model_name": "big-model"},
+        json={
+            "name": "t",
+            "mode": "pipeline",
+            "model_name": "big-model",
+            "model_shards": [{"shard_index": 0, "layer_range": [0, 8]}],
+        },
         headers=AUTH_HEADERS,
     )
     assert resp.status_code != 400
@@ -160,3 +165,79 @@ async def test_dispatch_pipeline_upstream_missing_finalizes_failed():
     await master._dispatch_pipeline(task, ["n1"], dict(master.nodes), TEST_TOKEN)
     assert master.tasks["t1"].status == TaskStatus.FAILED
     assert "未实现" in master.tasks["t1"].error
+
+
+@pytest.mark.asyncio
+async def test_pipeline_submit_without_shards_rejected_400(client, master_server):
+    # #144: mode=pipeline without model_shards was accepted then failed at dispatch
+    # ("pipeline_step 缺 model_id 或 layer_range") — now rejected at submit.
+    master_server._cluster_config = _config(True)
+    master_server.master._cluster_config = _config(True)
+    resp = await client.post(
+        "/api/tasks/submit",
+        json={"name": "t", "mode": "pipeline", "model_name": "big-model"},
+        headers=AUTH_HEADERS,
+    )
+    assert resp.status_code == 400
+    assert "model_shards" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_pipeline_submit_missing_model_id_rejected_400(client, master_server):
+    master_server._cluster_config = _config(True)
+    master_server.master._cluster_config = _config(True)
+    resp = await client.post(
+        "/api/tasks/submit",
+        json={"name": "t", "mode": "pipeline", "model_shards": [{"shard_index": 0, "layer_range": [0, 4]}]},
+        headers=AUTH_HEADERS,
+    )
+    assert resp.status_code == 400
+    assert "model_id" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_pipeline_submit_invalid_layer_range_rejected_400(client, master_server):
+    master_server._cluster_config = _config(True)
+    master_server.master._cluster_config = _config(True)
+    for bad in ([4, 4], [8, 4], [0], [0, 4, 8], ["0", 4], [-1, 4]):
+        resp = await client.post(
+            "/api/tasks/submit",
+            json={
+                "name": "t",
+                "mode": "pipeline",
+                "model_name": "m",
+                "model_shards": [{"shard_index": 0, "layer_range": bad}],
+            },
+            headers=AUTH_HEADERS,
+        )
+        assert resp.status_code == 400, bad
+        assert "layer_range" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_pipeline_submit_with_valid_shards_passes_gate(client, master_server):
+    master_server._cluster_config = _config(True)
+    master_server.master._cluster_config = _config(True)
+    resp = await client.post(
+        "/api/tasks/submit",
+        json={
+            "name": "t",
+            "mode": "pipeline",
+            "model_name": "big-model",
+            "model_shards": [
+                {"shard_index": 0, "layer_range": [0, 8]},
+                {"shard_index": 1, "layer_range": [8, 16]},
+            ],
+        },
+        headers=AUTH_HEADERS,
+    )
+    # no online node → queued (202), NOT a 400 — spec is valid, scheduling is separate
+    assert resp.status_code == 202, resp.text
+    task_id = resp.json()["task_id"]
+    detail = await client.get(f"/api/tasks/{task_id}", headers=AUTH_HEADERS)
+    assert detail.status_code == 200
+    body = detail.json()
+    assert len(body["model_shards"]) == 2
+    assert body["model_shards"][0]["layer_range"] == [0, 8]
+    # #144: zero candidates → diagnostic on task.error, visible via GET /api/tasks/{id}
+    assert "无满足过滤条件的节点" in body["error"]

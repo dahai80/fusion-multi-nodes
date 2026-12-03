@@ -376,6 +376,9 @@ class TestMasterServerTaskManagement:
                 "name": "test-pipeline",
                 "mode": "pipeline",
                 "model_name": "llama-3b",
+                # #144: pipeline over HTTP now requires an explicit shard spec
+                # (single shard: the test registers exactly one node, need == node count)
+                "model_shards": [{"shard_index": 0, "layer_range": [0, 16]}],
             },
             headers=AUTH_HEADERS,
         )
