@@ -1,10 +1,10 @@
-# FMP 消息路由器。
+# FMP message router.
 #
-# 职责:
-# - 消息路由: 根据 target_id 投递到正确连接
-# - hop_count 校验: 超限直接拦截
-# - 多轮对话管理: round_id + round_number 追踪
-# - 与 CircuitBreaker 集成
+# Responsibilities:
+# - Message routing: deliver to the correct connection by target_id
+# - hop_count validation: intercept when exceeded
+# - Multi-round conversation management: round_id + round_number tracking
+# - CircuitBreaker integration
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from .fmp_message import (
 logger = logging.getLogger(__name__)
 
 
-# 多轮对话追踪。
+# Multi-round conversation tracking.
 @dataclass
 class RoundInfo:
     round_id: str
@@ -39,7 +39,7 @@ class RoundInfo:
         return self.current_round < self.max_rounds
 
 
-# FMP 消息路由器。
+# FMP message router.
 class FMPRouter:
     def __init__(
         self,
@@ -60,24 +60,24 @@ class FMPRouter:
             "local_delivered": 0,
         }
 
-    # 路由消息。
+    # Route a message.
     async def route(self, msg: FMPMessage) -> bool:
         self.cleanup_stale_rounds()
         link = msg.link
 
-        # 检查目标是否被屏蔽
+        # Check whether the target is blocked
         if link.target_id in self._blocked_nodes:
             self._stats["dropped_blocked"] += 1
             logger.warning(f"消息被屏蔽: target={link.target_id}")
             return False
 
-        # hop_count 校验
+        # hop_count validation
         if not link.can_forward():
             self._stats["dropped_hop"] += 1
             logger.warning(f"消息跳数超限: hop_count={link.hop_count}")
             return False
 
-        # 多轮对话校验
+        # Multi-round conversation validation
         business = msg.business
         if business.round_id:
             round_info = self._rounds.get(business.round_id)
@@ -86,22 +86,22 @@ class FMPRouter:
                 logger.warning(f"消息轮次超限: round={round_info.current_round}/{round_info.max_rounds}")
                 return False
 
-        # 本地投递
+        # Local delivery
         if link.target_id == self.local_node_id:
             self._stats["local_delivered"] += 1
             if self._on_local_message:
                 self._on_local_message(msg)
             return True
 
-        # 远程转发
+        # Remote forwarding
         if not self._conn_mgr:
             logger.error("无连接管理器，无法转发")
             return False
 
-        # 增加 hop_count
+        # Increment hop_count
         link.forward(self.local_node_id)
 
-        # 更新多轮对话
+        # Update multi-round conversation
         if business.round_id:
             round_info = self._rounds.get(business.round_id)
             if round_info:
@@ -113,7 +113,7 @@ class FMPRouter:
             self._stats["routed"] += 1
         return ok
 
-    # 便捷发送接口。
+    # Convenience send API.
     async def send(
         self,
         target_id: str,

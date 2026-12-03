@@ -1,4 +1,4 @@
-# FMP 协议模块测试。
+# FMP protocol module tests.
 
 import time
 
@@ -178,8 +178,8 @@ class TestFMPCrypto:
             FMPCrypto(key=b"short")
 
     def test_encrypted_message_survives_wire(self):
-        # 加密消息经 serialize -> deserialize -> decrypt 必须完整还原
-        # （历史 bug: to_dict 用 utf-8 errors=replace 破坏二进制密文）
+        # Encrypted messages must round-trip fully through serialize -> deserialize -> decrypt
+        # (Historical bug: to_dict used utf-8 errors=replace, corrupting binary ciphertext)
         key = FMPCrypto.generate_key()
         crypto = FMPCrypto(key=key)
         msg = FMPMessage.create(

@@ -1,4 +1,4 @@
-# 共享密钥 Bearer Token 认证中间件 + SSRF 防护。
+# Shared-secret Bearer token auth middleware + SSRF protection.
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ DEFAULT_TOKEN_PATH = str(Path.home() / ".fusion" / "multi-node" / ".cluster_toke
 
 SAFE_NODE_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_\-]{0,63}$")
 
-# SSRF 拒绝主机名（云元数据端点等），禁止出站请求
+# SSRF-blocked hostnames (cloud metadata endpoints etc.), outbound requests forbidden
 SSRF_BLOCKED_HOSTNAMES = frozenset(
     {
         "metadata.google.internal",
@@ -35,8 +35,9 @@ def generate_cluster_token() -> str:
 
 
 def load_or_create_token(token_path: str = DEFAULT_TOKEN_PATH) -> str:
-    # 容器/多节点共享密钥: 优先读 FUSION_CLUSTER_TOKEN 环境变量。
-    # 多容器部署 (docker compose) 经 env 注入同一 token, 避免各容器自生成不一致。
+    # Container/multi-node shared secret: prefer the FUSION_CLUSTER_TOKEN env var.
+    # Multi-container deployments (docker compose) inject the same token via env, avoiding per-container self-generated
+    # mismatch.
     env_token = os.environ.get("FUSION_CLUSTER_TOKEN", "").strip()
     if env_token:
         logger.info("集群共享密钥已从 FUSION_CLUSTER_TOKEN 环境变量加载")
@@ -62,9 +63,9 @@ def save_token(token: str, token_path: str = DEFAULT_TOKEN_PATH) -> None:
     logger.debug(f"集群密钥已保存: {token_path}")
 
 
-# 路径段安全校验 — 防 ../ 路径穿越与非法字符。
+# Path segment safety check — prevents ../ traversal and illegal characters.
 #
-# 仅允许字母数字 _ - 点，禁分隔符与穿越序列。
+# Allows only alphanumerics, _ - and dot; separators and traversal sequences are forbidden.
 #
 def is_safe_path_segment(value: str) -> bool:
     if not value or len(value) > 128:
@@ -74,15 +75,15 @@ def is_safe_path_segment(value: str) -> bool:
     if value in (".", ".."):
         return False
     if value.startswith(".") and value not in (".",):
-        # 允许点开头但不允许仅 ../ 序列；二次确认
+        # Leading dot allowed but not bare ../ sequences; double-check
         if ".." in value:
             return False
     return bool(re.match(r"^[a-zA-Z0-9_.\-]+$", value))
 
 
-# 出站对端主机 SSRF 防护 — 拒绝环回/链路本地/未指定/多播 + 元数据主机名。
+# Outbound peer-host SSRF guard — rejects loopback/link-local/unspecified/multicast + metadata hostnames.
 #
-# 注意: 允许私网 (RFC1918)，集群节点跑在局域网。
+# Note: private networks (RFC1918) are allowed; cluster nodes run on a LAN.
 #
 def is_safe_peer_host(host: str) -> bool:
     if not host or not isinstance(host, str):
@@ -90,13 +91,13 @@ def is_safe_peer_host(host: str) -> bool:
     host = host.strip()
     if not host:
         return False
-    # 拒绝携带凭据/路径/查询的 URL 片段
+    # Reject URL fragments carrying credentials/path/query
     if "@" in host or "/" in host or "?" in host or "#" in host:
         return False
     if host.lower() in SSRF_BLOCKED_HOSTNAMES:
         logger.warning(f"SSRF 拦截: 元数据主机名 {host!r}")
         return False
-    # 尝试按 IP 校验
+    # Try validating as an IP
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
@@ -106,13 +107,13 @@ def is_safe_peer_host(host: str) -> bool:
             logger.warning(f"SSRF 拦截: 受限 IP {host!r}")
             return False
         return True
-    # 域名: 拒绝 localhost 与内嵌 IP 表示
+    # Domain: reject localhost and embedded-IP representations
     if host.lower() == "localhost":
         logger.warning(f"SSRF 拦截: localhost 主机名 {host!r}")
         return False
     if not re.match(r"^[a-zA-Z0-9._\-]+$", host):
         return False
-    # 解析域名，若解析到受限 IP 则拒绝
+    # Resolve the domain; reject if it resolves to a restricted IP
     try:
         infos = socket.getaddrinfo(host, None)
     except socket.gaierror:
@@ -130,10 +131,10 @@ def is_safe_peer_host(host: str) -> bool:
     return True
 
 
-# node_id 路径段安全校验（防路径穿越）。
+# node_id path segment safety check (prevents path traversal).
 #
-# 注: 本函数只做路径段过滤，不做 SSRF 主机校验。
-# SSRF 校验请用 is_safe_peer_host。保留旧名向后兼容。
+# Note: this function only filters path segments; it does not do SSRF host validation.
+# For SSRF validation use is_safe_peer_host. The old name is kept for backward compatibility.
 #
 def validate_node_id(node_id: str) -> bool:
     if not is_safe_path_segment(node_id):
@@ -142,13 +143,18 @@ def validate_node_id(node_id: str) -> bool:
     return True
 
 
-# 节点注册期主机校验 — 比 is_safe_peer_host 宽松: 允许 loopback + 私网 (单机/可信 LAN 部署)。
+# Node-registration host check — looser than is_safe_peer_host: allows loopback + private nets (single-machine/trusted
+# LAN deployments).
 #
-# 拒绝: 元数据主机名、链路本地、未指定、多播、保留段、携带凭据/路径的 URL 片段。
-# register_node 调用; 出站派发/cancel/KV 仍用更严的 is_safe_peer_host (拒 loopback)。
+# Rejects: metadata hostnames, link-local, unspecified, multicast, reserved ranges, URL fragments carrying
+# credentials/path.
+# Called by register_node; outbound dispatch/cancel/KV still use the stricter is_safe_peer_host (rejects loopback).
 #
-# H1 (AR 审计 #24): 注册时不校验 ip 致恶意节点入库, 出站路径才拦 — 入口补一道,
-# 挡掉云元数据/链路本地等明显恶意, 同时不破坏单机 127.0.0.1 + ASGI 测试。
+# H1 (AR audit #24): registration did not validate the IP, letting malicious nodes into the registry with interception
+# only on
+# outbound paths — this adds an entry-point gate blocking obviously malicious cloud-metadata/link-local hosts, while
+# keeping
+# single-machine 127.0.0.1 + ASGI tests working.
 #
 def is_registerable_host(host: str) -> bool:
     if not host or not isinstance(host, str):
@@ -166,7 +172,7 @@ def is_registerable_host(host: str) -> bool:
     except ValueError:
         ip = None
     if ip is not None:
-        # 允许 loopback (单机部署) + 私网; 拒链路本地/未指定/多播/保留
+        # Allow loopback (single-machine deployments) + private nets; reject link-local/unspecified/multicast/reserved
         if ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
             logger.warning(f"注册拒绝: 受限 IP {host!r}")
             return False
@@ -197,7 +203,7 @@ def sanitize_node_url_part(node_id: str) -> str:
     return node_id
 
 
-# 构建出站 URL — 对端主机走 SSRF 校验，path 走基础过滤。
+# Build an outbound URL — peer host goes through SSRF validation, path through basic filtering.
 def build_safe_url(scheme: str, host: str, port: int, path: str) -> str:
     if not is_safe_peer_host(host):
         raise ValueError(f"不安全的对端主机: {host!r}")
@@ -206,14 +212,16 @@ def build_safe_url(scheme: str, host: str, port: int, path: str) -> str:
     return f"{scheme}://{host}:{int(port)}{path}"
 
 
-# 轻量出站主机校验 — 不做 DNS 解析 (节点以 node_id 作 host 时不可解析, 仍合法)。
+# Lightweight outbound host check — no DNS resolution (unresolvable when a node uses its node_id as host, still
+# legitimate).
 #
-# 拒绝: 元数据主机名、链路本地、未指定、多播、携带凭据/路径的 URL 片段、内嵌 IP 表示受限段。
-# 允许: loopback、私网、合法域名/标识符 (含不可解析 node_id)。
+# Rejects: metadata hostnames, link-local, unspecified, multicast, URL fragments carrying credentials/path, restricted
+# embedded-IP segments.
+# Allows: loopback, private nets, legitimate domains/identifiers (including unresolvable node_ids).
 #
-# 用途: KV 跨节点路径 (lookup_remote/transfer/warm) — node_id 直接当 host,
-# is_safe_peer_host 会 DNS 解析拒不可解析名 → 误杀测试/节点标识。此函数只挡
-# 明确恶意 (H3 AR #24), 不要求可解析。
+# Purpose: the KV cross-node path (lookup_remote/transfer/warm) uses node_id directly as host;
+# is_safe_peer_host would DNS-resolve and reject unresolvable names → false-positive kills of tests/node
+# identifiers. This function only blocks clearly malicious hosts (H3 AR #24) and does not require resolvability.
 #
 def is_safe_outbound_host(host: str) -> bool:
     if not host or not isinstance(host, str):
@@ -232,28 +240,29 @@ def is_safe_outbound_host(host: str) -> bool:
         ip = None
     if ip is not None:
         if ip.is_loopback:
-            return True  # 单机部署合法
+            return True  # legitimate for single-machine deployments
         if ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
             logger.warning(f"SSRF 拦截 (出站): 受限 IP {host!r}")
             return False
         return True
     if host.lower() == "localhost":
         return True
-    # 合法标识符/域名 (含不可解析 node_id) — 不强制 DNS 解析
+    # Legitimate identifier/domain (including unresolvable node_ids) — DNS resolution not enforced
     return bool(re.match(r"^[a-zA-Z0-9._\-]+$", host))
 
 
-# 粗判 JWT — 三段点分 (header.payload.signature), 非 fmu_ 前缀。签名校验交 jwt_verifier。
+# Coarse JWT check — three dot-separated segments (header.payload.signature), not fmu_-prefixed. Signature verification
+# is delegated to jwt_verifier.
 def _looks_like_jwt(token: str) -> bool:
     return token.count(".") == 2 and not token.startswith("fmu_")
 
 
-# Bearer Token 认证中间件 — 纯 ASI 实现，避免 BaseHTTPMiddleware 问题。
+# Bearer token auth middleware — pure ASGI implementation, avoids BaseHTTPMiddleware issues.
 #
-# GAP-8 (Phase F1): 双令牌分流。user_store 注入后:
-# - fmu_ 前缀 → 用户令牌路径: UserStore.validate → 注入 scope["user_id"]/["user_role"]。
-# - 其余 → cluster_token 路径 (secrets.compare_digest, O(1), 不变)。
-# user_store=None (单租户零配置) → 纯 cluster_token, 字节级等同旧行为。
+# GAP-8 (Phase F1): dual-token routing. Once user_store is injected:
+# - fmu_ prefix → user token path: UserStore.validate → injects scope["user_id"]/["user_role"].
+# - Otherwise → cluster_token path (secrets.compare_digest, O(1), unchanged).
+# user_store=None (single-tenant zero-config) → pure cluster_token, byte-identical to the old behavior.
 #
 class BearerAuthMiddleware:
     EXEMPT_PATHS = {
@@ -275,14 +284,16 @@ class BearerAuthMiddleware:
         self._expected = shared_token
         self._audit = audit_logger
         self._user_store = user_store
-        # #74: OPTIONAL JWT 校验回调 — fusion-identity opt-in 时注入 verify_jwt。
-        # 令牌形似 JWT (三段点分, 非 fmu_) → 走本路径, claims 注入 scope (fail-closed 401)。
-        # jwt_verifier=None (默认) → JWT 路径不开, 纯 cluster_token/fmu_ (离线默认不变)。
+        # #74: OPTIONAL JWT verification callback — verify_jwt injected when fusion-identity is opted in.
+        # A JWT-shaped token (three dot-separated segments, not fmu_) → takes this path, claims injected into scope
+        # (fail-closed 401).
+        # jwt_verifier=None (default) → JWT path disabled, pure cluster_token/fmu_ (offline defaults unchanged).
         self._jwt_verifier = jwt_verifier
-        # F5 (GAP-8): cluster-token 滚动重启重叠窗 — 接受 current + previous。
-        # FUSION_CLUSTER_TOKEN_PREVIOUS 环境变量注入旧令牌, 零停机灰度切换:
-        # 全节点先设 _PREVIOUS=旧值 再轮换 FUSION_CLUSTER_TOKEN=新值 → 两令牌并存期;
-        # 最后清 _PREVIOUS → 旧令牌失效。空串/未设 → 不开重叠窗 (单令牌, 行为不变)。
+        # F5 (GAP-8): cluster-token rolling-restart overlap window — accepts current + previous.
+        # FUSION_CLUSTER_TOKEN_PREVIOUS injects the old token for zero-downtime gradual rotation:
+        # all nodes first set _PREVIOUS=old, then rotate FUSION_CLUSTER_TOKEN=new → both tokens live;
+        # finally clear _PREVIOUS → old token invalidated. Empty/unset → no overlap window (single token, unchanged
+        # behavior).
         prev = os.environ.get("FUSION_CLUSTER_TOKEN_PREVIOUS", "").strip()
         self._expected_previous = prev if prev and prev != shared_token else ""
 
@@ -314,7 +325,7 @@ class BearerAuthMiddleware:
             await self.app(scope, receive, send)
             return
 
-        # 提取 Authorization header
+        # Extract the Authorization header
         auth_header = b""
         for name, value in scope.get("headers", []):
             if name == b"authorization":
@@ -332,10 +343,11 @@ class BearerAuthMiddleware:
 
         token = auth_header[7:].decode("utf-8", errors="replace")
 
-        # #74: JWT 路径 — fusion-identity opt-in (jwt_verifier 注入) + 令牌形似 JWT 时启用。
-        # verify_jwt 返 claims → 注入 scope (user_id=tid, user_role=role, tenant_quota)。
-        # 返 None (无效/吊销) → 401 fail-closed。抛异常 (identity 不可达) → 401 fail-closed。
-        # jwt_verifier=None 或令牌非 JWT → 跳过, 落 fmu_/cluster_token 路径 (离线默认不变)。
+        # #74: JWT path — enabled when fusion-identity is opted in (jwt_verifier injected) + the token is JWT-shaped.
+        # verify_jwt returns claims → inject into scope (user_id=tid, user_role=role, tenant_quota).
+        # Returns None (invalid/revoked) → 401 fail-closed. Raises (identity unreachable) → 401 fail-closed.
+        # jwt_verifier=None or non-JWT token → skip, falls through to the fmu_/cluster_token path (offline defaults
+        # unchanged).
         if self._jwt_verifier is not None and _looks_like_jwt(token):
             try:
                 claims = self._jwt_verifier(token)
@@ -362,7 +374,7 @@ class BearerAuthMiddleware:
             await self.app(scope, receive, send)
             return
 
-        # 用户令牌路径 (fmu_ 前缀) — 仅 user_store 注入时启用
+        # User token path (fmu_ prefix) — enabled only when user_store is injected
         if self._user_store is not None and token.startswith(self.USER_TOKEN_PREFIX):
             result = self._user_store.validate(token)
             if result is None:
@@ -374,15 +386,17 @@ class BearerAuthMiddleware:
                 await response(scope, receive, send)
                 return
             user_id, user_role = result
-            # 注入 scope — handler 经 scope["user_id"]/["user_role"] 取身份
+            # Inject scope — handlers read the identity via scope["user_id"]/["user_role"]
             scope["user_id"] = user_id
             scope["user_role"] = user_role.value
             logger.debug(f"用户令牌认证通过: user={user_id} role={user_role.value} ({path})")
             await self.app(scope, receive, send)
             return
 
-        # fmu_ 前缀但本服务无 user_store (agent/未配 master) — 显式拒: 集群内部流量不携带用户令牌。
-        # 落到下面 compare_digest 也会 401, 但显式分支给正确审计 detail (用户令牌误用于节点路由)。
+        # fmu_ prefix but no user_store on this service (agent/master not configured) — explicit reject:
+        # cluster-internal traffic never carries user tokens.
+        # Falling through to compare_digest below would also 401, but this explicit branch yields the correct audit
+        # detail (user token misused on node routes).
         if token.startswith(self.USER_TOKEN_PREFIX):
             logger.warning(f"认证失败: 用户令牌不可用于本路由 ({path})")
             self._audit_fail(scope, "用户令牌不可用于节点路由")
@@ -392,8 +406,9 @@ class BearerAuthMiddleware:
             await response(scope, receive, send)
             return
 
-        # 集群令牌路径 (cluster_token) — 热路径, O(1)
-        # F5: 滚动重启重叠窗内接受 previous-active 令牌 (常量时间比较, 不泄露哪个匹配)。
+        # Cluster token path (cluster_token) — hot path, O(1)
+        # F5: during the rolling-restart overlap window, previous-active tokens are accepted (constant-time comparison,
+        # never reveals which matched).
         if not secrets.compare_digest(token, self._expected):
             if not (self._expected_previous and secrets.compare_digest(token, self._expected_previous)):
                 logger.warning(f"认证失败: token 不匹配 ({path})")

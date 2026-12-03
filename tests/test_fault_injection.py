@@ -1,12 +1,13 @@
-# Phase 4 故障注入 E2E — 真 ASGI 路由, 验调度器对真实故障的端到端自愈。
+# Phase 4 fault-injection E2E — real ASGI routes, verifying end-to-end scheduler self-healing against real faults.
 #
-# 三组单链路 (非单元 mock):
-# (a) agent 宕机 → 任务超时 → 入重试队列 → 重派存活节点 → COMPLETED。
-# (b) 反复派发失败 → 节点 ban → select_nodes 跳过 → 新任务路由到存活节点。
-# (c) HA leader 故障 → standby 升 leader → assign_task 恢复派发 + 同步任务可读。
+# Three single-chain scenarios (not unit mocks):
+# (a) Agent down -> task timeout -> retry queue -> redispatch to a surviving node -> COMPLETED.
+# (b) Repeated dispatch failures -> node ban -> select_nodes skips it -> new tasks route to a surviving node.
+# (c) HA leader failure -> standby promoted to leader -> assign_task resumes dispatch + synced tasks readable.
 #
-# 走 PortRoutingTransport (无真 TCP) + 真 AgentServer /api/execute + FakeBackend
-# (非真模型, 推理为合成 OpenAI 形状, 不触 fusion-mlx)。Bearer 鉴权携带 TEST_TOKEN。
+# Via PortRoutingTransport (no real TCP) + real AgentServer /api/execute + FakeBackend
+# (no real model; inference returns a synthetic OpenAI-shaped payload, fusion-mlx untouched). Bearer auth with
+# TEST_TOKEN.
 
 from __future__ import annotations
 
@@ -33,9 +34,9 @@ M1_PORT = 11452
 M2_PORT = 11453
 
 
-# 合成推理后端 — chat 返 OpenAI 形状, 不触 fusion-mlx。
+# Synthetic inference backend — chat returns an OpenAI-shaped payload, fusion-mlx untouched.
 #
-# fail=True → raise, 触发 agent /api/execute 500 → master 派发失败路径。
+# fail=True -> raise, triggering an agent /api/execute 500 -> the master dispatch-failure path.
 #
 class FakeBackend(InferenceBackend):
     def __init__(self, node_id: str, fail: bool = False):
@@ -58,7 +59,7 @@ class FakeBackend(InferenceBackend):
         return not self.fail
 
 
-# 按 URL 端口路由到 ASGI app。drop(port) 模拟该 agent 宕机 → 后续请求 404。
+# Routes by URL port to the ASGI app. drop(port) simulates that agent going down -> later requests 404.
 class FaultRoutingTransport(AsyncBaseTransport):
     def __init__(self, port_to_app: dict[int, Any]):
         self._port_to_app = dict(port_to_app)
@@ -143,7 +144,7 @@ def _task(tid: str = "t-fault", timeout_seconds: float = 300.0) -> ClusterTask:
     )
 
 
-# 等 master 后台派发协程全部落定 (fire-and-forget 完成)。空列表跳过。
+# Wait for all master background dispatch coroutines to settle (fire-and-forget completion). Skips empty lists.
 async def _drain_dispatch(master: ClusterMaster, timeout: float = 5.0) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -165,7 +166,7 @@ def _patch_safe(monkeypatch):
     )
 
 
-# 两 agent server + master, 经 FaultRoutingTransport 互连。
+# Two agent servers + master, interconnected via FaultRoutingTransport.
 @pytest.fixture
 async def fault_cluster(tmp_path, monkeypatch):
     _patch_safe(monkeypatch)
@@ -198,7 +199,7 @@ async def fault_cluster(tmp_path, monkeypatch):
         await routing.aclose()
 
 
-# 双 master + 互连路由, 选举已配置 (m1 leader, m2 standby)。
+# Dual masters + interconnected routing, election configured (m1 leader, m2 standby).
 @pytest.fixture
 async def ha_fault_pair(tmp_path, monkeypatch):
     _patch_safe(monkeypatch)
@@ -225,7 +226,7 @@ async def ha_fault_pair(tmp_path, monkeypatch):
         priority=1,
         known_nodes=[{"node_id": "master-1", "priority": 10, "ip_address": "127.0.0.1", "port": M1_PORT}],
     )
-    # m1 高优先级 → leader; m2 standby
+    # m1 higher priority -> leader; m2 standby
     m1._is_leader = True
     m2._is_leader = False
 
@@ -237,14 +238,14 @@ async def ha_fault_pair(tmp_path, monkeypatch):
         await routing.aclose()
 
 
-# (a) agent 宕机 → 超时 → 重试 → 重派存活节点。
+# (a) Agent down -> timeout -> retry -> redispatch to a surviving node.
 class TestAgentDownRedispatch:
     @pytest.mark.asyncio
     async def test_timeout_retry_lands_on_survivor(self, fault_cluster):
         master = fault_cluster["master"]
         routing = fault_cluster["routing"]
 
-        # 植入 RUNNING 任务到 agent-a, 超时 0.01s, 派发到 agent-a (即将宕机)
+        # Plant a RUNNING task on agent-a with a 0.01s timeout, dispatched to agent-a (about to go down)
         task = _task(tid="t-down", timeout_seconds=0.01)
         task.status = TaskStatus.RUNNING
         task.assigned_nodes = ["agent-a"]
@@ -253,28 +254,28 @@ class TestAgentDownRedispatch:
         for nid in task.assigned_nodes:
             master.nodes[nid].active_tasks += 1
 
-        # agent-a 宕机 (移出路由)
+        # agent-a goes down (removed from routing)
         routing.drop(AGENT_PORT_A)
-        # ban agent-a: 重试时 select_nodes 跳过它, 确定落到 agent-b
+        # Ban agent-a: retries skip it in select_nodes, guaranteeing the task lands on agent-b
         for _ in range(master._FAULT_THRESHOLD):
             await master.report_fault("agent-a", "dispatch_failed", "agent down")
         assert master.is_node_banned("agent-a")
 
-        # 触发超时检查 → TIMEOUT → 入重试队列 (等超时窗口过)
+        # Trigger the timeout check -> TIMEOUT -> enters the retry queue (after the timeout window)
         await asyncio.sleep(0.05)
         timed_out = await master.check_timeouts()
         assert task.task_id in timed_out
-        # _enqueue_retry 把 TIMEOUT 任务置回 PENDING 待重派
+        # _enqueue_retry flips the TIMEOUT task back to PENDING for redispatch
         assert task.status == TaskStatus.PENDING
         assert task in master._pending_retry
 
-        # 排空重试队列: assign_task 重选节点 (跳过 ban 的 agent-a) → agent-b → 派发完成
+        # Drain the retry queue: assign_task reselects a node (skipping banned agent-a) -> agent-b -> dispatch completes
         retry_tasks = master._pending_retry[:]
         master._pending_retry.clear()
         for t in retry_tasks:
             await master.assign_task(t)
 
-        # 派发为 fire-and-forget, 等后台协程落定
+        # Dispatch is fire-and-forget; wait for background coroutines to settle
         await _drain_dispatch(master)
 
         final = master.tasks.get(task.task_id)
@@ -284,17 +285,17 @@ class TestAgentDownRedispatch:
         logger.info("Phase4(a) agent 宕机→超时→重试→存活节点 COMPLETED 通过")
 
 
-# (b) 反复派发失败 → ban → 新任务路由到存活节点。
+# (b) Repeated dispatch failures -> ban -> new tasks route to a surviving node.
 class TestDispatchFailBanRoutes:
     @pytest.mark.asyncio
     async def test_banned_node_skipped_new_task_routes_survivor(self, fault_cluster, monkeypatch):
         master = fault_cluster["master"]
         routing = fault_cluster["routing"]
 
-        # agent-a 宕机 (移出路由) → 派发 404 → _dispatch_to_node raise → report_fault
+        # agent-a down (removed from routing) -> dispatch 404 -> _dispatch_to_node raises -> report_fault
         routing.drop(AGENT_PORT_A)
 
-        # 连续派发 threshold 次到 agent-a → 累计故障达阈值 → 自动 ban
+        # Dispatch to agent-a fails threshold times in a row -> accumulated faults hit the threshold -> automatic ban
         for i in range(master._FAULT_THRESHOLD):
             t = _task(tid=f"t-fail-{i}")
             t.status = TaskStatus.RUNNING
@@ -305,7 +306,7 @@ class TestDispatchFailBanRoutes:
             await master._dispatch_task(t)
         assert master.is_node_banned("agent-a"), "反复派发失败应自动 ban"
 
-        # 新任务: select_nodes 跳过 ban 的 agent-a → 落 agent-b → COMPLETED
+        # New task: select_nodes skips banned agent-a -> lands on agent-b -> COMPLETED
         new_task = _task(tid="t-new")
         ok = await master.assign_task(new_task)
         assert ok, "存活节点可用时应分配成功"
@@ -317,18 +318,18 @@ class TestDispatchFailBanRoutes:
         logger.info("Phase4(b) ban→select_nodes 跳过→新任务路由存活节点 COMPLETED 通过")
 
 
-# (c) HA leader 故障 → standby 升 leader → assign_task 恢复 + 同步任务可读。
+# (c) HA leader failure -> standby promoted to leader -> assign_task resumes + synced tasks readable.
 class TestHAFailoverTakeover:
     @pytest.mark.asyncio
     async def test_standby_takes_over_after_leader_death(self, ha_fault_pair):
         m1 = ha_fault_pair["m1"]  # leader
         m2 = ha_fault_pair["m2"]  # standby
 
-        # standby 模式: m2 拒绝派发 (非 leader)
+        # standby mode: m2 refuses dispatch (not leader)
         task_probe = _task(tid="t-standby-probe")
         assert await m2.assign_task(task_probe) is False, "standby 不应派发任务"
 
-        # leader m1 持有任务, 同步到 standby m2 (经 _persist_tasks → push)
+        # Leader m1 holds the task, syncing it to standby m2 (via _persist_tasks -> push)
         task_live = _task(tid="t-live")
         task_live.status = TaskStatus.RUNNING
         task_live.assigned_nodes = []
@@ -336,25 +337,26 @@ class TestHAFailoverTakeover:
         m1.tasks[task_live.task_id] = task_live
         await m1._persist_tasks()
 
-        # 经 HTTP 路由, m2 应收到同步任务 (receive_synced_tasks 落盘)
+        # Over the HTTP route, m2 should receive the synced task (receive_synced_tasks persists it)
         await asyncio.sleep(0.2)
         synced = m2.tasks.get(task_live.task_id)
         assert synced is not None, "standby 应收到 leader 同步的任务"
         assert synced.task_id == task_live.task_id
         logger.info("Phase4(c) leader→standby 任务同步到达通过")
 
-        # 模拟 leader 故障 + standby 赢得选举: m1 降级, m2 升 leader
+        # Simulate leader failure + standby winning the election: m1 demoted, m2 promoted to leader
         m1._on_demoted_from_leader()
         m2._on_elected_leader()
         assert m1._is_leader is False
         assert m2._is_leader is True
 
-        # m2 升 leader 后 assign_task 恢复派发 (不再拒绝)
+        # After promotion m2's assign_task resumes dispatch (no longer rejected)
         task_after = _task(tid="t-after-takeover")
-        # m2 无注册节点 → assign_task 入优先级队列 (返回 True, 非 False 拒绝)
+        # m2 has no registered nodes -> assign_task enqueues into the priority queue (returns True, not a False
+        # rejection)
         ok = await m2.assign_task(task_after)
         assert ok is True, "standby 升 leader 后应恢复派发 (非 standby 拒绝 False)"
-        # 关键: 不再因 standby 守卫返回 False
+        # Key: no longer returns False because of the standby guard
         assert (
             task_after.status != TaskStatus.RUNNING
             or task_after.task_id in {t.task_id for t in m2._pending_queue}
@@ -362,6 +364,6 @@ class TestHAFailoverTakeover:
         )
         logger.info("Phase4(c) standby 升 leader 后 assign_task 恢复派发通过")
 
-        # 同步过来的任务在 m2 仍可读 (HA 状态转移不丢任务)
+        # The synced task is still readable on m2 (HA state transfer does not lose tasks)
         assert m2.tasks.get(task_live.task_id) is not None, "接管后同步任务不应丢失"
         logger.info("Phase4(c) HA 故障接管全链路通过")

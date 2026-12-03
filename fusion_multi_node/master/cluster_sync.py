@@ -1,13 +1,13 @@
-# 集群同步与韧性 — 共享模型缓存、增量同步、网络分区降级、节点负载报告。
+# Cluster sync and resilience - shared model cache, incremental sync, network partition degradation, node load reports.
 #
-# ⚠️ AR审计 P1 合规: 仅限局域网对端同步 (is_safe_peer_host 拒环回/链路本地/元数据,
-# 放行私网), 不出站云。路径安全 (is_safe_path_segment + normpath 遍历拦截)。
-# ClusterSyncManager 已接 master_server start()/stop() 生命周期 (E1 一次性构造于 __init__)。
+# WARNING AR-audit P1 compliance: LAN-only peer sync (is_safe_peer_host rejects loopback/link-local/metadata,
+# allows private ranges), no outbound cloud. Path safety (is_safe_path_segment + normpath traversal interception).
+# ClusterSyncManager is wired into master_server start()/stop() lifecycle (E1, constructed once in __init__).
 #
-# - ModelManifest: 模型文件清单 + SHA256 哈希
-# - IncrementalSync: 仅同步差异文件
-# - PartitionDetector: 心跳超时检测，降级单机运行，恢复后自动同步
-# - NodeLoadReport: 节点硬件负载报告
+# - ModelManifest: model file manifest + SHA256 hashes
+# - IncrementalSync: syncs only differing files
+# - PartitionDetector: heartbeat timeout detection, degrades to standalone operation, auto-syncs on recovery
+# - NodeLoadReport: node hardware load report
 
 from __future__ import annotations
 
@@ -28,14 +28,14 @@ from fusion_multi_node.utils.auth import build_safe_url, is_safe_path_segment, i
 logger = logging.getLogger(__name__)
 
 
-# 校验来自远端 manifest 的相对路径，防路径穿越。
+# Validate a relative path from a remote manifest, preventing path traversal.
 #
-# 规范化后必须仍在 model_dir 内，且每个段合法。
+# After normalization it must remain inside model_dir, and every segment must be valid.
 #
 def _safe_rel_path(rel: str) -> str:
     if not rel or "\x00" in rel:
         raise ValueError(f"非法同步路径: {rel!r}")
-    # 拒绝对绝对路径与盘符
+    # Reject absolute paths and drive letters
     if rel.startswith("/") or ":" in rel.split("/")[0]:
         raise ValueError(f"非法同步路径: {rel!r}")
     norm = os.path.normpath(rel)
@@ -141,7 +141,7 @@ def compute_file_sha256(file_path: str) -> str:
         return ""
 
 
-# 扫描模型目录，生成 ModelManifest。
+# Scan a model directory and generate a ModelManifest.
 def build_manifest(model_name: str, model_dir: str, model_id: str = "") -> ModelManifest:
     files = []
     total_size = 0
@@ -175,7 +175,7 @@ def build_manifest(model_name: str, model_dir: str, model_id: str = "") -> Model
     )
 
 
-# 对比本地与远端 manifest，返回需要同步的文件列表。
+# Compare local vs remote manifests, returning the file list that needs syncing.
 def compute_sync_diff(local: ModelManifest, remote: ModelManifest) -> list[FileEntry]:
     local_map = {f.path: f for f in local.files}
     remote_map = {f.path: f for f in remote.files}
@@ -191,7 +191,7 @@ def compute_sync_diff(local: ModelManifest, remote: ModelManifest) -> list[FileE
     return diff_files
 
 
-# 网络分区检测与降级管理。
+# Network partition detection and degradation manager.
 class PartitionDetector:
     def __init__(
         self,
@@ -285,7 +285,7 @@ class PartitionDetector:
         }
 
 
-# 集群模型同步管理器。
+# Cluster model sync manager.
 class ClusterSyncManager:
     def __init__(
         self,
@@ -314,12 +314,12 @@ class ClusterSyncManager:
             self._sync_task.cancel()
             self._sync_task = None
 
-    # 获取本地模型的 manifest。
+    # Get the manifest of a local model.
     def get_manifest(self, model_name: str) -> ModelManifest:
         model_dir = os.path.join(self.model_cache_dir, model_name)
         return build_manifest(model_name, model_dir)
 
-    # 增量同步: 对比 manifest，仅下载差异文件。
+    # Incremental sync: compare manifests, download only differing files.
     async def incremental_sync(
         self,
         model_name: str,
@@ -347,7 +347,7 @@ class ClusterSyncManager:
                 resp = await client.get(url, params={"path": safe_rel})
                 model_dir = os.path.join(self.model_cache_dir, model_name)
                 dest = os.path.normpath(os.path.join(model_dir, safe_rel))
-                # 二次确认 dest 仍在 model_dir 内
+                # Re-confirm dest still lies inside model_dir
                 if not dest.startswith(os.path.normpath(model_dir) + os.sep) and dest != os.path.normpath(model_dir):
                     raise ValueError(f"逃逸目标目录: {dest!r}")
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -360,7 +360,7 @@ class ClusterSyncManager:
         logger.info(f"增量同步完成: {model_name}, {synced}/{len(diff_files)} files")
         return {"model_name": model_name, "synced": synced, "total_diff": len(diff_files)}
 
-    # 触发异步同步任务。
+    # Trigger an async sync task.
     def trigger_sync(self, model_name: str, source_host: str, source_port: int = 11452) -> None:
         self._sync_queue.put_nowait((model_name, source_host, source_port))
         logger.info(f"同步任务入队: {model_name} from {source_host}")
@@ -385,12 +385,13 @@ class ClusterSyncManager:
             except Exception as e:
                 logger.error(f"同步循环处理失败: {model_name}, {e}")
 
-    # 采集本节点硬件负载。
+    # Collect this node's hardware load.
     #
-    # #64 修复: 原 system_profiler SPDisplaysDataType VRAM parse 是 `pass` no-op
-    # → gpu_memory_*_gb 恒 0.0 (Apple Silicon 统一内存无独立 VRAM, 且 parse 没填字段)。
-    # 改抓本地 fusion-mlx /v1/health memory 块 (mx.metal.get_active_memory 派生),
-    # 底座未运行 → 0.0 (离线安全)。psutil RAM/disk/cpu 不变。
+    # Issue #64 fix: the original system_profiler SPDisplaysDataType VRAM parse was a `pass` no-op
+    # -> gpu_memory_*_gb always 0.0 (Apple Silicon unified memory has no discrete VRAM,
+    # and the parse never filled the fields).
+    # Switched to fetching the local fusion-mlx /v1/health memory block (derived from mx.metal.get_active_memory);
+    # engine not running -> 0.0 (offline safe). psutil RAM/disk/cpu unchanged.
     #
     def collect_load_report(self) -> NodeLoadReport:
         try:
@@ -402,7 +403,7 @@ class ClusterSyncManager:
         except ImportError:
             logger.warning("psutil 未安装，负载报告不可用")
             return NodeLoadReport(node_id=self.node_id, reported_at=time.time())
-        # #64: 抓 MLX Metal 显存 (sync, 2s 超时, 底座未运行返 None → 0.0)。
+        # Issue #64: fetch MLX Metal memory (sync, 2s timeout, engine not running returns None -> 0.0).
         from fusion_multi_node.agent.mlx_memory import fetch_mlx_memory_sync
 
         _mlx_url = os.environ.get("FUSION_MLX_URL") or "http://localhost:11434"  #130

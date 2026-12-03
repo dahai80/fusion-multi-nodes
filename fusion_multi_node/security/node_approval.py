@@ -1,13 +1,19 @@
-# M6-03 新节点接入审批 — 防止未授权节点自动加入集群。
+# M6-03 new-node join approval — prevents unauthorized nodes from auto-joining the cluster.
+# #143: persist approval state — approved/rejected/pending atomically written to
+# approvals.json so a master restart no longer demotes approved nodes back to
+# pending (the 403/404 re-registration loop).
 
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -38,14 +44,56 @@ class ApprovalRequest:
         if not self.requested_at:
             self.requested_at = time.time()
 
+    # #143: serialization — persist approval decisions only (cluster_secret_hash is
+    # a hash, not a plaintext secret, safe on disk).
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "node_id": self.node_id,
+            "hostname": self.hostname,
+            "ip_address": self.ip_address,
+            "port": self.port,
+            "cluster_secret_hash": self.cluster_secret_hash,
+            "requested_at": self.requested_at,
+            "status": self.status.value,
+            "approved_by": self.approved_by,
+            "approved_at": self.approved_at,
+            "reject_reason": self.reject_reason,
+            "metadata": self.metadata,
+        }
 
-# 节点接入审批管理器。
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> ApprovalRequest:
+        return cls(
+            request_id=d.get("request_id", ""),
+            node_id=d.get("node_id", ""),
+            hostname=d.get("hostname", ""),
+            ip_address=d.get("ip_address", ""),
+            port=int(d.get("port", 0)),
+            cluster_secret_hash=d.get("cluster_secret_hash", ""),
+            requested_at=float(d.get("requested_at", 0.0)),
+            status=ApprovalStatus(d.get("status", "pending")),
+            approved_by=d.get("approved_by", ""),
+            approved_at=float(d.get("approved_at", 0.0)),
+            reject_reason=d.get("reject_reason", ""),
+            metadata=d.get("metadata", {}) or {},
+        )
+
+
+# Node join approval manager.
+#
+# #143: persist approval state — defaults to ~/.fusion/multi-node/approvals.json
+# (env FUSION_APPROVALS_FILE override), atomic tmp+replace, mode 0600. Master
+# restart restores all decisions (approved/rejected survive restarts, pending
+# is TTL-pruned on load). Save failure degrades to warning without breaking
+# the approval hot path (same pattern as audit_log).
 class NodeApprovalManager:
     def __init__(
         self,
         auto_approve_patterns: list[str] | None = None,
         max_pending: int = 100,
         approval_ttl_seconds: float = 3600.0,
+        persist_path: str = "",
     ):
         self._pending: dict[str, ApprovalRequest] = {}
         self._approved: dict[str, ApprovalRequest] = {}
@@ -53,6 +101,71 @@ class NodeApprovalManager:
         self._auto_patterns = auto_approve_patterns or []
         self._max_pending = max_pending
         self._approval_ttl = approval_ttl_seconds
+        self._persist_path = Path(
+            persist_path
+            or os.environ.get("FUSION_APPROVALS_FILE", "")
+            or str(Path.home() / ".fusion" / "multi-node" / "approvals.json")
+        )
+        self._load()
+
+    # #143: atomically persist all approval state. Failure logs a warning only —
+    # the approval hot path is unaffected.
+    def _save(self) -> None:
+        try:
+            self._persist_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(self._persist_path.parent, 0o700)
+            except OSError:
+                pass
+            tmp = self._persist_path.with_suffix(self._persist_path.suffix + ".tmp")
+            with open(tmp, "w") as f:
+                json.dump(
+                    {
+                        "approved": [r.to_dict() for r in self._approved.values()],
+                        "pending": [r.to_dict() for r in self._pending.values()],
+                        "rejected": [r.to_dict() for r in self._rejected.values()],
+                        "saved_at": time.time(),
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self._persist_path)
+            try:
+                os.chmod(self._persist_path, 0o600)
+            except OSError:
+                pass
+        except Exception as e:
+            logger.warning(f"#143 审批状态落盘失败 (不影响审批主路径): {e}")
+
+    # #143: startup restore. Pending entries past TTL are dropped; approved and
+    # rejected survive restarts.
+    def _load(self) -> None:
+        if not self._persist_path.exists():
+            return
+        try:
+            data = json.loads(self._persist_path.read_text())
+        except Exception as e:
+            logger.warning(f"#143 审批状态恢复读盘失败 (从空状态启动): {e}")
+            return
+        now = time.time()
+        for key, target in (("approved", self._approved), ("rejected", self._rejected), ("pending", self._pending)):
+            for d in data.get(key, []) or []:
+                try:
+                    req = ApprovalRequest.from_dict(d)
+                    if not req.node_id:
+                        continue
+                    if key == "pending" and now - req.requested_at > self._approval_ttl:
+                        continue
+                    target[req.node_id] = req
+                except Exception as e:
+                    logger.warning(f"#143 审批状态恢复跳过无效条目: {e}")
+        if self._approved or self._rejected or self._pending:
+            logger.info(
+                f"#143 审批状态已恢复: {len(self._approved)} approved / "
+                f"{len(self._pending)} pending / {len(self._rejected)} rejected"
+            )
 
     def request_join(
         self,
@@ -83,11 +196,13 @@ class NodeApprovalManager:
             req.approved_by = "auto"
             req.approved_at = time.time()
             self._approved[node_id] = req
+            self._save()
             logger.info(f"节点自动审批通过: {node_id} ({hostname}/{ip_address})")
             return req
         self._pending[node_id] = req
         if len(self._pending) > self._max_pending:
             self._cleanup_expired_pending()
+        self._save()
         logger.info(f"节点加入请求: {node_id} ({hostname}/{ip_address}), 等待审批")
         return req
 
@@ -100,6 +215,7 @@ class NodeApprovalManager:
         req.approved_by = approved_by
         req.approved_at = time.time()
         self._approved[node_id] = req
+        self._save()
         logger.info(f"节点审批通过: {node_id} (by {approved_by})")
         return True
 
@@ -111,6 +227,7 @@ class NodeApprovalManager:
         req.status = ApprovalStatus.REJECTED
         req.reject_reason = reason
         self._rejected[node_id] = req
+        self._save()
         logger.info(f"节点审批拒绝: {node_id} ({reason})")
         return True
 
@@ -130,12 +247,14 @@ class NodeApprovalManager:
         req.status = ApprovalStatus.REJECTED
         req.reject_reason = "准入资格被撤销"
         self._rejected[node_id] = req
+        self._save()
         logger.info(f"节点准入撤销: {node_id}")
         return True
 
     def _check_auto_approve(self, hostname: str, ip_address: str) -> bool:
-        # 精确匹配优先: CIDR/IP → ipaddress 网段包含判定 (避免 "172." 子串过匹配公网)。
-        # 非 CIDR (如 "192.168." 前缀 / "192.168.*" 通配 / 主机名) → 回退子串/通配。
+        # Exact matching first: CIDR/IP → ipaddress network containment check (avoids "172." substring over-matching
+        # public IPs).
+        # Non-CIDR (e.g. "192.168." prefix / "192.168.*" wildcard / hostname) → fall back to substring/wildcard.
         try:
             ip = ipaddress.ip_address(ip_address)
         except ValueError:
@@ -149,7 +268,7 @@ class NodeApprovalManager:
                     continue
                 except ValueError:
                     pass
-            # 非 CIDR: 主机名走子串; IP 走通配 ("*" → ".*" 正则) 兼容旧配置。
+            # Non-CIDR: hostname via substring; IP via wildcard ("*" → ".*" regex) for backward-compatible config.
             if pattern in hostname:
                 return True
             if "*" in pattern and ip is not None:

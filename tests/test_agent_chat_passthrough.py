@@ -1,11 +1,11 @@
-# GAP-8 Phase F3 — agent /api/v1/chat/completions 透传路由单测。
+# GAP-8 Phase F3 — agent /api/v1/chat/completions passthrough route unit tests.
 #
-# 覆盖:
-# - 非流式 → FusionMLXBackend.chat (假后端) → 200 原生 OpenAI 格式。
-# - 流式 → 透传 fusion-mlx SSE 字节流 (注入 FakeMLX transport)。
-# - 非法 model (路径穿越) → 400。
-# - 无效 token → 401 (BearerAuthMiddleware)。
-# - worker 角色缺 TASK_EXECUTE → 403 (权限强制)。
+# Covers:
+# - Non-stream -> FusionMLXBackend.chat (fake backend) -> 200 native OpenAI format.
+# - Stream -> passthrough of fusion-mlx SSE byte stream (injected FakeMLX transport).
+# - Invalid model (path traversal) -> 400.
+# - Invalid token -> 401 (BearerAuthMiddleware).
+# - worker role missing TASK_EXECUTE -> 403 (permission enforcement).
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ TEST_TOKEN = "test-cluster-token"
 AUTH_HEADERS = {"Authorization": f"Bearer {TEST_TOKEN}"}
 
 
-# 继承 FusionMLXBackend 过 isinstance; 重写 chat 免真 HTTP。
+# Subclasses FusionMLXBackend to pass isinstance; overrides chat to skip real HTTP.
 class FakeMLXBackend(FusionMLXBackend):
     def __init__(self, node_id: str = "agent-x"):
         super().__init__(base_url="http://fake-mlx", api_key="")
@@ -65,9 +65,9 @@ def _client(server: AgentServer) -> AsyncClient:
     return AsyncClient(transport=ASGITransport(app=server.app), base_url="http://test")
 
 
-# agent /api/v1/chat/completions 透传路由单测。
+# agent /api/v1/chat/completions passthrough route unit tests.
 class TestAgentChatPassthrough:
-    # 非流式 → 200 原生 OpenAI 格式, 经 FusionMLXBackend.chat。
+    # Non-stream -> 200 native OpenAI format via FusionMLXBackend.chat.
     @pytest.mark.asyncio
     async def test_nonstream_chat(self):
         server, backend = _make_server()
@@ -87,7 +87,7 @@ class TestAgentChatPassthrough:
         assert backend.chat_calls, "backend.chat 未被调用"
         assert backend.chat_calls[0]["model"] == "test-model"
 
-    # 流式 → 透传 fusion-mlx SSE 字节流 (注入 FakeMLX transport)。
+    # Stream -> passthrough of fusion-mlx SSE byte stream (injected FakeMLX transport).
     @pytest.mark.asyncio
     async def test_stream_sse(self):
         backend = FakeMLXBackend()
@@ -127,7 +127,7 @@ class TestAgentChatPassthrough:
         finally:
             await fake_client.aclose()
 
-    # 非法 model (含 / 路径穿越) → 400。
+    # Invalid model (contains / path traversal) -> 400.
     @pytest.mark.asyncio
     async def test_invalid_model_400(self):
         server, backend = _make_server()
@@ -144,7 +144,7 @@ class TestAgentChatPassthrough:
         assert "非法 model" in resp.text
         assert not backend.chat_calls, "非法 model 不应触达后端"
 
-    # 无 token → 401 (BearerAuthMiddleware)。
+    # Missing token -> 401 (BearerAuthMiddleware).
     @pytest.mark.asyncio
     async def test_no_token_401(self):
         server, _ = _make_server()
@@ -155,7 +155,7 @@ class TestAgentChatPassthrough:
             )
         assert resp.status_code == 401, resp.text
 
-    # 空 model → 400。
+    # Empty model -> 400.
     @pytest.mark.asyncio
     async def test_empty_model_400(self):
         server, _ = _make_server()

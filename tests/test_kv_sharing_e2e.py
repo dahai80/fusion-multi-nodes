@@ -1,10 +1,12 @@
-# S4 E2E 跨节点 KV 缓存共享 — 真 ASGI 路由, 非单元 mock。
+# S4 E2E cross-node KV cache sharing — real ASGI routes, not unit mocks.
 #
-# 真实链: 两 AgentServer 真 FastAPI → PortRoutingTransport 路由 → /api/kv/* 路由
-# (store_local 直接注入 / lookup 经 HTTP / warm 经 HTTP 推送 / transfer 经 HTTP 拉取)。
-# 覆盖 agent_server KV 路由端到端 (原 17/24 文件 mock, KV 跨节点路由零覆盖)。
+# Real chain: two real-FastAPI AgentServers -> PortRoutingTransport routing -> /api/kv/* routes
+# (store_local injected directly / lookup over HTTP / warm pushed over HTTP / transfer pulled over HTTP).
+# Covers the agent_server KV routes end-to-end (previously 17/24 files mocked, with zero coverage of cross-node KV
+# routes).
 #
-# KV 缓存为纯本地数据 (非模型张量), 用合成 KVCacheEntry 验路由链路, 不需真 fusion-mlx。
+# KV caches are purely local data (not model tensors); synthetic KVCacheEntry verifies the routing chain, no real
+# fusion-mlx needed.
 
 from __future__ import annotations
 
@@ -25,14 +27,14 @@ AUTH_HEADERS = {"Authorization": f"Bearer {TEST_TOKEN}"}
 AGENT_PORT_A = 22457
 AGENT_PORT_B = 22458
 
-# KVSharingManager.lookup_remote/warm_cache 硬编码 127.0.0.1 + :11458 端口;
-# E2E 用 ASGI 路由按端口分发, 故经 monkeypatch build_safe_url + 用 manager 自身
-# _get_http_client 返回路由 transport (免真实端口监听)。
-# 但 lookup_remote 用 sanitize_node_url_part(node_id) 拼 host — node_id 须是合法 host 段。
-# 这里走 warm_cache (nodes 列表) + transfer (source/target) 两条 HTTP 链路。
+# KVSharingManager.lookup_remote/warm_cache hardcode 127.0.0.1 + port :11458;
+# E2E distributes by port over ASGI routes, so it monkeypatches build_safe_url + uses the manager's own
+# _get_http_client returning the routing transport (no real port listening).
+# But lookup_remote builds the host with sanitize_node_url_part(node_id) — node_id must be a valid host segment.
+# Here we exercise two HTTP chains: warm_cache (nodes list) + transfer (source/target).
 
 
-# 按 URL 端口路由到对应 agent ASGI app (复用 P3/P5/S4-数据并行约定)。
+# Route by URL port to the corresponding agent ASGI app (reusing the P3/P5/S4 data-parallel conventions).
 class PortRoutingTransport(AsyncBaseTransport):
     def __init__(self, port_to_app: dict[int, Any]):
         self._port_to_app = port_to_app
@@ -83,7 +85,7 @@ def _make_entry(cache_id: str = "kv-e2e", model_name: str = "llama-1b") -> KVCac
     )
 
 
-# 真实 NodeAgent + AgentServer (无 backend 推理需求, KV 路由不触推理)。
+# Real NodeAgent + AgentServer (no backend inference needed; KV routes never touch inference).
 def _make_agent_server(node_id: str, port: int) -> AgentServer:
     agent = NodeAgent(
         config=AgentConfig(node_id=node_id, cluster_token=TEST_TOKEN, agent_port=port),
@@ -95,11 +97,11 @@ def _make_agent_server(node_id: str, port: int) -> AgentServer:
     return server
 
 
-# 两节点 agent server + 共享路由 transport。
+# Two agent servers + a shared routing transport.
 #
-# warm_cache/transfer 经 manager 拼 URL: http://{node_id}:11458/api/kv/*。
-# 端口 11458 硬编码 (kv_cache_sharing), 不在路由 map。E2E 把 manager 的
-# _get_http_client 换成路由 transport + URL 端口重写 (agent-a→port_a, agent-b→port_b)。
+# warm_cache/transfer build URLs via the manager: http://{node_id}:11458/api/kv/*.
+# Port 11458 is hardcoded (kv_cache_sharing) and absent from the routing map. E2E swaps the manager's
+# _get_http_client for the routing transport + URL port rewriting (agent-a->port_a, agent-b->port_b).
 #
 @pytest.fixture
 async def kv_cluster(monkeypatch):
@@ -111,14 +113,14 @@ async def kv_cluster(monkeypatch):
     node_to_port = {"agent-a": AGENT_PORT_A, "agent-b": AGENT_PORT_B}
 
     def _make_route_http(node_owner: str):
-        # 每个 manager 生成自己的 _get_http_client: 返回路由 client, post 时重写端口
+        # Each manager gets its own _get_http_client: returns a routing client that rewrites the port on post
         async def _route_http(timeout: float = 30.0):
             client = AsyncClient(transport=routing_transport, timeout=timeout)
             orig_post = client.post
 
             async def _post(url, **kw):
                 url_s = str(url)
-                # manager 拼 :11458 (硬编码) — 按 host 段选真实路由端口
+                # Manager builds :11458 (hardcoded) — pick the real routing port by host segment
                 for nid, p in node_to_port.items():
                     if nid in url_s:
                         url_s = url_s.replace(":11458", f":{p}")
@@ -145,10 +147,10 @@ async def kv_cluster(monkeypatch):
         await routing_transport.aclose()
 
 
-# 跨节点 KV 缓存共享端到端 — 真 ASGI 路由 (非单元 mock)。
+# Cross-node KV cache sharing end-to-end — real ASGI routes (not unit mocks).
 class TestKVSharingE2E:
-    # 同节点: store_local 注入 → HTTP /api/kv/lookup 查回。
-    # 验 agent_server lookup 路由 + KVSharingManager 本地索引 round-trip。
+    # Same node: store_local injected -> HTTP /api/kv/lookup returns it.
+    # Verifies the agent_server lookup route + KVSharingManager local index round-trip.
     async def test_kv_store_and_lookup_same_node(self, kv_cluster):
         server_a = kv_cluster["server_a"]
         server_a.kv_manager.store_local(_make_entry(cache_id="c-aaa"))
@@ -162,7 +164,7 @@ class TestKVSharingE2E:
             )
         assert resp.status_code == 200
         data = resp.json()
-        # 契约: {"found": True, "entry": {序列化 KVCacheEntry}}。
+        # Contract: {"found": True, "entry": {serialized KVCacheEntry}}.
         assert data["found"] is True
         entry = data["entry"]
         assert entry["cache_id"] == "c-aaa"
@@ -170,7 +172,7 @@ class TestKVSharingE2E:
         assert len(entry["shards"]) == 1
         logger.info("S4 KV E2E 同节点 store→lookup 通过")
 
-    # lookup 未命中 → 404 (非静默 200 空)。
+    # Lookup miss -> 404 (not a silent empty 200).
     async def test_kv_lookup_missing_returns_404(self, kv_cluster):
         server_a = kv_cluster["server_a"]
         transport = ASGITransport(app=server_a.app)
@@ -182,12 +184,12 @@ class TestKVSharingE2E:
             )
         assert resp.status_code == 404
 
-    # 跨节点 lookup_remote 真链路 — store 在 node-a, node-b 经 HTTP 查回。
+    # Cross-node lookup_remote real chain — store on node-a, node-b looks it up over HTTP.
     #
-    # 验 lookup_remote 解码契约: route 返 {"found":True,"entry":{...}} → manager
-    # _deserialize_entry → 返回 (entry, node_id)。旧 route 返扁平 dict 无 "found"/"entry"
-    # 键 → lookup_remote 永远 None (静默失效); 单元 mock 捏造该形状掩盖此 bug。
-    # 此 E2E 用真 route (非 mock) 锁契约, 防 "假信心测试" 复发。
+    # Verifies the lookup_remote decode contract: route returns {"found":True,"entry":{...}} -> manager
+    # _deserialize_entry -> returns (entry, node_id). The old route returned a flat dict without "found"/"entry"
+    # keys -> lookup_remote always None (silent failure); unit mocks fabricated that shape and masked the bug.
+    # This E2E locks the contract with a real route (no mocks), preventing "false-confidence test" recurrence.
     #
     async def test_kv_lookup_remote_cross_node_contract(self, kv_cluster):
         server_a = kv_cluster["server_a"]
@@ -203,10 +205,10 @@ class TestKVSharingE2E:
         assert node_id == "agent-a"
         logger.info("S4 KV E2E 跨节点 lookup_remote 契约通过 (route→found/entry→decode)")
 
-    # 预热推送: node-a warm_cache → 经路由 HTTP POST node-b /api/kv/warm。
+    # Warm push: node-a warm_cache -> HTTP POST to node-b /api/kv/warm via routing.
     #
-    # 验跨节点 warm HTTP 链路 (manager warm_cache → _get_http_client → 路由 → node-b)。
-    # fixture 已重写 :11458 端口 → 真实路由端口, 故直接调 warm_cache。
+    # Verifies the cross-node warm HTTP chain (manager warm_cache -> _get_http_client -> routing -> node-b).
+    # The fixture already rewrote the :11458 port -> real routing port, so call warm_cache directly.
     #
     async def test_kv_warm_pushes_to_remote_node(self, kv_cluster):
         server_a = kv_cluster["server_a"]
@@ -215,11 +217,11 @@ class TestKVSharingE2E:
             prompts=["Hello world prompt"],
             nodes=["agent-b"],
         )
-        # warm_cache 向 node-b POST /api/kv/warm, node-b 返 200 → success+1
+        # warm_cache POSTs /api/kv/warm to node-b; node-b returns 200 -> success+1
         assert result["success"] >= 1, f"预热失败: {result}"
         logger.info(f"S4 KV E2E 跨节点 warm 推送通过: {result}")
 
-    # /api/kv/stats 路由 — 返 manager 统计。
+    # /api/kv/stats route — returns manager statistics.
     async def test_kv_stats_route(self, kv_cluster):
         server_a = kv_cluster["server_a"]
         server_a.kv_manager.store_local(_make_entry(cache_id="c-stats"))

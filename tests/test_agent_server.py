@@ -1,4 +1,4 @@
-# Agent Server FastAPI 测试。
+# Agent Server FastAPI tests.
 
 import asyncio
 import time
@@ -116,7 +116,7 @@ class TestHealthEndpoint:
 
     @pytest.mark.asyncio
     async def test_health_liveness_checks_present(self, client):
-        # C11: liveness 带本地依赖检查 (disk/mem/fusion_mlx_port)
+        # C11: liveness includes local dependency checks (disk/mem/fusion_mlx_port)
         resp = await client.get("/api/health")
         data = resp.json()
         assert data["role"] == "agent"
@@ -125,7 +125,7 @@ class TestHealthEndpoint:
 
     @pytest.mark.asyncio
     async def test_health_deep_degraded_fusion_mlx_down(self, client):
-        # C11: readiness — fusion-mlx HTTP 探测失败 → degraded
+        # C11: readiness — fusion-mlx HTTP probe failure -> degraded
         resp = await client.get("/api/health/deep")
         data = resp.json()
         assert data["role"] == "agent"
@@ -154,11 +154,12 @@ class TestHealthEndpoint:
 
     @pytest.mark.asyncio
     async def test_health_deep_ok_remote_mlx_via_url(self, mock_agent, mock_kv_manager):
-        # issue #60: 容器化部署 — MLX 在宿主机 (host.docker.internal:11434), 非本机 localhost。
-        # backend.base_url 经 FUSION_MLX_URL env 指向非本机 → readiness 须以 HTTP 探测为准,
-        # 不因本地 socket 探测 localhost:11434 失败而恒 degraded (旧 bug)。
-        # 且 /v1/models 探测须带 api_key Bearer — fusion-mlx 启用鉴权时无头恒 401 (同 issue)。
-        mock_agent._check_service.return_value = False  # 容器内本地 socket 探测必失败
+        # issue #60: containerized deployment — MLX runs on the host (host.docker.internal:11434), not local localhost.
+        # backend.base_url points off-machine via FUSION_MLX_URL env -> readiness must rely on the HTTP probe,
+        # not stay degraded because the local socket probe of localhost:11434 fails (old bug).
+        # Also the /v1/models probe must carry the api_key Bearer — without the header fusion-mlx auth returns 401
+        # (same issue).
+        mock_agent._check_service.return_value = False  # Local socket probe always fails inside a container
         mock_agent._backend.base_url = "http://host.docker.internal:11434"
         mock_agent._backend.api_key = "fg-admin-key"
         server = AgentServer(agent=mock_agent, kv_manager=mock_kv_manager, shared_token=TEST_TOKEN)
@@ -173,12 +174,12 @@ class TestHealthEndpoint:
             async with AsyncClient(transport=transport, base_url="http://test") as c:
                 resp = await c.get("/api/health/deep")
         data = resp.json()
-        # 探测 URL 取 backend.base_url (非本机), 非 localhost:{fusion_mlx_port}。
+        # Probe URL uses backend.base_url (off-machine), not localhost:{fusion_mlx_port}.
         call_args, call_kwargs = mock_client.get.call_args
         assert call_args[0] == "http://host.docker.internal:11434/v1/models"
-        # 探测须带 Bearer api_key — 漏头则 fusion-mlx 鉴权 401 (issue #60 第二半)。
+        # Probe must carry Bearer api_key — missing header means fusion-mlx auth 401 (second half of issue #60).
         assert call_kwargs["headers"]["Authorization"] == "Bearer fg-admin-key"
-        # 非本机 MLX → fusion_mlx_port 取 HTTP 探测结果 (True), 不取本地 socket (False)。
+        # Off-machine MLX -> fusion_mlx_port takes the HTTP probe result (True), not the local socket (False).
         assert data["checks"]["fusion_mlx_port"] is True
         assert data["checks"]["fusion_mlx_ready"] is True
         assert data["status"] == "ok"
@@ -246,8 +247,9 @@ class TestKVLookupEndpoint:
     async def test_kv_lookup_found(self, client, mock_kv_manager):
         entry = _make_kv_entry()
         mock_kv_manager.lookup_local.return_value = entry
-        # mock_kv_manager 为 MagicMock — _serialize_entry 缺返回值。
-        # 用真 manager 序列化同款 entry, 验 route 回传 {"found":True,"entry":{...}} 形状。
+        # mock_kv_manager is a MagicMock — _serialize_entry has no return value.
+        # Serialize the same entry with a real manager and verify the route returns the {"found":True,"entry":{...}}
+        # shape.
         from fusion_multi_node.distributed_mlx.kv_cache_sharing import KVSharingManager
 
         mock_kv_manager._serialize_entry.return_value = KVSharingManager()._serialize_entry(entry)
@@ -261,7 +263,7 @@ class TestKVLookupEndpoint:
         )
         assert resp.status_code == 200
         data = resp.json()
-        # 契约对齐 lookup_remote: {"found": True, "entry": {...}} (非旧扁平 dict)。
+        # Contract aligned with lookup_remote: {"found": True, "entry": {...}} (not the old flat dict).
         assert data["found"] is True
         entry = data["entry"]
         assert entry["cache_id"] == "kv1"
@@ -294,7 +296,7 @@ class TestKVLookupEndpoint:
 class TestKVTransferEndpoint:
     @pytest.mark.asyncio
     async def test_kv_transfer_success(self, client, mock_kv_manager):
-        # 推模型: 路由查本地 lookup_local_by_id → _serialize_entry 回传。
+        # Warm: route looks up lookup_local_by_id -> _serialize_entry responds.
         mock_kv_manager.lookup_local_by_id.return_value = MagicMock(cache_id="kv1")
         mock_kv_manager._serialize_entry.return_value = {"cache_id": "kv1"}
         resp = await client.post(
@@ -312,7 +314,7 @@ class TestKVTransferEndpoint:
 
     @pytest.mark.asyncio
     async def test_kv_transfer_not_found(self, client, mock_kv_manager):
-        # 本地无此 cache_id → 404 (非静默 200)。
+        # cache_id absent locally -> 404 (not a silent 200).
         mock_kv_manager.lookup_local_by_id.return_value = None
         resp = await client.post(
             "/api/kv/transfer",
@@ -343,8 +345,8 @@ class TestKVTransferEndpoint:
 class TestKVWarmEndpoint:
     @pytest.mark.asyncio
     async def test_kv_warm(self, client, mock_kv_manager):
-        # S4: kv_warm 改本地 store_local 契约 (不再跨节点二次远推, 避递归)。
-        # manager.warm_cache 负责跨节点分发, 各 Worker 收此请求只本地预存。
+        # S4: kv_warm switched to the local store_local contract (no second cross-node push, avoiding recursion).
+        # manager.warm_cache handles cross-node fan-out; Workers receiving this request only store locally.
         mock_kv_manager.store_local.return_value = True
         resp = await client.post(
             "/api/kv/warm",
@@ -369,7 +371,7 @@ class TestKVWarmEndpoint:
 
     @pytest.mark.asyncio
     async def test_kv_warm_no_results(self, client, mock_kv_manager):
-        # store_local 拒存 (如超容量) → warmed==0, status==skip。
+        # store_local rejects (e.g. over capacity) -> warmed==0, status==skip.
         mock_kv_manager.store_local.return_value = False
         resp = await client.post(
             "/api/kv/warm",
@@ -387,8 +389,9 @@ class TestKVWarmEndpoint:
 
     @pytest.mark.asyncio
     async def test_kv_warm_builds_entry_from_request(self, client, mock_kv_manager):
-        # E7: 请求字段须正确映射到 KVCacheEntry (model_name/prompt_hash/node_id/size)。
-        # 旧契约断 warm_cache.nodes 透传 — 新契约无 nodes, 改断 store_local 入参正确性。
+        # E7: request fields must map correctly onto KVCacheEntry (model_name/prompt_hash/node_id/size).
+        # Old contract asserted warm_cache.nodes passthrough — the new contract has no nodes; assert store_local input
+        # correctness instead.
         mock_kv_manager.store_local.return_value = True
         await client.post(
             "/api/kv/warm",
@@ -435,8 +438,9 @@ class TestHardwareEndpoint:
 
     @pytest.mark.asyncio
     async def test_hardware_info_runs_off_event_loop(self, client, mock_agent):
-        # P1-2 (审计 §4.5): /api/hardware 经 asyncio.to_thread 调 collect_hardware_info,
-        # 不阻塞事件循环。验证: 调用期间并发 sleep 计时器能推进 (事件循环未被独占)。
+        # P1-2 (audit §4.5): /api/hardware calls collect_hardware_info via asyncio.to_thread,
+        # not blocking the event loop. Verify: a concurrent sleep timer progresses during the call (loop not
+        # monopolized).
         def slow_collect():
             time.sleep(0.05)
             return {"node_id": "test_node", "hostname": "mac-test"}
@@ -445,12 +449,13 @@ class TestHardwareEndpoint:
         loop_marker = asyncio.create_task(self._background_counter())
         resp = await client.get("/api/hardware", headers=AUTH_HEADERS)
         assert resp.status_code == 200
-        # 后台计时器与请求并发跑; to_thread 不阻塞事件循环 → 后台任务能推进
+        # Background timer runs concurrently with the request; to_thread does not block the loop -> the background task
+        # progresses
         await loop_marker
 
     @staticmethod
     async def _background_counter():
-        # 事件循环健康标志: 连续 5 次 10ms sleep 累计应 ~50ms, 不被同步调用卡死。
+        # Event loop health probe: 5 consecutive 10ms sleeps should total ~50ms, not stall on a sync call.
         for _ in range(5):
             await asyncio.sleep(0.01)
 
@@ -477,13 +482,13 @@ class TestAgentServerStart:
         assert agent_server._uvicorn_server is mock_server
         mock_server.serve.assert_called_once()
 
-    # issue #25: 端口被占用 → OSError 带冲突端口提示, 非通用 bind 错误。
+    # issue #25: port already in use -> OSError with a conflicting-port hint, not a generic bind error.
     @pytest.mark.asyncio
     async def test_start_port_conflict_raises_with_hint(self, agent_server):
         mock_uvicorn = MagicMock()
         mock_config = MagicMock()
         mock_server = MagicMock()
-        # bind 失败 — Address already in use
+        # bind failure — Address already in use
         mock_server.serve = AsyncMock(side_effect=OSError(48, "Address already in use"))
         mock_uvicorn.Config.return_value = mock_config
         mock_uvicorn.Server.return_value = mock_server
@@ -491,7 +496,7 @@ class TestAgentServerStart:
             with pytest.raises(OSError, match="11445.*fusion-comfyui"):
                 await agent_server.start(host="127.0.0.1", port=11445)
 
-    # 未知冲突端口 → OSError 仍抛 (无 hint 但含端口号)。
+    # Unknown conflicting port -> OSError still raised (no hint but contains the port number).
     @pytest.mark.asyncio
     async def test_start_port_conflict_no_known_conflict(self, agent_server):
         mock_uvicorn = MagicMock()
@@ -520,7 +525,7 @@ class TestAgentServerStop:
 
 
 class TestAgentServerKVPersistenceLifecycle:
-    # P1-9: AgentServer.start 恢复 KV 缓存, stop 落盘 — 真 KVSharingManager + tmp_path。
+    # P1-9: AgentServer.start restores the KV cache, stop persists it — real KVSharingManager + tmp_path.
     @pytest.mark.asyncio
     async def test_start_loads_and_stop_saves_kv_cache(self, mock_agent, tmp_path):
         import json
@@ -528,7 +533,7 @@ class TestAgentServerKVPersistenceLifecycle:
         from fusion_multi_node.distributed_mlx.kv_cache_sharing import KVSharingManager
 
         persist = tmp_path / "kv_cache.json"
-        # 先写一份已落盘的缓存 (模拟上一次运行 stop 时落盘)
+        # First write an already-persisted cache (simulating a stop from a previous run)
         mgr1 = KVSharingManager(enable_compression=False, persist_path=str(persist))
         mgr1.store_local(
             KVCacheEntry(
@@ -555,7 +560,7 @@ class TestAgentServerKVPersistenceLifecycle:
         )
         assert mgr1.save() is True
 
-        # 新 server 用同一 persist_path — start() 应恢复 c1
+        # New server with the same persist_path — start() should restore c1
         mgr2 = KVSharingManager(enable_compression=False, persist_path=str(persist))
         server = AgentServer(agent=mock_agent, kv_manager=mgr2, shared_token=TEST_TOKEN)
         mock_uvicorn = MagicMock()
@@ -565,10 +570,10 @@ class TestAgentServerKVPersistenceLifecycle:
         mock_uvicorn.Server.return_value = mock_server
         with patch.dict("sys.modules", {"uvicorn": mock_uvicorn}):
             await server.start(host="127.0.0.1", port=9999)
-        # 恢复后本地缓存应有 c1
+        # Local cache should contain c1 after restore
         assert mgr2.lookup_local("m", "h1") is not None
 
-        # 再存一条新缓存 → stop() 落盘应包含 c1 + c2
+        # Store one more cache -> stop() persistence should contain c1 + c2
         mgr2.store_local(
             KVCacheEntry(
                 cache_id="c2",
@@ -596,43 +601,44 @@ class TestAgentServerKVPersistenceLifecycle:
         mgr = KVSharingManager(enable_compression=False, persist_path=str(persist))
         server = AgentServer(agent=mock_agent, kv_manager=mgr, shared_token=TEST_TOKEN)
         await server.stop()
-        # 无缓存条目 → 落盘 0 条但文件应存在
+        # No cache entries -> 0 entries persisted but the file should exist
         assert persist.exists()
         assert json.loads(persist.read_text(encoding="utf-8"))["entry_count"] == 0
 
-    # P2-3 (审计 §6.3): AgentServer.stop 调 kv_manager.close() 关 httpx + 张量后端,
-    # 修资源泄漏 (旧 stop 仅 save 不 close)。用真 KVSharingManager + 注入未关 httpx 客户端验 close 生效。
+    # P2-3 (audit §6.3): AgentServer.stop calls kv_manager.close() to close httpx + tensor backend,
+    # fixing a resource leak (old stop only saved, never closed). Uses a real KVSharingManager + an unclosed injected
+    # httpx client to verify close takes effect.
     @pytest.mark.asyncio
     async def test_p2_3_stop_calls_kv_manager_close(self, mock_agent, tmp_path):
         from fusion_multi_node.distributed_mlx.kv_cache_sharing import KVSharingManager
 
         mgr = KVSharingManager(enable_compression=False, persist_path=str(tmp_path / "kv.json"))
-        # 触发 _get_http_client 创建 httpx 客户端 (模拟用过跨节点路径)。
+        # Trigger _get_http_client to create the httpx client (simulating prior cross-node use).
         client = await mgr._get_http_client(5.0)
         assert client is not None and not client.is_closed
         server = AgentServer(agent=mock_agent, kv_manager=mgr, shared_token=TEST_TOKEN)
         await server.stop()
-        # close() 后 httpx 客户端已关 (句柄释放, 非泄漏)。
+        # After close() the httpx client is closed (handle released, no leak).
         assert client.is_closed
 
-    # P2-3: kv_manager.close() 抛异常 → stop 不传播 (catch + warning, 不拖垮停服)。
+    # P2-3: kv_manager.close() raises -> stop does not propagate (caught + warning, does not break shutdown).
     @pytest.mark.asyncio
     async def test_p2_3_stop_close_failure_does_not_raise(self, mock_agent, tmp_path):
         mgr = MagicMock()
         mgr.save.side_effect = RuntimeError("盘满")
         mgr.close = AsyncMock(side_effect=RuntimeError("关连接失败"))
         server = AgentServer(agent=mock_agent, kv_manager=mgr, shared_token=TEST_TOKEN)
-        # save + close 均抛, stop 仍正常返回 (两步各自 try/except 容错)。
+        # Both save and close raise, stop still returns normally (each step wrapped in its own try/except).
         await server.stop()
         mgr.save.assert_called_once()
         mgr.close.assert_awaited_once()
 
 
-# P3-2 (审计 §6.11): AgentServer.stop KV 落盘失败升 critical + 上报 master 故障。
+# P3-2 (audit §6.11): AgentServer.stop escalates KV persistence failure to critical + reports the fault to master.
 class TestP3_2KVSaveAlert:
     @pytest.mark.asyncio
     async def test_save_failure_reports_fault(self, tmp_path):
-        # save() 抛异常 → critical 日志 + report_fault 上报 master (best-effort)。
+        # save() raises -> critical log + report_fault to master (best-effort).
         mgr = MagicMock()
         mgr.save.side_effect = RuntimeError("盘满")
         mgr.close = AsyncMock()
@@ -648,7 +654,7 @@ class TestP3_2KVSaveAlert:
 
     @pytest.mark.asyncio
     async def test_save_returns_false_reports_fault(self, tmp_path):
-        # save() 返 False (落盘内部失败不抛) → 同样上报故障。
+        # save() returns False (internal persistence failure without raising) -> fault reported the same way.
         mgr = MagicMock()
         mgr.save.return_value = False
         mgr.close = AsyncMock()
@@ -661,7 +667,7 @@ class TestP3_2KVSaveAlert:
 
     @pytest.mark.asyncio
     async def test_save_success_no_fault(self, tmp_path):
-        # save() 成功 → 不上报故障 (避免噪声)。
+        # save() succeeds -> no fault report (avoid noise).
         mgr = MagicMock()
         mgr.save.return_value = True
         mgr.close = AsyncMock()
@@ -674,7 +680,7 @@ class TestP3_2KVSaveAlert:
 
     @pytest.mark.asyncio
     async def test_report_fault_failure_does_not_break_stop(self, tmp_path):
-        # report_fault 自身失败 (停服期 master 不可达) → 不传播, stop 正常返回。
+        # report_fault itself fails (master unreachable during shutdown) -> not propagated, stop returns normally.
         mgr = MagicMock()
         mgr.save.return_value = False
         mgr.close = AsyncMock()
@@ -686,7 +692,7 @@ class TestP3_2KVSaveAlert:
         mgr.close.assert_awaited_once()
 
 
-# #73 agent /api/supervisor/{op} 路由 — 本机 shell-out fusion-sv CLI。
+# #73 agent /api/supervisor/{op} route — local shell-out to the fusion-sv CLI.
 class TestSupervisorRoutes:
     @pytest.mark.asyncio
     async def test_supervisor_status_route(self, mock_agent, mock_kv_manager):
@@ -732,7 +738,7 @@ class TestSupervisorRoutes:
         assert body["svc"] == "mlx"
 
 
-# #82 常驻节点定时任务路由 — 注册/列表/详情/启停/删除, 非 resident 一律 403。
+# #82 resident-node schedule routes — create/list/detail/enable-disable/delete; non-resident always 403.
 class TestScheduleRoutes:
     async def test_register_denied_when_not_resident(self, mock_agent, agent_server, client, tmp_path):
         from fusion_multi_node.agent.scheduling import ScheduleHost
@@ -762,7 +768,7 @@ class TestScheduleRoutes:
         assert resp.status_code == 200
         body = resp.json()
         assert body["schedule"]["schedule_id"] == "sched-a"
-        # 非法 kind → 400
+        # Invalid kind -> 400
         bad = await client.post("/api/schedules", json={"kind": "cron", "every_seconds": 3600}, headers=AUTH_HEADERS)
         assert bad.status_code == 400
         listing = await client.get("/api/schedules", headers=AUTH_HEADERS)

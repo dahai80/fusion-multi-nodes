@@ -1,4 +1,4 @@
-# utils 模块测试。
+# utils module tests.
 
 import logging
 from logging.handlers import RotatingFileHandler
@@ -45,7 +45,7 @@ class TestSetupLogger:
 
 
 class TestRotatingFileHandler:
-    # P1-16 (审计 §6.4): 设 FUSION_MULTINODE_LOG_FILE 时追加 RotatingFileHandler (有界落盘)。
+    # P1-16 (audit §6.4): FUSION_MULTINODE_LOG_FILE set → append RotatingFileHandler (bounded on-disk log).
 
     def test_env_adds_rotating_handler(self, tmp_path, monkeypatch):
         log_file = tmp_path / "app.log"
@@ -62,7 +62,7 @@ class TestRotatingFileHandler:
         assert len(logger.handlers) == 1
         assert not any(isinstance(h, RotatingFileHandler) for h in logger.handlers)
 
-    # P1-27: 命令行直起 (无 LOG_FILE env) → stderr 提示未落盘, 仍 1 handler 不阻断。
+    # P1-27: direct CLI start (no LOG_FILE env) → stderr notice about no file logging, still 1 handler, non-blocking.
     def test_p1_27_no_env_warns_stderr(self, monkeypatch, capsys):
         monkeypatch.delenv("FUSION_MULTINODE_LOG_FILE", raising=False)
         logger = setup_logger("test_p1_27_hint")
@@ -88,7 +88,8 @@ class TestRotatingFileHandler:
             h.close()
 
     def test_bad_log_path_falls_back_console(self, tmp_path, monkeypatch):
-        # 父目录是文件 → mkdir 失败 → 不阻断, 仍 1 StreamHandler (RotatingFileHandler 建失败跳过)。
+        # parent dir is a file → mkdir fails → non-blocking, still 1 StreamHandler (RotatingFileHandler creation
+        # failure skipped).
         blocker = tmp_path / "blocker"
         blocker.write_text("x")
         monkeypatch.setenv("FUSION_MULTINODE_LOG_FILE", str(blocker / "app.log"))

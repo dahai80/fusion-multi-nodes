@@ -1,4 +1,4 @@
-# FMP 连接管理测试 — 完整覆盖。
+# FMP connection management tests — full coverage.
 
 import asyncio
 import struct

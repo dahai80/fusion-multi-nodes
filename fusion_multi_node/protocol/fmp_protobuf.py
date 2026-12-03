@@ -1,11 +1,11 @@
-# FMP Protobuf 三层协议定义。
+# FMP Protobuf three-layer protocol definitions.
 #
-# 三层结构:
-# - Envelope: 信封层（路由、hop_count、源/目标、序列号）
-# - Control: 控制层（心跳、ACK、流控、断连）
-# - Payload: 业务负载层（序列化数据 + 类型标记）
+# Three-layer structure:
+# - Envelope: envelope layer (routing, hop_count, source/target, sequence number)
+# - Control: control layer (heartbeat, ACK, flow control, disconnect)
+# - Payload: business payload layer (serialized data + type marker)
 #
-# 当 protobuf 不可用时自动降级到 JSON/msgpack 二进制帧。
+# Automatically falls back to JSON/msgpack binary frames when protobuf is unavailable.
 
 from __future__ import annotations
 
@@ -67,7 +67,7 @@ class ControlCode(IntEnum):
     STATE_SYNC_RESP = 8
 
 
-# 信封层 — 路由与跳数控制。
+# Envelope layer — routing and hop-count control.
 @dataclass
 class FMPEnvelope:
     source_id: str
@@ -120,7 +120,7 @@ class FMPEnvelope:
         )
 
 
-# 控制层 — 心跳、ACK、流控。
+# Control layer — heartbeat, ACK, flow control.
 @dataclass
 class FMPControl:
     code: ControlCode
@@ -156,7 +156,7 @@ class FMPControl:
         )
 
 
-# 业务负载层 — 类型标记 + 序列化数据。
+# Business payload layer — type marker + serialized data.
 @dataclass
 class FMPPayload:
     payload_type: PayloadType
@@ -199,7 +199,7 @@ class FMPPayload:
         )
 
 
-# Protobuf 三层协议完整消息。
+# Complete Protobuf three-layer protocol message.
 @dataclass
 class FMPProtoMessage:
     envelope: FMPEnvelope
@@ -319,7 +319,7 @@ class FMPProtoMessage:
         return cls.from_dict(d)
 
 
-# 将消息字典编码为结构化 protobuf — 使用 FMPEnvelope/FMPControl/FMPPayload 字段。
+# Encode a message dict into structured protobuf — uses FMPEnvelope/FMPControl/FMPPayload fields.
 def _try_protobuf_encode(payload_dict: dict[str, Any]) -> bytes | None:
     try:
         import json
@@ -372,7 +372,7 @@ def _try_protobuf_encode(payload_dict: dict[str, Any]) -> bytes | None:
         return None
 
 
-# 从 protobuf 二进制解码为消息字典 — 使用结构化字段。
+# Decode protobuf binary into a message dict — uses structured fields.
 def _try_protobuf_decode(data: bytes) -> dict[str, Any] | None:
     try:
         import json

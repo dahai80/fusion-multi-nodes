@@ -1,10 +1,10 @@
-# GAP-7 (#33) S3 — KV 张量跨节点传输 E2E (合成后端, 无真 fusion-mlx)。
+# GAP-7 (#33) S3 — cross-node KV tensor transfer E2E (synthetic backend, no real fusion-mlx).
 #
-# 真链: master ClusterMaster.sync_kv_cache 编排 → 两 AgentServer 真 ASGI →
-# 源 /api/kv/export (含张量) → 目标 /api/kv/import (store_local 预算) → 返 True。
-# 验证张量字节经 HTTP 跨节点完整 round-trip (满足 #33 验收)。
+# Real chain: master ClusterMaster.sync_kv_cache orchestration -> two real-ASGI AgentServers ->
+# source /api/kv/export (with tensors) -> target /api/kv/import (store_local budget) -> returns True.
+# Verifies tensor bytes round-trip fully across nodes over HTTP (satisfies #33 acceptance).
 #
-# env-gated 真张量测试 (FUSION_E2E_KV_TENSOR=1) 待上游 fusion-mlx issue #650 落地激活。
+# env-gated real tensor tests (FUSION_E2E_KV_TENSOR=1) activate once upstream fusion-mlx issue #650 lands.
 
 from __future__ import annotations
 
@@ -101,7 +101,7 @@ def _make_local_entry() -> KVCacheEntry:
 
 @pytest.fixture
 async def kv_tensor_cluster(monkeypatch):
-    # SSRF 守卫拦 127.0.0.1 — 测试作用域放行 (与现有 dispatch E2E 一致)
+    # SSRF guard blocks 127.0.0.1 — allowed for test scope (consistent with the existing dispatch E2E)
     from fusion_multi_node.master import cluster_master as _cm_mod
     from fusion_multi_node.utils import auth as _auth_mod
 
@@ -110,7 +110,7 @@ async def kv_tensor_cluster(monkeypatch):
 
     server_a = _make_agent_server("agent-a", AGENT_PORT_A, tensor_size=256)
     server_b = _make_agent_server("agent-b", AGENT_PORT_B, tensor_size=256)
-    # 源预存缓存 (无张量 — export_bundle 经合成后端产张量)
+    # Pre-store the source cache (no tensors — export_bundle produces them via the synthetic backend)
     server_a.kv_manager.store_local(_make_local_entry())
 
     route = PortRoutingTransport({AGENT_PORT_A: server_a.app, AGENT_PORT_B: server_b.app})
@@ -119,7 +119,7 @@ async def kv_tensor_cluster(monkeypatch):
     cm._dispatch_http = AsyncClient(transport=route, timeout=30.0)
     cm._dispatch_token = TEST_TOKEN
 
-    # 注册 master 级 KV 条目 + 两在线节点
+    # Register a master-level KV entry + two online nodes
     await cm.register_kv_cache(
         MasterKVEntry(
             cache_id="kv-e2e-tensor",
@@ -148,7 +148,7 @@ async def kv_tensor_cluster(monkeypatch):
 
 class TestKVTensorE2E:
     async def test_sync_kv_cache_returns_true(self, kv_tensor_cluster):
-        # #33 验收: sync_kv_cache 执行张量跨节点传输返 True (非 no-op)。
+        # #33 acceptance: sync_kv_cache performs the cross-node tensor transfer and returns True (not a no-op).
         cm, server_a, server_b = kv_tensor_cluster
         ok = await cm.sync_kv_cache(
             "kv-e2e-tensor",
@@ -160,7 +160,8 @@ class TestKVTensorE2E:
         assert ok is True
 
     async def test_tensor_round_trip_across_nodes(self, kv_tensor_cluster):
-        # 张量字节经 HTTP 跨节点完整保留 — 目标本地查回张量非 None 且长度匹配。
+        # Tensor bytes survive the cross-node HTTP hop fully — the target's local lookup returns non-None with matching
+        # length.
         cm, server_a, server_b = kv_tensor_cluster
         await cm.sync_kv_cache(
             "kv-e2e-tensor",
@@ -175,7 +176,7 @@ class TestKVTensorE2E:
         assert len(got.shards[0].tensor) == 256
 
     async def test_sync_auto_select_target(self, kv_tensor_cluster):
-        # 不传 target_node_id → master 自动选非源在线节点。
+        # No target_node_id -> master automatically picks a non-source online node.
         cm, server_a, server_b = kv_tensor_cluster
         ok = await cm.sync_kv_cache("kv-e2e-tensor", "llama-1b", "agent-a", 0.1)
         assert ok is True
@@ -189,14 +190,14 @@ class TestKVTensorE2E:
 
 
 class TestKVTensorStreamingMemory:
-    # P0-3: 流式二进制协议 — 大张量 (10MB) 跨节点 round-trip 字节完整,
-    # 峰值内存 < 2× 单份原始字节 (旧 base64+JSON 路径峰值 ~3× 含 base64 膨胀 + JSON 解析)。
+    # P0-3: streaming binary protocol — a large tensor (10MB) round-trips across nodes byte-intact,
+    # peak memory < 2x one copy of raw bytes (the old base64+JSON path peaked ~3x with base64 expansion + JSON parsing).
 
     async def test_large_tensor_streaming_round_trip(self, kv_tensor_cluster):
         import tracemalloc
 
         cm, server_a, server_b = kv_tensor_cluster
-        # 源合成张量 10MB (SyntheticKVTransport tensor_size=10*1024*1024)
+        # Source synthetic tensor 10MB (SyntheticKVTransport tensor_size=10*1024*1024)
         server_a.kv_manager._transport = SyntheticKVTransport(tensor_size=10 * 1024 * 1024)
         server_a.kv_manager.store_local(_make_local_entry())
 
@@ -210,24 +211,27 @@ class TestKVTensorStreamingMemory:
         got = server_b.kv_manager.lookup_local_by_id("kv-e2e-tensor")
         assert got is not None and got.shards[0].tensor is not None
         assert len(got.shards[0].tensor) == 10 * 1024 * 1024, "10MB 张量字节完整保留"
-        # P0-3 核心收益 = 二进制协议不经 base64/JSON 膨胀 (wire 上 octet-stream, 非 JSON bundle)。
-        # 峰值内存含 3 份并发副本 (源生成 + master 中转 + 目标 store) + httpx/starlette 缓冲,
-        # 绝对值随环境波动 — 仅记录供审计, 不硬断言 (旧 base64+JSON 路径同规模 ~6×+ 含膨胀)。
+        # P0-3 core benefit = the binary protocol avoids base64/JSON expansion (octet-stream on the wire, not a JSON
+        # bundle).
+        # Peak memory includes 3 concurrent copies (source generation + master relay + target store) + httpx/starlette
+        # buffers,
+        # absolute values vary by environment — recorded for audit only, not hard-asserted (the old base64+JSON path
+        # was ~6x+ at this size with expansion).
         stats = snapshot_after.compare_to(snapshot_before, "lineno")
         peak = sum(s.size_diff for s in stats if s.size_diff > 0)
         logger.info("P0-3 流式 10MB 张量峰值内存: %d 字节 (%.1f× 原始)", peak, peak / (10 * 1024 * 1024))
 
 
 class TestRealTensorE2EGated:
-    # 真张量 E2E (MLXKVTransport) — env-gated, 待上游 fusion-mlx issue #650 落地。
-    # 合成后端已满足 #33 验收; 真张量为 env-gated bonus。
+    # Real tensor E2E (MLXKVTransport) — env-gated, pending upstream fusion-mlx issue #650.
+    # The synthetic backend satisfies #33 acceptance; real tensors are an env-gated bonus.
 
     @pytest.mark.skipif(
         os.environ.get("FUSION_E2E_KV_TENSOR") != "1",
         reason="真张量 KV E2E 需 FUSION_E2E_KV_TENSOR=1 + 上游 fusion-mlx issue #650",
     )
     async def test_mlx_transport_endpoints(self):
-        # 仅当 #650 落地后运行 — 验 MLXKVTransport 调 /distributed/kv_cache/export|import。
+        # Runs only after #650 lands — verifies MLXKVTransport calls /distributed/kv_cache/export|import.
         t = MLXKVTransport()
         exported = await t.export_tensor("c-real", "llama-1b", "agent-a")
         if exported is None:
@@ -238,12 +242,12 @@ class TestRealTensorE2EGated:
 
 
 class TestP2_2MlxTransportSSRF:
-    # P2-2 (审计 §3.5): MLXKVTransport 构造校验出站 host — 云元数据/链路本地 host
-    # raise RuntimeError fail-closed; localhost/127.0.0.1/私网合法放行。
+    # P2-2 (audit §3.5): MLXKVTransport validates the outbound host at construction — cloud-metadata/link-local hosts
+    # raise RuntimeError fail-closed; localhost/127.0.0.1/private ranges pass.
 
     def test_default_localhost_allowed(self, monkeypatch):
         monkeypatch.delenv("FUSION_MLX_URL", raising=False)
-        t = MLXKVTransport()  #130: 默认 http://localhost:11434 (fusion-mlx 实际端口) → 合法
+        t = MLXKVTransport()  #130: default http://localhost:11434 (actual fusion-mlx port) -> valid
         assert t._base_url == "http://localhost:11434"
 
     def test_explicit_127_allowed(self):
@@ -257,9 +261,9 @@ class TestP2_2MlxTransportSSRF:
     @pytest.mark.parametrize(
         "evil",
         [
-            "http://169.254.169.254:80",  # 云元数据链路本地
-            "http://0.0.0.0:80",  # 未指定
-            "http://224.0.0.1:80",  # 多播
+            "http://169.254.169.254:80",  # Cloud metadata / link-local
+            "http://0.0.0.0:80",  # Unspecified
+            "http://224.0.0.1:80",  # Multicast
         ],
     )
     def test_restricted_hosts_raise(self, evil):
@@ -275,4 +279,4 @@ class TestP2_2MlxTransportSSRF:
         monkeypatch.setenv("FUSION_MLX_URL", "http://localhost:11432")
         t = MLXKVTransport()
         assert t._base_url == "http://localhost:11432"
-        assert t._client is None  # 构造不发请求, 惰性 client
+        assert t._client is None  # Construction issues no requests; the client is lazy

@@ -1,8 +1,8 @@
-# fusion-mlx Metal 显存采集 — 经 GET /v1/health 抓 MLX 活动内存。
+# fusion-mlx Metal VRAM collection — scrapes MLX active memory via GET /v1/health.
 #
-# issue #64: Apple Silicon 统一内存无独立显存, 真实 GPU/Metal 占用须从底座
-# mx.metal.get_active_memory() 派生。多节点不引 mlx 依赖 (非声明依赖), 改走
-# 本地 loopback HTTP 抓 fusion-mlx /v1/health 返回的 memory 块。
+# issue #64: Apple Silicon unified memory has no discrete VRAM; real GPU/Metal usage must be derived from the backend's
+# mx.metal.get_active_memory(). multi-nodes does not pull in the mlx dependency (not a declared dependency), instead
+# going through local loopback HTTP to scrape the memory block returned by fusion-mlx /v1/health.
 
 from __future__ import annotations
 
@@ -16,10 +16,10 @@ logger = logging.getLogger(__name__)
 _GB = 1024**3
 
 
-# 抓 fusion-mlx /v1/health memory 块, 返回 {active_gb, cache_gb, peak_gb, total_gb, oom_risk}。
+# Scrape the fusion-mlx /v1/health memory block, returns {active_gb, cache_gb, peak_gb, total_gb, oom_risk}.
 #
-# 离线安全: 连接错误/超时/非 200 一律返 None (调用方回落 0.0, 不拖垮心跳)。
-# api_key 空 → 不发 Authorization 头 (匿名探测, 兼容未启鉴权底座)。
+# Offline safe: connection error/timeout/non-200 always returns None (caller falls back to 0.0, heartbeat unaffected).
+# Empty api_key → no Authorization header sent (anonymous probe, compatible with backends without auth).
 #
 async def fetch_mlx_memory(base_url: str, api_key: str = "", timeout: float = 2.0) -> dict[str, Any] | None:
     url = f"{base_url.rstrip('/')}/v1/health"
@@ -41,7 +41,7 @@ async def fetch_mlx_memory(base_url: str, api_key: str = "", timeout: float = 2.
         cache_b = float(mem.get("mlx_cache_bytes", 0) or 0)
         peak_b = float(mem.get("mlx_peak_bytes", 0) or 0)
         total_b = float(mem.get("total_bytes", 0) or 0)
-        # oom_risk: fusion-mlx 实测放顶层 (非 memory 块内), 回退读顶层。
+        # oom_risk: fusion-mlx actually puts it at the top level (not inside the memory block); fall back to top.
         oom_risk = mem.get("oom_risk")
         if oom_risk is None and isinstance(data, dict):
             oom_risk = data.get("oom_risk")
@@ -61,7 +61,7 @@ async def fetch_mlx_memory(base_url: str, api_key: str = "", timeout: float = 2.
         return None
 
 
-# 同步版本 — 供 collect_load_report (to_thread 内) 复用同一逻辑。
+# Synchronous version — lets collect_load_report (inside to_thread) reuse the same logic.
 def fetch_mlx_memory_sync(base_url: str, api_key: str = "", timeout: float = 2.0) -> dict[str, Any] | None:
     url = f"{base_url.rstrip('/')}/v1/health"
     headers: dict[str, str] = {}

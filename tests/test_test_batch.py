@@ -1,17 +1,17 @@
-# #79 测试批次编排协议测试。
+# #79 test-batch orchestration protocol tests.
 #
-# 验证:
-# (a) POST /api/test/batches 派发多个 test job → batch_id + assignments。
-# (b) GET /api/test/batches/{id} 状态派生 (pending/running/completed/partial/failed)。
-# (c) GET /api/test/batches/{id}/report 聚合 summary (total/passed/failed/running/pending)。
-# (d) NodeInfo.drivers 字段经注册 + /api/nodes 暴露。
-# (e) select_nodes driver 匹配 — required_capability 命中 drivers。
-# (f) test_exec_disabled 默认关 — agent 拒执行。
-# (g) 404 未知 batch。
-# (h) 持久化 — batch 元数据 snapshot/restore。
+# Verifies:
+# (a) POST /api/test/batches dispatches multiple test jobs → batch_id + assignments.
+# (b) GET /api/test/batches/{id} derived status (pending/running/completed/partial/failed).
+# (c) GET /api/test/batches/{id}/report aggregated summary (total/passed/failed/running/pending).
+# (d) NodeInfo.drivers field exposed via registration + /api/nodes.
+# (e) select_nodes driver matching — required_capability hits drivers.
+# (f) test_exec disabled by default — agent refuses execution.
+# (g) 404 for unknown batch.
+# (h) persistence — batch metadata snapshot/restore.
 #
-# 走 ASGITransport (无真 TCP), Bearer 鉴权 TEST_TOKEN。master._dispatch_to_node mock
-# 避免真实 HTTP 派发, 让 _dispatch_data 自然 finalize (状态派生走真实路径)。
+# Uses ASGITransport (no real TCP), Bearer auth TEST_TOKEN. master._dispatch_to_node is mocked
+# to avoid real HTTP dispatch, letting _dispatch_data finalize naturally (status derivation takes the real path).
 
 from __future__ import annotations
 
@@ -70,7 +70,7 @@ async def env(tmp_path, monkeypatch):
         await m.stop()
 
 
-# Mock _dispatch_to_node 返指定结果, _dispatch_data 自然 finalize。
+# Mock _dispatch_to_node returns the given result; _dispatch_data finalizes naturally.
 def _mock_dispatch(master: ClusterMaster, exit_code=0, error=""):
 
     async def _fake(client, task, nid, nodes_snap, token, **kw):
@@ -110,7 +110,8 @@ class TestTestBatchSubmit:
             assert a["node_id"] == "n1"
 
     async def test_submit_batch_no_driver_node_queued(self, env):
-        # n1 只广告 "test", 要求 "pytest" → 选不到节点 → 入队 (P1-H 节点不足入队, 非 503)。
+        # n1 advertises only "test", job requires "pytest" → no node selectable → queued (P1-H: insufficient nodes
+        # queue, not 503).
         r = await _submit_batch(
             env["client"],
             [{"job_id": "j1", "command": ["pytest"], "required_driver": "pytest", "timeout": 30}],
@@ -121,7 +122,7 @@ class TestTestBatchSubmit:
         assert body["assignments"][0]["node_id"] == ""
 
     async def test_submit_batch_invalid_command_400(self, env):
-        # 空命令 list → Pydantic 通过 (list[str] 允许空), 路由 400 校验拦截。
+        # empty command list → passes Pydantic (list[str] allows empty), blocked by route 400 validation.
         r = await _submit_batch(
             env["client"],
             [{"job_id": "j1", "command": [], "required_driver": "test", "timeout": 30}],
@@ -137,7 +138,7 @@ class TestTestBatchStatus:
             [{"job_id": "j1", "command": ["echo", "ok"], "required_driver": "test", "timeout": 30}],
         )
         batch_id = r.json()["batch_id"]
-        # 派发后台 finalize, 轮询至终态。
+        # dispatch finalizes in the background; poll until terminal state.
         status = ""
         for _ in range(20):
             g = await env["client"].get(f"/api/test/batches/{batch_id}", headers=AUTH_HEADERS)
@@ -177,7 +178,7 @@ class TestTestBatchStatus:
 
 class TestTestBatchReport:
     async def test_report_aggregation(self, env):
-        # 2 job: 一个 exit 0, 一个 exit 1 → partial, summary passed=1 failed=1。
+        # 2 jobs: one exit 0, one exit 1 → partial, summary passed=1 failed=1.
         call = {"i": 0}
 
         async def _fake(client, task, nid, nodes_snap, token, **kw):
@@ -225,7 +226,7 @@ class TestNodeDrivers:
 
 class TestSelectNodesDriverMatch:
     async def test_select_nodes_driver_match(self, env):
-        # n1 drivers=["test"], job required_capability="test" → 命中。
+        # n1 drivers=["test"], job required_capability="test" → match.
         nodes = await env["m"].select_nodes(
             mode=None,
             required_memory_gb=1.0,
@@ -236,7 +237,7 @@ class TestSelectNodesDriverMatch:
         assert nodes[0].node_id == "n1"
 
     async def test_select_nodes_driver_miss(self, env):
-        # required_capability="pytest" → n1 不命中 → 空。
+        # required_capability="pytest" → n1 no match → empty.
         nodes = await env["m"].select_nodes(
             mode=None,
             required_memory_gb=1.0,
@@ -267,7 +268,7 @@ class TestTestExecDisabled:
     async def test_execute_test_disabled_default(self, tmp_path):
         from fusion_multi_node.agent.node_agent import AgentConfig, NodeAgent
 
-        # 默认 test_exec_enabled=False (无 FUSION_NODE_TEST_EXEC env)。
+        # default test_exec_enabled=False (no FUSION_NODE_TEST_EXEC env).
         cfg = AgentConfig(node_id="n_disabled", cluster_token=TEST_TOKEN)
         assert cfg.test_exec_enabled is False
         assert "test" not in cfg.drivers

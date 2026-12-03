@@ -1,8 +1,8 @@
-# Task Sharding — 任务分片类型、自动分片算法、结果合并。
+# Task Sharding - task shard types, auto-sharding algorithms, result merging.
 #
-# M5-01: ShardingType 枚举 (inference/ast/vectorize)
-# M5-02: 自动分片算法 (by file/document/batch)
-# M5-05: 分片结果合并/聚合
+# M5-01: ShardingType enum (inference/ast/vectorize)
+# M5-02: auto-sharding algorithms (by file/document/batch)
+# M5-05: shard result merging/aggregation
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ class ShardingStrategy(Enum):
     BY_BATCH = "by_batch"
 
 
-# 任务分片。
+# Task shard.
 @dataclass
 class TaskShard:
     shard_id: str
@@ -57,7 +57,7 @@ class TaskShard:
             self.created_at = time.time()
 
 
-# 分片执行结果。
+# Shard execution result.
 @dataclass
 class ShardResult:
     shard_id: str
@@ -67,7 +67,7 @@ class ShardResult:
     duration_ms: float = 0.0
 
 
-# 合并后的最终结果。
+# Merged final result.
 @dataclass
 class MergedResult:
     task_id: str
@@ -94,9 +94,9 @@ class MergedResult:
         return self.success_count / self.total_shards
 
 
-# 任务分片管理器。
+# Task sharding manager.
 #
-# 支持三种分片类型和三种分片策略，自动根据任务特征选择分片方式。
+# Supports three sharding types and three sharding strategies; auto-selects the sharding method from task traits.
 #
 class TaskSharder:
     DEFAULT_STRATEGIES: dict[ShardingType, ShardingStrategy] = {
@@ -121,7 +121,7 @@ class TaskSharder:
         self._shards: dict[str, list[TaskShard]] = {}
         logger.info(f"TaskSharder 初始化: shard_size={default_shard_size}, max={max_shards}")
 
-    # 根据策略创建分片。
+    # Create shards per strategy.
     def create_shards(
         self,
         task_id: str,
@@ -163,7 +163,7 @@ class TaskSharder:
         logger.info(f"任务分片: {task_id} → {total} 分片 (type={sharding_type.value}, strategy={strat.value})")
         return shards
 
-    # 按策略分组。
+    # Group items by strategy.
     def _group_items(
         self,
         items: list[dict[str, Any]],
@@ -177,7 +177,7 @@ class TaskSharder:
         else:
             return self._group_by_batch(items, shard_size)
 
-    # 按键值分组。
+    # Group by key value.
     def _group_by_key(
         self,
         items: list[dict[str, Any]],
@@ -201,7 +201,7 @@ class TaskSharder:
             result.append(batch)
         return result
 
-    # 按固定大小分批。
+    # Batch by fixed size.
     def _group_by_batch(
         self,
         items: list[dict[str, Any]],
@@ -222,7 +222,7 @@ class TaskSharder:
                     return s
         return None
 
-    # 更新分片状态。
+    # Update shard status.
     def update_shard_status(self, shard_id: str, status: str, result: dict[str, Any] | None = None) -> bool:
         shard = self.get_shard(shard_id)
         if not shard:
@@ -236,7 +236,7 @@ class TaskSharder:
         return True
 
 
-# 分片结果合并器。
+# Shard result merger.
 class ShardMerger:
     MERGE_STRATEGIES: dict[ShardingType, str] = {
         ShardingType.INFERENCE: "concat_results",
@@ -244,7 +244,7 @@ class ShardMerger:
         ShardingType.VECTORIZE: "merge_embeddings",
     }
 
-    # 合并分片结果。
+    # Merge shard results.
     def merge(self, task_id: str, shards: list[TaskShard]) -> MergedResult:
         if not shards:
             return MergedResult(
@@ -287,7 +287,7 @@ class ShardMerger:
         )
         return result
 
-    # 应用合并策略。
+    # Apply merge strategy.
     def _apply_merge(self, all_data: list[dict[str, Any]], strategy: str) -> dict[str, Any]:
         if strategy == "merge_trees":
             return self._merge_ast_trees(all_data)
@@ -296,7 +296,7 @@ class ShardMerger:
         else:
             return self._concat_results(all_data)
 
-    # 推理结果拼接。
+    # Concatenate inference results.
     def _concat_results(self, all_data: list[dict[str, Any]]) -> dict[str, Any]:
         results = []
         for d in all_data:
@@ -308,7 +308,7 @@ class ShardMerger:
                 results.append(d)
         return {"results": results, "count": len(results)}
 
-    # AST 树合并。
+    # Merge AST trees.
     def _merge_ast_trees(self, all_data: list[dict[str, Any]]) -> dict[str, Any]:
         trees = []
         for d in all_data:
@@ -320,7 +320,7 @@ class ShardMerger:
                 trees.append(d["ast"])
         return {"trees": trees, "file_count": len(trees)}
 
-    # 向量化结果合并。
+    # Merge embedding results.
     def _merge_embeddings(self, all_data: list[dict[str, Any]]) -> dict[str, Any]:
         embeddings = []
         total_tokens = 0

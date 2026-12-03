@@ -1,15 +1,15 @@
-# #63: Active-Active 双主模式测试 (离线, 无 Redis)。
+# #63: Active-Active dual-master mode tests (offline, no Redis).
 #
-# 验证:
-# (a) 两 master ha.mode=active-active 均接受 submit (无 503 standby 拒)。
-# (b) M1 提交任务 owner_master=M1, 经 _peer_sync_loop 同步到 M2 为镜像; M2 不重派 (owner-skip)。
-# (c) 跨节点派发: M1 select_nodes 可见 M2 同步来的节点。
-# (d) heavy tier 任务亲和 heavy 角色节点。
-# (e) drain M1 节点 → 新任务跳过该节点。
-# (f) 任务 ID 前缀含 node_id → 跨 master 唯一。
-# (g) 回归: standby 模式 (mode=standby) 仍 503 拒提交 (active-active 不破坏旧路径)。
+# Verify:
+# (a) Both masters with ha.mode=active-active accept submit (no 503 standby rejection).
+# (b) M1 submits a task with owner_master=M1, mirrored to M2 via _peer_sync_loop; M2 does not redispatch (owner-skip).
+# (c) Cross-node dispatch: M1 select_nodes sees nodes synced from M2.
+# (d) heavy tier tasks prefer heavy role nodes.
+# (e) Drain M1 node -> new tasks skip it.
+# (f) Task ID prefix contains node_id -> unique across masters.
+# (g) Regression: standby mode (mode=standby) still rejects submit with 503 (active-active preserves the old path).
 #
-# 走 PortRoutingTransport (无真 TCP), Bearer TEST_TOKEN, monkeypatch is_safe_peer_host/build_safe_url。
+# Via PortRoutingTransport (no real TCP), Bearer TEST_TOKEN, monkeypatch is_safe_peer_host/build_safe_url.
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ M1_PORT = 11452
 M2_PORT = 11453
 
 
-# 按 URL 端口路由到对应 master ASGI app。
+# Route by URL port to the corresponding master ASGI app.
 class PortRoutingTransport(AsyncBaseTransport):
     def __init__(self, port_to_app: dict[int, object]):
         self._port_to_app = port_to_app
@@ -97,7 +97,7 @@ async def _register(master: ClusterMaster, node_id: str, role: str = "general", 
     await master.register_node(_node(node_id, role, port))
 
 
-# 两 master active-active 互连, 跑 _peer_sync_loop 双向同步。
+# Two active-active masters interconnected, running _peer_sync_loop bidirectional sync.
 @pytest.fixture
 async def aa_pair(tmp_path, monkeypatch):
     import fusion_multi_node.master.cluster_master as cm_mod
@@ -148,7 +148,7 @@ async def aa_pair(tmp_path, monkeypatch):
 
 
 class TestActiveActive:
-    # (a) 双主均非 standby (_election=None) → 提交不返 503 standby 拒。
+    # (a) Neither master is standby (_election=None) -> submit never returns 503 standby rejection.
     @pytest.mark.asyncio
     async def test_both_masters_accept_submit_no_503(self, aa_pair):
         m1, m2 = aa_pair["m1"], aa_pair["m2"]
@@ -159,7 +159,7 @@ class TestActiveActive:
         assert m1._ha_mode == "active-active"
         assert m1._ha_node_id == "master-1"
         assert m2._ha_node_id == "master-2"
-        # submit 到 m1 (有节点 → assign_task 成功, 非 503 standby)
+        # submit to m1 (has nodes -> assign_task succeeds, not 503 standby)
         t = ClusterTask(
             task_id=f"{m1.aa_task_prefix()}-task_aaa",
             name="t",
@@ -171,7 +171,7 @@ class TestActiveActive:
         ok = await m1.assign_task(t)
         assert ok is True
 
-    # (f) aa_task_prefix 返各自 node_id → 跨 master 任务 ID 不撞。
+    # (f) aa_task_prefix returns each node_id -> task IDs do not collide across masters.
     @pytest.mark.asyncio
     async def test_task_id_prefix_uniqueness(self, aa_pair):
         m1, m2 = aa_pair["m1"], aa_pair["m2"]
@@ -180,13 +180,13 @@ class TestActiveActive:
         assert m1.aa_owner() == "master-1"
         assert m2.aa_owner() == "master-2"
 
-    # (b) M1 自有任务同步到 M2 为镜像; M2 assign_task 对非自有任务 owner-skip 返 False。
+    # (b) M1-owned task synced to M2 as a mirror; M2 assign_task owner-skips foreign tasks and returns False.
     @pytest.mark.asyncio
     async def test_mirror_task_not_redispatched(self, aa_pair):
         m1, m2 = aa_pair["m1"], aa_pair["m2"]
         await _register(m1, "n1")
         await _register(m2, "n2")
-        # M1 创建自有任务 (owner_master=master-1)
+        # M1 creates its own task (owner_master=master-1)
         t = ClusterTask(
             task_id="master-1-task_mirror",
             name="mirror",
@@ -198,23 +198,23 @@ class TestActiveActive:
         )
         async with m1._tasks_lock:
             m1.tasks[t.task_id] = t
-        # 模拟同步: M2 经 receive_synced_tasks 接收 M1 的任务镜像
+        # Simulate sync: M2 receives the M1 task mirror via receive_synced_tasks
 
         task_dict = m1._task_to_dict(t)
         await m2.receive_synced_tasks([task_dict])
         assert "master-1-task_mirror" in m2.tasks
         assert m2.tasks["master-1-task_mirror"].owner_master == "master-1"
-        # M2 对该镜像任务派发 → owner-skip 返 False (非自有, 不重派)
+        # M2 dispatches the mirror task -> owner-skip returns False (foreign, no redispatch)
         ok = await m2.assign_task(m2.tasks["master-1-task_mirror"])
         assert ok is False
 
-    # (b) owner-wins: M2 自有任务不被 M1 同步快照覆盖。
+    # (b) owner-wins: M2-owned tasks are not overwritten by the M1 sync snapshot.
     @pytest.mark.asyncio
     async def test_owner_wins_not_overwritten(self, aa_pair):
         m1, m2 = aa_pair["m1"], aa_pair["m2"]
         await _register(m1, "n1")
         await _register(m2, "n2")
-        # M2 自有任务
+        # M2-owned task
         own = ClusterTask(
             task_id="master-2-task_own",
             name="own",
@@ -226,7 +226,7 @@ class TestActiveActive:
         )
         async with m2._tasks_lock:
             m2.tasks[own.task_id] = own
-        # M1 推来同名任务 (owner=master-1, RUNNING) — 试图覆盖
+        # M1 pushes a same-id task (owner=master-1, RUNNING) — overwrite attempt
         foreign = ClusterTask(
             task_id="master-2-task_own",
             name="foreign",
@@ -237,11 +237,11 @@ class TestActiveActive:
             created_at=time.time(),
         )
         await m2.receive_synced_tasks([m1._task_to_dict(foreign)])
-        # M2 自有任务保留 (owner-wins), 不被 PENDING 覆盖
+        # M2 keeps its own task (owner-wins), not overwritten by PENDING
         assert m2.tasks["master-2-task_own"].owner_master == "master-2"
         assert m2.tasks["master-2-task_own"].status == TaskStatus.RUNNING
 
-    # (b)(c) _peer_sync_loop 双向推 nodes+tasks → M2 可见 M1 节点, M1 可见 M2 任务。
+    # (b)(c) _peer_sync_loop pushes nodes+tasks both ways -> M2 sees M1 nodes, M1 sees M2 tasks.
     @pytest.mark.asyncio
     async def test_peer_sync_propagates_nodes_and_tasks(self, aa_pair):
         m1, m2 = aa_pair["m1"], aa_pair["m2"]
@@ -258,15 +258,15 @@ class TestActiveActive:
         )
         async with m1._tasks_lock:
             m1.tasks[t.task_id] = t
-        # 等若干同步周期 (interval=0.2s)
+        # Wait a few sync cycles (interval=0.2s)
         await asyncio.sleep(0.8)
-        # M2 应已接收 M1 的节点 n1 + 任务
+        # M2 should have received M1 node n1 + task
         assert "n1" in m2.nodes
         assert "master-1-task_sync" in m2.tasks
-        # M1 应已接收 M2 的节点 n2
+        # M1 should have received M2 node n2
         assert "n2" in m1.nodes
 
-    # (e) drain M1 节点 n1 → select_nodes 不选 n1 (in-flight 继续)。
+    # (e) Drain M1 node n1 -> select_nodes skips n1 (in-flight continues).
     @pytest.mark.asyncio
     async def test_drain_excludes_node_from_new_tasks(self, aa_pair):
         m1 = aa_pair["m1"]
@@ -280,7 +280,7 @@ class TestActiveActive:
         assert "n1" not in ids
         assert "n2" in ids
 
-    # (d) heavy tier 任务 → select_nodes 亲和 heavy 角色节点 (软加分, 优先选 heavy)。
+    # (d) heavy tier task -> select_nodes prefers heavy role nodes (soft bonus, heavy first).
     @pytest.mark.asyncio
     async def test_heavy_tier_affinity(self, aa_pair):
         m1 = aa_pair["m1"]
@@ -291,7 +291,8 @@ class TestActiveActive:
         assert selected[0].node_id == "heavy-1"
 
 
-# (g) 回归: standby 模式 (选举配置 + 非 leader) 仍 503 拒提交, active-active 不破坏旧路径。
+# (g) Regression: standby mode (election configured + not leader) still rejects submit with 503; active-active
+# preserves the old path.
 class TestStandbyRegression:
     @pytest.mark.asyncio
     async def test_standby_still_rejects_submit(self, tmp_path):

@@ -1,11 +1,11 @@
-# M3-03 Master 选举机制 — 优先级 + 心跳超时的分布式选举协议。
+# M3-03 Master election - distributed election protocol based on priority + heartbeat timeout.
 #
-# 当 Master 节点故障时，集群中多个 Standby 节点通过选举协议确定新 Master。
-# 选举策略:
-# - 优先级: 每个候选人有优先级值，高优先级优先
-# - 心跳超时: 基于超时检测触发选举
-# - 投票: 候选人向已知节点拉票，多数票获胜
-# - 分裂预防: 优先级相同按 node_id 字典序打破
+# When a Master node fails, multiple Standby nodes in the cluster determine the new Master via the election protocol.
+# Election strategy:
+# - Priority: each candidate carries a priority value; higher priority wins first
+# - Heartbeat timeout: election triggered by timeout detection
+# - Voting: candidates solicit votes from known nodes; majority wins
+# - Split prevention: identical priorities are broken by node_id lexicographic order
 
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ class VoteResponse:
     voter_id: str = ""
 
 
-# Master 选举管理器。
+# Master election manager.
 class MasterElection:
     def __init__(
         self,
@@ -76,26 +76,31 @@ class MasterElection:
         self.node_id = node_id
         self.priority = priority
         self._known_nodes: set[str] = set(known_nodes or [])
-        # node_id → ElectionCandidate (带 ip/port, 供 send_vote_request 回调解析对端地址)。
-        # add_known_node 同步填充; get_candidate 公开查询。
+        # node_id -> ElectionCandidate (with ip/port, for the send_vote_request callback to resolve peer addresses).
+        # Filled synchronously by add_known_node; queried publicly via get_candidate.
         self.candidates: dict[str, ElectionCandidate] = {}
         self._election_timeout_range = election_timeout_range
         self._heartbeat_interval = heartbeat_interval
         self._on_elected = on_elected
         self._on_demoted = on_demoted
         self._send_vote_request = send_vote_request
-        # C1: Leader 心跳广播回调 — leader 周期性向 follower 推 heartbeat, 维持权威。
-        # 旧实现 leader 仅自盖 _last_heartbeat, follower 收不到 → 误判 leader 死 → term 抖动重选。
+        # C1: leader heartbeat broadcast callback - leader periodically pushes heartbeats to
+        # followers, maintaining authority.
+        # Old implementation only stamped leader's own _last_heartbeat; followers got nothing
+        # -> misjudged leader dead -> term flapping re-election.
         self._send_heartbeat = send_heartbeat
-        # C2: term/voted_for 持久化 — 崩溃重启不丢投票历史, 防同一 term 重复投票 (split brain)。
-        # 无 path 则纯内存 (单 Master / 测试不落盘)。
+        # C2: term/voted_for persistence - crash restart keeps vote history,
+        # preventing duplicate votes within the same term (split brain).
+        # No path -> pure in-memory (single Master / tests do not persist).
         self._state_path = state_path
 
         self.state = ElectionState.FOLLOWER
         self.current_term = 0
         self.voted_for: str | None = None
-        # #72: fencing token — 单调递增, 每次 _become_leader +1。agent 据此拒绝过期 master 派发。
-        # 持久化随 term/voted_for 落盘 (崩溃重启不回退, 防 partition-heal 旧 master 复活写)。
+        # Issue #72: fencing token - monotonically increasing, +1 per _become_leader.
+        # Agents reject stale master dispatch based on it.
+        # Persisted alongside term/voted_for (no rollback on crash restart,
+        # prevents a partition-healed old master resurrecting writes).
         self.fencing_token: int = 0
         self._load_state()
         self._votes_received: set[str] = set()
@@ -111,10 +116,11 @@ class MasterElection:
         lo, hi = self._election_timeout_range
         return lo + random.random() * (hi - lo)
 
-    # 登记已知候选节点。接受 str (仅 node_id, 向后兼容) 或 ElectionCandidate (带 ip/port)。
+    # Register a known candidate node. Accepts str (node_id only, backward compatible)
+    # or ElectionCandidate (with ip/port).
     #
-    # 传 str 时仅入 _known_nodes 集 (无地址, 不可达, 用于多数计数);
-    # 传 ElectionCandidate 时同时入 candidates 字典 (供 get_candidate 解析对端 HTTP 地址)。
+    # str only enters the _known_nodes set (no address, unreachable, used for majority counting);
+    # ElectionCandidate also enters the candidates dict (for get_candidate to resolve the peer HTTP address).
     #
     def add_known_node(self, node_or_candidate: str | ElectionCandidate) -> None:
         if isinstance(node_or_candidate, ElectionCandidate):
@@ -124,11 +130,12 @@ class MasterElection:
         else:
             self._known_nodes.add(node_or_candidate)
 
-    # 查询候选节点 (含 ip/port)。无地址返回 None。
+    # Query candidate node (with ip/port). Returns None if no address.
     def get_candidate(self, node_id: str) -> ElectionCandidate | None:
         return self.candidates.get(node_id)
 
-    # P1-17: leader 是否已确定。选举空窗期 (_leader_id None) → False, 客户端应得 503 而非误派。
+    # P1-17: whether a leader is known. Election vacancy (_leader_id None) -> False;
+    # clients should get 503 instead of mis-dispatch.
     @property
     def leader_known(self) -> bool:
         return self._leader_id is not None
@@ -158,10 +165,13 @@ class MasterElection:
                 await asyncio.sleep(0.5)
                 now = time.time()
 
-                # P0-1: 逐次异常隔离, 单轮选举/心跳失败不杀循环 (否则 HA 静默停滞零告警)。
+                # P0-1: per-iteration exception isolation; a single election/heartbeat round failure
+                # does not kill the loop (otherwise HA stalls silently with zero alerts).
                 try:
-                    # P2-6: 锁内仅内存状态判定 + 快照, HTTP I/O (start_election 拉票 /
-                    # broadcast_heartbeat 推送) 移锁外 — 旧实现持 _lock 内 await N 个对端 HTTP。
+                    # P2-6: inside the lock only in-memory state checks + snapshot;
+                    # HTTP I/O (start_election vote solicitation /
+                    # broadcast_heartbeat push) moved outside the lock -
+                    # old implementation awaited N peer HTTPs while holding _lock.
                     should_elect = False
                     should_broadcast = False
                     broadcast_peers: list[str] = []
@@ -172,8 +182,10 @@ class MasterElection:
                         elif self.state == ElectionState.CANDIDATE:
                             pass
                         elif self.state == ElectionState.LEADER:
-                            # C1: 周期广播 heartbeat 到所有 follower (非每 0.5s, 按 heartbeat_interval)。
-                            # 旧实现仅 self._last_heartbeat = now, follower 收不到心跳 → 超时重选 → term 抖动。
+                            # C1: periodically broadcast heartbeats to all followers
+                            # (not every 0.5s, per heartbeat_interval).
+                            # Old implementation only did self._last_heartbeat = now;
+                            # followers got no heartbeat -> timeout re-election -> term flapping.
                             self._last_heartbeat = now
                             if now - self._last_broadcast >= self._heartbeat_interval:
                                 self._last_broadcast = now
@@ -190,11 +202,12 @@ class MasterElection:
         except asyncio.CancelledError:
             pass
 
-    # P2-6 (审计 §5.10): 锁外向所有已知 follower 推 heartbeat (best-effort)。
+    # P2-6 (audit §5.10): push heartbeats to all known followers outside the lock (best-effort).
     #
-    # C1 修复: 调 send_heartbeat 回调 (HTTP POST /api/ha/heartbeat)。
-    # 回调内自解析对端地址 + best-effort 吞异常, 这里只负责遍历已知节点。
-    # peers 由 _election_loop 锁内快照传入, HTTP 不持 _lock (旧实现持锁内 await N 对端)。
+    # C1 fix: calls the send_heartbeat callback (HTTP POST /api/ha/heartbeat).
+    # The callback resolves the peer address itself + swallows exceptions best-effort; this only iterates known nodes.
+    # peers is passed in as a snapshot taken inside the lock by _election_loop;
+    # HTTP does not hold _lock (old implementation awaited N peers while holding it).
     #
     async def _broadcast_heartbeat(self, peers: list[str]) -> None:
         if not self._send_heartbeat:
@@ -209,10 +222,13 @@ class MasterElection:
                 logger.debug(f"心跳推送失败: {peer_id}: {e}")
 
     async def _start_election(self) -> None:
-        # P2-6 (审计 §5.10): 锁内仅改内存状态 (term/state/voted/votes 集) + 快照投票请求,
-        # HTTP send_vote_request 轮询对端 + _save_state (fsync) 移锁外 — 旧实现整段在
-        # _election_loop 持 _lock 内 await N 个对端 HTTP 拉票, 拖慢选举 + 长持锁阻塞
-        # handle_vote_request/receive_heartbeat。快照 vote_req 字段后释放锁, 锁外异步拉票。
+        # P2-6 (audit §5.10): inside the lock only mutate in-memory state
+        # (term/state/voted/votes set) + snapshot the vote request;
+        # HTTP send_vote_request peer polling + _save_state (fsync) moved outside the lock -
+        # old implementation awaited N peer
+        # HTTP vote solicitations inside _election_loop's _lock, slowing elections + long lock holds blocking
+        # handle_vote_request/receive_heartbeat. After snapshotting vote_req fields
+        # the lock is released; vote solicitation runs async outside the lock.
         async with self._lock:
             self.current_term += 1
             self.state = ElectionState.CANDIDATE
@@ -226,11 +242,13 @@ class MasterElection:
             )
             known_peers = [nid for nid in self._known_nodes if nid != self.node_id]
             majority = (len(self._known_nodes) + 1) // 2 + 1
-        # 锁外落盘 (fsync 不持锁) — 仍属选举关键路径, 单次 to_thread 不显著增延迟。
+        # Persist to disk outside the lock (fsync does not hold the lock) - still on the election
+        # critical path; a single to_thread does not add meaningful latency.
         await self._persist_state_async()
         logger.info(f"发起选举: term={vote_req.term}, node={self.node_id}")
 
-        # 锁外并发拉票: _votes_received 仅本 candidate 自身写 (单选举轮), 无跨任务竞争。
+        # Concurrent vote solicitation outside the lock: _votes_received is written only by
+        # this candidate itself (single election round), no cross-task races.
         for node_id in known_peers:
             if self._send_vote_request:
                 try:
@@ -248,8 +266,9 @@ class MasterElection:
             await self._become_leader()
 
     async def _handle_vote_response(self, resp: VoteResponse) -> None:
-        # P2-6: _save_state (fsync) 移锁外 — 此函数在 _start_election 锁外调用,
-        # 但 term 跃迁仍经 _persist_state_async 异步落盘 (不阻塞拉票循环)。
+        # P2-6: _save_state (fsync) moved outside the lock - this function is called outside _start_election's lock,
+        # but the term transition still persists asynchronously via _persist_state_async
+        # (does not block the vote solicitation loop).
         if resp.term > self.current_term:
             self.current_term = resp.term
             await self._persist_state_async()
@@ -266,10 +285,13 @@ class MasterElection:
                 await self._become_leader()
 
     async def handle_vote_request(self, req: VoteRequest) -> VoteResponse:
-        # P2-6 (审计 §5.10): 锁内仅读写内存状态 (term/voted_for/state), fsync 落盘
-        # (_save_state) 移锁外 — 旧实现持 _lock 内调 _save_state (含 os.fsync 同步写盘),
-        # 拖慢投票应答 + 阻塞选举锁。快照需落盘字段 (term/voted_for), 锁外异步 to_thread 落盘,
-        # 不阻塞事件循环亦不持锁 (沿用 cluster_master 锁内快照锁外 I/O 范式)。
+        # P2-6 (audit §5.10): inside the lock only read/write in-memory state (term/voted_for/state); fsync persist
+        # (_save_state) moved outside the lock - old implementation called _save_state
+        # (with os.fsync sync write) inside _lock,
+        # slowing vote responses + blocking the election lock. Snapshot fields needing
+        # persistence (term/voted_for); outside the lock async to_thread persists,
+        # neither blocking the event loop nor holding the lock
+        # (follows the cluster_master snapshot-inside/IO-outside lock paradigm).
         need_persist = False
         async with self._lock:
             if req.term > self.current_term:
@@ -298,7 +320,7 @@ class MasterElection:
         return response
 
     async def receive_heartbeat(self, leader_id: str, term: int) -> None:
-        # P2-6: 锁内仅内存状态, _save_state (fsync) 移锁外异步落盘。
+        # P2-6: inside the lock only in-memory state; _save_state (fsync) moved outside the lock for async persistence.
         need_persist = False
         async with self._lock:
             if term >= self.current_term:
@@ -315,7 +337,8 @@ class MasterElection:
     async def _become_leader(self) -> None:
         self.state = ElectionState.LEADER
         self._leader_id = self.node_id
-        # #72: fencing token 单调递增 — 新 leader 拿到比旧 leader 更大的 token, agent 拒旧 token 派发。
+        # Issue #72: fencing token increases monotonically - the new leader gets a larger token
+        # than the old leader; agents reject old-token dispatch.
         self.fencing_token += 1
         await self._persist_state_async()
         logger.warning(
@@ -339,7 +362,8 @@ class MasterElection:
             else:
                 self._on_demoted()
 
-    # C2: 启动时读盘恢复 term/voted_for。无 state_path 或读失败 → 落 0/None (容错)。
+    # C2: read disk at startup to restore term/voted_for.
+    # No state_path or read failure -> fall back to 0/None (fault tolerant).
     def _load_state(self) -> None:
         if not self._state_path or not self._state_path.exists():
             return
@@ -348,7 +372,7 @@ class MasterElection:
             self.current_term = int(data.get("current_term", 0))
             vf = data.get("voted_for")
             self.voted_for = vf if (vf is None or isinstance(vf, str)) else None
-            # #72: 恢复 fencing_token (崩溃重启不回退, 防旧 master 复活)。
+            # Issue #72: restore fencing_token (no rollback on crash restart, prevents old master resurrection).
             self.fencing_token = int(data.get("fencing_token", 0))
             logger.info(
                 f"C2 选举状态恢复: term={self.current_term} voted_for={self.voted_for} "
@@ -357,7 +381,7 @@ class MasterElection:
         except Exception as e:
             logger.warning(f"C2 选举状态恢复失败 ({self._state_path}): {e}")
 
-    # C2: term/voted_for 落盘 (原子写)。每次投票/term 变更后调, 防重启 split brain。
+    # C2: persist term/voted_for (atomic write). Called after each vote/term change to prevent restart split brain.
     def _save_state(self) -> None:
         if not self._state_path:
             return
@@ -379,9 +403,11 @@ class MasterElection:
         except Exception as e:
             logger.warning(f"C2 选举状态落盘失败: {e}")
 
-    # P2-6 (审计 §5.10): term/voted_for/fencing_token 异步落盘 (锁外调) — 快照字段后 to_thread 调
-    # _save_state, fsync 不持 _lock 亦不阻塞事件循环。无 state_path (纯内存) 则 no-op。
-    # 供 handle_vote_request/receive_heartbeat/_start_election/_handle_vote_response/_become_leader 锁外落盘。
+    # P2-6 (audit §5.10): async persistence of term/voted_for/fencing_token (called outside the lock) -
+    # snapshot fields then to_thread calls
+    # _save_state; fsync holds neither _lock nor blocks the event loop. No state_path (pure in-memory) -> no-op.
+    # Used by handle_vote_request/receive_heartbeat/_start_election/_handle_vote_response/
+    # _become_leader for out-of-lock persistence.
     #
     async def _persist_state_async(self) -> None:
         if not self._state_path:
@@ -391,7 +417,8 @@ class MasterElection:
         fencing = self.fencing_token
         await asyncio.to_thread(self._save_state_snapshot, term, voted, fencing)
 
-    # P2-6: 按快照值落盘 (锁外 to_thread 调, 避读 self 竞态)。#72: 含 fencing_token。
+    # P2-6: persist using snapshot values (called via to_thread outside the lock,
+    # avoiding self-read races). Issue #72: includes fencing_token.
     def _save_state_snapshot(self, term: int, voted: str | None, fencing: int = 0) -> None:
         if not self._state_path:
             return
@@ -409,7 +436,8 @@ class MasterElection:
         except Exception as e:
             logger.warning(f"C2 选举状态落盘失败: {e}")
 
-    # #72: 当前 fencing token (供 ClusterMaster 派发头注入, agent 据此拒过期 master)。
+    # Issue #72: current fencing token (for ClusterMaster dispatch header injection;
+    # agents reject stale masters with it).
     @property
     def current_fencing_token(self) -> int:
         return self.fencing_token

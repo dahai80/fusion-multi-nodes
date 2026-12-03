@@ -1,9 +1,11 @@
-# issue #52 原语 1 — 审计链 HMAC + 链段拉取端点测试。
+# issue #52 primitive 1 — audit chain HMAC + chain fetch endpoint tests.
 #
-# 3 类:
-# - TestAuditChainLocal — seq 单调 / prev_hash 链接 / mac 验证 / 篡改检出 / 实例重置 / 降级无 token / 向后兼容旧记录。
-# - TestAuditChainEndpoint — master 链字段 / since_seq 过滤 / 基线记录 / 用户令牌 403 / 集群令牌 200。
-# - TestAuditChainAgentEndpoint — agent node_id / 链字段。
+# 3 categories:
+# - TestAuditChainLocal — monotonic seq / prev_hash chaining / mac verification / tamper detection / instance reset /
+# degraded without token / backward compat with old records.
+# - TestAuditChainEndpoint — master chain fields / since_seq filter / baseline record / user token 403 / cluster token
+# 200.
+# - TestAuditChainAgentEndpoint — agent node_id / chain fields.
 
 from __future__ import annotations
 
@@ -54,7 +56,7 @@ class TestAuditChainLocal:
         al.log(action="a1")
         al.log(action="a2")
         recs = al.read()
-        # 第二条 prev_hash = 第一条完整记录 sha256 — 重算校验
+        # Second record's prev_hash = sha256 of the full first record — recompute and verify
         import hashlib
 
         expected_prev = hashlib.sha256(canonical_json(recs[0])).hexdigest()
@@ -63,7 +65,7 @@ class TestAuditChainLocal:
     def test_mac_verifies(self, tmp_path, monkeypatch):
         monkeypatch.setenv("FUSION_AUDIT_LOG", str(tmp_path / "audit.log"))
         reset_audit_logger()
-        # AuditLogger 惰性从 cluster_token 派生 chain_key — 用同 token 重派生验签。
+        # AuditLogger derives chain_key lazily from cluster_token — re-derive with the same token to verify the mac.
         al = AuditLogger(log_path=str(tmp_path / "audit.log"))
         al.log(action="verify_me")
         rec = al.read()[0]
@@ -79,7 +81,7 @@ class TestAuditChainLocal:
         al.log(action="a2")
         al.log(action="a3")
         recs = al.read()
-        # 篡改第一条 action → 重算 mac 不匹配 (mac 字段仍旧) → verify False
+        # Tamper the first record's action -> recomputed mac mismatch (mac field unchanged) -> verify False
         recs[0]["action"] = "tampered"
         key = derive_audit_chain_key(load_or_create_token())
         payload = {k: v for k, v in recs[0].items() if k != "mac"}
@@ -91,7 +93,7 @@ class TestAuditChainLocal:
         al1 = AuditLogger(log_path=str(tmp_path / "audit1.log"))
         al1.log(action="a1")
         assert al1._seq == 1
-        # 新实例 (reset 后) seq 归零 — 不同进程不共享链状态
+        # A new instance (after reset) restarts seq at 0 — chain state is not shared across processes
         monkeypatch.setenv("FUSION_AUDIT_LOG", str(tmp_path / "audit2.log"))
         reset_audit_logger()
         al2 = AuditLogger(log_path=str(tmp_path / "audit2.log"))
@@ -100,11 +102,11 @@ class TestAuditChainLocal:
         assert rec["seq"] == 1, "新实例 seq 从 1 起"
 
     def test_degrade_without_token(self, tmp_path, monkeypatch):
-        # 派生失败 (cluster_token 不可读) → 降级无链字段, 审计不丢事件。
+        # Derivation failure (cluster_token unreadable) -> degraded without chain fields, audit events are not lost.
         monkeypatch.setenv("FUSION_AUDIT_LOG", str(tmp_path / "audit.log"))
         reset_audit_logger()
         al = AuditLogger(log_path=str(tmp_path / "audit.log"))
-        # 强制 chain_key 派生失败 — monkeypatch _ensure_chain_key 抛
+        # Force chain_key derivation failure — monkeypatch _ensure_chain_key to raise
         monkeypatch.setattr(al, "_ensure_chain_key", lambda: (_ for _ in ()).throw(RuntimeError("no token")))
         al.log(action="degraded")
         rec = al.read()[0]
@@ -112,7 +114,8 @@ class TestAuditChainLocal:
         assert rec["action"] == "degraded", "事件仍写入 (审计不丢事件契约)"
 
     def test_backward_compat_baseline_records(self, tmp_path, monkeypatch):
-        # 旧记录缺链字段 → read() 返基线 dict, guard 视为未验证基线, 不报错。
+        # Old records missing chain fields -> read() returns the baseline dict; the guard treats it as an unverified
+        # baseline, no error.
         monkeypatch.setenv("FUSION_AUDIT_LOG", str(tmp_path / "audit.log"))
         reset_audit_logger()
         import json
@@ -157,9 +160,9 @@ class TestAuditChainEndpoint:
         assert 2 in seqs and 3 in seqs
 
     async def test_baseline_records_returned(self, tmp_path, monkeypatch):
-        # 缺 seq 基线记录 (since_seq 过滤时一律返 — guard 需基线)。
+        # Baseline record without seq (always returned during since_seq filtering — the guard needs a baseline).
         server, _ = _make_server(tmp_path, monkeypatch)
-        # 手写一条无 seq 旧记录
+        # Hand-write an old record without seq
         import json
 
         with open(server._audit.path, "a") as f:
@@ -174,7 +177,7 @@ class TestAuditChainEndpoint:
         assert "legacy" in actions, "缺 seq 基线记录须返 (since_seq 不滤)"
 
     async def test_user_token_denied(self, tmp_path, monkeypatch):
-        # audit/chain = CLUSTER_INTERNAL → 用户令牌任何角色 403。
+        # audit/chain = CLUSTER_INTERNAL -> user tokens get 403 for any role.
         server, tok = _make_server(tmp_path, monkeypatch, users={"alice": UserRole.ADMIN})
         async with _client(server) as c:
             resp = await c.get(

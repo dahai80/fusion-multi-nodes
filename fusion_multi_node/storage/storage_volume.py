@@ -1,10 +1,10 @@
-# M9 存储卷 — 统一存储抽象层。
+# M9 storage volumes — unified storage abstraction layer.
 #
-# - StorageVolume: 逻辑存储卷（本地/分布式）
-# - VolumeSpec: 卷规格定义
-# - 支持多种后端: 本地文件系统、共享目录、分布式
-# - M9-03: 容量监控 + LRU 自动驱逐
-# - M9-05: 模型分片分发到 Worker 存储卷
+# - StorageVolume: logical storage volume (local/distributed)
+# - VolumeSpec: volume spec definition
+# - Multiple backends: local filesystem, shared directory, distributed
+# - M9-03: capacity monitoring + automatic LRU eviction
+# - M9-05: distribute model shards to Worker storage volumes
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ class VolumeType(Enum):
     DISTRIBUTED = "distributed"
 
 
-# 卷规格。
+# Volume spec.
 @dataclass
 class VolumeSpec:
     name: str
@@ -39,7 +39,7 @@ class VolumeSpec:
     labels: dict[str, str] = field(default_factory=dict)
 
 
-# 卷运行时信息。
+# Volume runtime info.
 @dataclass
 class VolumeInfo:
     name: str
@@ -51,7 +51,7 @@ class VolumeInfo:
     status: str = "active"
 
 
-# 文件条目，用于 LRU 追踪。
+# File entry, used for LRU tracking.
 @dataclass
 class FileEntry:
     path: str
@@ -61,7 +61,7 @@ class FileEntry:
     created_at: float = 0.0
 
 
-# 容量报告。
+# Capacity report.
 @dataclass
 class CapacityReport:
     volume_name: str
@@ -73,14 +73,14 @@ class CapacityReport:
     needs_eviction: bool
 
 
-# 存储卷管理器。
+# Storage volume manager.
 #
-# 提供统一的存储操作接口:
+# Provides a unified storage operation interface:
 # - create_volume / delete_volume
 # - write_file / read_file / delete_file
 # - list_files / get_info
-# - M9-03: 容量监控 + LRU 自动驱逐
-# - M9-05: 模型分片分发
+# - M9-03: capacity monitoring + automatic LRU eviction
+# - M9-05: model shard distribution
 #
 class StorageVolume:
     EVICTION_HIGH_WATERMARK = 0.9
@@ -131,7 +131,7 @@ class StorageVolume:
         if not info:
             logger.error(f"存储卷不存在: {volume_name}")
             return False
-        # M9-03 容量检查 + LRU 驱逐
+        # M9-03 capacity check + LRU eviction
         if info.spec.size_limit_mb > 0:
             limit_bytes = info.spec.size_limit_mb * 1024 * 1024
             if info.used_bytes + len(data) > limit_bytes:
@@ -217,9 +217,9 @@ class StorageVolume:
     def list_volumes(self) -> list[VolumeInfo]:
         return list(self._volumes.values())
 
-    # ── M9-03 容量监控 ──
+    # ── M9-03 capacity monitoring ──
 
-    # 获取卷容量报告。
+    # Get a volume capacity report.
     def get_capacity_report(self, volume_name: str) -> CapacityReport | None:
         info = self._volumes.get(volume_name)
         if not info:
@@ -244,7 +244,7 @@ class StorageVolume:
             needs_eviction=needs_eviction,
         )
 
-    # 检查所有卷容量。
+    # Check the capacity of all volumes.
     def check_all_capacities(self) -> list[CapacityReport]:
         reports = []
         for name in self._volumes:
@@ -253,7 +253,7 @@ class StorageVolume:
                 reports.append(report)
         return reports
 
-    # M9-03 LRU 自动驱逐。
+    # M9-03 automatic LRU eviction.
     def _evict_lru(self, volume_name: str, needed_bytes: int = 0) -> bool:
         info = self._volumes.get(volume_name)
         if not info:
@@ -278,9 +278,9 @@ class StorageVolume:
             logger.info(f"LRU 驱逐完成: {volume_name} 释放 {evicted} 文件")
         return evicted > 0
 
-    # ── M9-05 模型分片分发 ──
+    # ── M9-05 model shard distribution ──
 
-    # M9-05 分发模型分片到 Worker 存储卷。
+    # M9-05 distribute a model shard to a Worker storage volume.
     def distribute_shard(
         self,
         shard_id: str,
@@ -305,11 +305,11 @@ class StorageVolume:
             logger.info(f"分片分发: {shard_id} → {node_id}:{target_volume}/{shard_path}")
         return ok
 
-    # 获取分片分发记录。
+    # Get shard distribution records.
     def get_shard_distribution(self, shard_id: str) -> list[dict[str, Any]]:
         return self._shard_distributions.get(shard_id, [])
 
-    # 验证分片完整性。
+    # Verify shard integrity.
     def verify_shard(self, volume_name: str, shard_path: str, expected_size: int) -> bool:
         data = self.read_file(volume_name, shard_path)
         if data is None:

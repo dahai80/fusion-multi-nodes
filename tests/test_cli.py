@@ -1,6 +1,6 @@
-# CLI 测试 — 覆盖所有命令和异步函数。
+# CLI tests — covering all commands and async functions.
 #
-# 用户指令：要求测试覆盖率90%+。
+# User directive: require test coverage 90%+.
 
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -36,7 +36,7 @@ def runner():
 
 @pytest.fixture
 def master_with_nodes():
-    # 直接写入 master.nodes 字典，避免调用 async register_node()
+    # Write directly into master.nodes to avoid calling async register_node()
     m = ClusterMaster()
     for i in range(3):
         info = NodeInfo(
@@ -71,7 +71,7 @@ class TestCLIBase:
 
 
 class TestNodeCommands:
-    #126: node list/info 改走 Master HTTP API (_master_http), 不再读本地 _get_master()。
+    #126: node list/info now goes through the Master HTTP API (_master_http), no longer reads local _get_master().
     @staticmethod
     def _nodes_payload():
         return {
@@ -267,7 +267,7 @@ class TestClusterCommands:
         assert result.exit_code == 0
 
     def test_cluster_status(self, runner):
-        #126: cluster status 改走 Master HTTP API。
+        #126: cluster status now goes through the Master HTTP API.
         stats_payload = {
             "total_nodes": 3,
             "online_nodes": 2,
@@ -341,7 +341,7 @@ class TestClusterCommands:
                 patch("fusion_multi_node.cli.ClusterObservability", return_value=mock_obs),
             ):
                 await _async_cluster_start("master", "http")
-            # P0-8: obs 挂到 master._observability (非独立全局), start 内被 master.start 接管
+            # P0-8: obs attaches to master._observability (not a standalone global); start() hands it to master.start
             assert mock_master._observability is mock_obs
         finally:
             cli_mod._master = old_master
@@ -590,7 +590,7 @@ class TestGetMaster:
             cli_mod._master = old_master
 
 
-# ── 节点审批 CLI 命令 ──
+# ── Node approval CLI commands ──
 
 
 class TestClusterApprovalCLI:
@@ -696,7 +696,7 @@ class TestClusterApprovalCLI:
 
 
 class TestNetworkDoctor:
-    #137: master 可达性自检 — loopback vs LAN IP 分路径探测, 区分绑定/防火墙问题。
+    #137: master reachability self-check — separate probes for loopback vs LAN IP to distinguish bind/firewall issues.
 
     def test_doctor_help(self, runner):
         result = runner.invoke(cli, ["network", "doctor", "--help"])
@@ -704,7 +704,8 @@ class TestNetworkDoctor:
         assert "master" in result.output
 
     def test_doctor_unreachable_master(self, runner):
-        # 端口 1 — loopback 必不可达, 走 "master 本机不可达" 分支, 须优雅退出
+        # Port 1 — loopback is surely unreachable, exercising the "master unreachable locally" branch; must exit
+        # gracefully
         result = runner.invoke(cli, ["network", "doctor", "--port", "1"])
         assert result.exit_code == 0
         assert "不可达" in result.output or "可达" in result.output

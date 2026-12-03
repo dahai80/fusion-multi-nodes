@@ -5,8 +5,8 @@
     <key>Label</key>
     <string>com.dahai80.fusion-multi-node</string>
 
-    <!-- H2 崩溃自愈: launchd KeepAlive 进程守护 + H3 任务持久化恢复 -->
-    <!-- 崩溃 → launchd 重启 → start() _restore_tasks 恢复 RUNNING→PENDING 重派, 不丢任务 -->
+    <!-- H2 crash self-healing: launchd KeepAlive process guard + H3 task persistence recovery -->
+    <!-- crash → launchd restart → start() _restore_tasks restores RUNNING→PENDING and redispatches, no task loss -->
     <key>KeepAlive</key>
     <dict>
         <key>SuccessfulExit</key>
@@ -15,21 +15,21 @@
         <true/>
     </dict>
 
-    <!-- 崩溃后节流重启: 避免反复崩溃打满 CPU (10s 间隔) -->
+    <!-- Throttled restart after crash: prevents repeated crashes from saturating CPU (10s interval) -->
     <key>ThrottleInterval</key>
     <integer>10</integer>
 
-    <!-- 替换占位符 (start.sh install-launchd 渲染):
-         @@VENV_BIN@@  = <repo>/.venv/bin (无 venv 则 /usr/bin)
-         @@FUSION_MN@@ = <repo>/.venv/bin/fusion-multi-node (无 venv 则 fusion-multi-node)
+    <!-- Replace placeholders (rendered by start.sh install-launchd):
+         @@VENV_BIN@@  = <repo>/.venv/bin (/usr/bin if no venv)
+         @@FUSION_MN@@ = <repo>/.venv/bin/fusion-multi-node (fusion-multi-node if no venv)
          @@LOGDIR@@    = <repo>/logs
          @@HOST@@      = 127.0.0.1
          @@PORT@@      = 11452
          @@REPO@@      = <repo>
-         v0.14.0 生产 env 透传 (空串=关/回退 config.json + 文件, 显式设值开启):
+         v0.14.0 production env passthrough (empty string = off/fallback to config.json + files, set explicitly to enable):
          @@MTLS_*@@         = FUSION_MTLS_{ENABLED,CA_CERT,NODE_CERT,NODE_KEY,NODE_ID,NODE_ROLE}
          @@ALERT_WEBHOOK_URL@@ = FUSION_ALERT_WEBHOOK_URL
-         @@CLUSTER_TOKEN@@    = FUSION_CLUSTER_TOKEN (空=回退 .cluster_token 文件)
+         @@CLUSTER_TOKEN@@    = FUSION_CLUSTER_TOKEN (empty = fallback to .cluster_token file)
          @@BOOTSTRAP_ADMIN@@  = FUSION_BOOTSTRAP_ADMIN
          @@USERS_FILE@@       = FUSION_USERS_FILE
     -->
@@ -51,12 +51,12 @@
     <dict>
         <key>PATH</key>
         <string>@@VENV_BIN@@:/usr/local/bin:/usr/bin:/bin</string>
-        <!-- P1-16 (审计 §6.4): 应用日志走 RotatingFileHandler (10MB×5 有界) 落 @@LOGDIR@@/app_master.log -->
+        <!-- P1-16 (audit §6.4): app logs go through RotatingFileHandler (10MB x 5 bounded) to @@LOGDIR@@/app_master.log -->
         <key>FUSION_MULTINODE_LOG_FILE</key>
         <string>@@LOGDIR@@/app_master.log</string>
 
-        <!-- v0.14.0 生产 env 透传 (默认空串=关/回退 config.json + 文件); 生产显式设值开启 -->
-        <!-- mTLS 节点互信 (生产必配, 见 docs/DEPLOYMENT.md): 空=关, fail-closed 证书不全拒启 -->
+        <!-- v0.14.0 production env passthrough (default empty string = off/fallback to config.json + files); set explicitly in production to enable -->
+        <!-- mTLS node mutual trust (required in production, see docs/DEPLOYMENT.md): empty = off, fail-closed — refuses to start with incomplete certs -->
         <key>FUSION_MTLS_ENABLED</key>
         <string>@@MTLS_ENABLED@@</string>
         <key>FUSION_MTLS_CA_CERT</key>
@@ -69,16 +69,16 @@
         <string>@@MTLS_NODE_ID@@</string>
         <key>FUSION_MTLS_NODE_ROLE</key>
         <string>@@MTLS_NODE_ROLE@@</string>
-        <!-- 告警出站 webhook (生产必配, 内网端点; 空=仅内存 deque 轮询) -->
+        <!-- Alert outbound webhook (required in production, intranet endpoint; empty = in-memory deque polling only) -->
         <key>FUSION_ALERT_WEBHOOK_URL</key>
         <string>@@ALERT_WEBHOOK_URL@@</string>
-        <!-- 集群共享密钥 (多 Mac HA 须全节点一致; 空=回退 ~/.fusion/multi-node/.cluster_token 文件) -->
+        <!-- Cluster shared secret (multi-Mac HA requires all nodes to match; empty = fallback to ~/.fusion/multi-node/.cluster_token file) -->
         <key>FUSION_CLUSTER_TOKEN</key>
         <string>@@CLUSTER_TOKEN@@</string>
-        <!-- 多租户首启引导 ADMIN (见 docs/OPERATIONS.md; 空=单租户零配置向后兼容) -->
+        <!-- Multi-tenant first-boot ADMIN bootstrap (see docs/OPERATIONS.md; empty = single-tenant zero-config backward compat) -->
         <key>FUSION_BOOTSTRAP_ADMIN</key>
         <string>@@BOOTSTRAP_ADMIN@@</string>
-        <!-- 用户库路径覆盖 (默认 ~/.fusion/multi-node/users.json) -->
+        <!-- User store path override (default ~/.fusion/multi-node/users.json) -->
         <key>FUSION_USERS_FILE</key>
         <string>@@USERS_FILE@@</string>
     </dict>
@@ -86,7 +86,7 @@
     <key>WorkingDirectory</key>
     <string>@@REPO@@</string>
 
-    <!-- P1-16: stdout → /dev/null (应用日志已由文件 handler 落盘轮转, 避免无界增长); stderr 仍落盘捕获崩溃栈 -->
+    <!-- P1-16: stdout → /dev/null (app logs are already written and rotated by the file handler, avoiding unbounded growth); stderr still goes to disk to capture crash stacks -->
     <key>StandardOutPath</key>
     <string>/dev/null</string>
     <key>StandardErrorPath</key>

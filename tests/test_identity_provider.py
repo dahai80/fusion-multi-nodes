@@ -1,11 +1,12 @@
-# #74 OPTIONAL fusion-identity 集成测试。
+# #74 OPTIONAL fusion-identity integration tests.
 #
-# 覆盖:
-# (a) IdentityProvider.verify_jwt — mock httpx, 解析 claims; revoked→None; 非200→None; 不可达→raise (fail-closed)。
-# (b) get_tenant_quota — 缓存命中; admin 接口; 失败→None。
-# (c) report_usage — best-effort, 失败不抛。
-# (d) get_identity_provider — env 未设→None; 已设→单例。
-# (e) 离线默认: 未启用 verify_jwt 返 None, get_tenant_quota 返 None。
+# Covers:
+# (a) IdentityProvider.verify_jwt — mocked httpx, parses claims; revoked -> None; non-200 -> None; unreachable -> raise
+# (fail-closed).
+# (b) get_tenant_quota — cache hit; admin endpoint; failure -> None.
+# (c) report_usage — best-effort, failures do not raise.
+# (d) get_identity_provider — env unset -> None; set -> singleton.
+# (e) Offline default: with the provider disabled, verify_jwt returns None and get_tenant_quota returns None.
 
 from __future__ import annotations
 
@@ -80,7 +81,7 @@ class TestTenantQuota:
     def test_cache_hit(self):
         ip = IdentityProvider(base_url="http://id.test")
         ip._quota_cache["t1"] = 7
-        # 不应发 HTTP
+        # Must not issue HTTP
         with patch("httpx.get") as m:
             assert ip.get_tenant_quota("t1") == 7
             m.assert_not_called()
@@ -99,7 +100,7 @@ class TestReportUsage:
     def test_best_effort_no_raise(self):
         ip = IdentityProvider(base_url="http://id.test")
         with patch("httpx.post", side_effect=ConnectionError("down")):
-            ip.report_usage("t1", "tasks_completed", 1, model="m", user_id="t1")  # 不抛
+            ip.report_usage("t1", "tasks_completed", 1, model="m", user_id="t1")  # Must not raise
 
     def test_disabled_noop(self):
         ip = IdentityProvider(base_url="")

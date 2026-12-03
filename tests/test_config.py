@@ -1,7 +1,7 @@
-# Config 测试。
+# Config tests.
 #
-# 测试 ClusterConfig 的所有方法。
-# 用户指令：要求测试覆盖率90%+。
+# Tests all ClusterConfig methods.
+# User directive: require test coverage 90%+.
 
 import json
 import os
@@ -93,13 +93,13 @@ class TestClusterConfigToNodeAgentConfig:
         assert hasattr(agent_config, "master_host") or isinstance(agent_config, dict)
 
     def test_node_id_default_empty(self):
-        #125: node.node_id 默认空 — agent 启动时随机生成, 不跨重启固定。
+        #125: node.node_id defaults to empty — generated randomly at agent startup, not fixed across restarts.
         config = ClusterConfig()
         agent_config = config.to_node_agent_config()
         assert agent_config.node_id == ""
 
     def test_node_id_mapping(self, tmp_path):
-        #125: config.json node.node_id 映射到 AgentConfig — agent 分支不再绕过配置。
+        #125: config.json node.node_id maps into AgentConfig — the agent branch no longer bypasses config.
         path = str(tmp_path / "config.json")
         config = ClusterConfig(config_path=path)
         config.set("node.node_id", "fixed-node-1")
@@ -108,19 +108,19 @@ class TestClusterConfigToNodeAgentConfig:
         assert agent_config.node_id == "fixed-node-1"
 
     def test_mlx_port_default_11434(self):
-        #130: fusion-mlx 实际默认端口 11434 (11432 是 fusion-gateway)。
+        #130: fusion-mlx actual default port is 11434 (11432 is fusion-gateway).
         config = ClusterConfig()
         assert config.get("mlx.fusion_mlx_port") == 11434
 
     def test_mlx_port_stale_11432_migrated(self, tmp_path):
-        #130: 旧配置 mlx.fusion_mlx_port=11432 自动迁移到 11434。
+        #130: legacy config mlx.fusion_mlx_port=11432 auto-migrates to 11434.
         path = tmp_path / "config.json"
         path.write_text(json.dumps({"mlx": {"fusion_mlx_port": 11432}}))
         config = ClusterConfig(config_path=str(path))
         assert config.get("mlx.fusion_mlx_port") == 11434
 
 
-# ── E4: 配置类型/范围校验 + schema_version + 批量 set ──
+# ── E4: config type/range validation + schema_version + batch set ──
 
 
 class TestConfigValidationE4:
@@ -151,7 +151,7 @@ class TestConfigValidationE4:
             config.set("cluster.master_port", True)
 
     def test_set_unknown_key_still_lenient(self):
-        # 未知键不校验, 兼容扩展/测试 (test_key 不在 _FIELD_VALIDATORS)
+        # Unknown keys are not validated, for extension/test compatibility (test_key is not in _FIELD_VALIDATORS)
         config = ClusterConfig()
         config.set("test_key", "test_value")
         assert config.get("test_key") == "test_value"
@@ -159,7 +159,7 @@ class TestConfigValidationE4:
     def test_set_many_batch_single_save(self, tmp_path):
         path = str(tmp_path / "batch.json")
         config = ClusterConfig(config_path=path)
-        # 批量写多个已知键, 单次落盘
+        # Batch-write several known keys with a single persist
         config.set_many(
             {
                 "cluster.master_port": 11460,
@@ -170,7 +170,7 @@ class TestConfigValidationE4:
         assert config.get("cluster.master_port") == 11460
         assert config.get("cluster.heartbeat_interval") == 5.0
         assert config.get("mcp.enabled") is False
-        # 重新加载应持久化
+        # Reload should see the persisted values
         reload = ClusterConfig(config_path=path)
         assert reload.get("cluster.master_port") == 11460
 
@@ -178,34 +178,35 @@ class TestConfigValidationE4:
         path = str(tmp_path / "batch_dirty.json")
         config = ClusterConfig(config_path=path)
         config.set("cluster.master_port", 11470)
-        # 批量中混入脏值, 整批校验在 set 前抛出, 不落盘
+        # A dirty value mixed into the batch: the whole batch is validated before set and raises, nothing persisted
         with pytest.raises(ConfigValidationError):
             config.set_many(
                 {
                     "cluster.master_port": 11480,
-                    "cluster.heartbeat_interval": -2,  # 脏
+                    "cluster.heartbeat_interval": -2,  # Dirty
                 }
             )
         assert config.get("cluster.master_port") == 11470
 
     def test_load_repairs_dirty_persisted_port(self, tmp_path):
-        # 手写一份脏 port 落盘, 加载应回退默认并修复
+        # Hand-write a dirty port to disk; load should fall back to the default and repair it
         import json
 
         path = str(tmp_path / "dirty.json")
         with open(path, "w") as f:
             json.dump({"cluster": {"master_port": "not-a-port"}}, f)
         config = ClusterConfig(config_path=path)
-        # 脏 port 回退默认 11452
+        # Dirty port falls back to default 11452
         assert config.get("cluster.master_port") == 11452
-        # 修复后落盘
+        # Persisted after repair
         with open(path) as f:
             persisted = json.load(f)
         assert persisted["cluster"]["master_port"] == 11452
 
 
 class TestBindHost:
-    #137: master 绑定地址持久化 — start.sh 读 cluster.bind_host, 重启不再依赖 env 重导。
+    # 137: master bind address persistence — start.sh reads cluster.bind_host; restarts no longer depend on
+    # re-exporting env.
 
     def test_default_empty(self):
         config = ClusterConfig()

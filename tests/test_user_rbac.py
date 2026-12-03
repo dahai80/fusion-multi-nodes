@@ -1,11 +1,11 @@
-# GAP-8 Phase F2 — per-user RBAC + 防伪造审计。
+# GAP-8 Phase F2 — per-user RBAC + anti-forgery audit.
 #
-# 覆盖:
-# - USER 令牌可提交/取消任务, 不可 migrate/degrade/manage users。
-# - VIEWER 令牌只读, 提交/取消 → 403。
-# - 用户令牌提交 → task.user=已认证 user_id (忽略客户端 req.user, 防伪造审计 actor)。
-# - 集群令牌路径不变 (node-RBAC, req.user 自声明)。
-# - 审计 actor=已认证 user_id (非伪造 req.user)。
+# Covers:
+# - USER token can submit/cancel tasks, cannot migrate/degrade/manage users.
+# - VIEWER token read-only; submit/cancel → 403.
+# - user-token submit → task.user=authenticated user_id (client req.user ignored, preventing forged audit actor).
+# - cluster-token path unchanged (node-RBAC, req.user self-declared).
+# - audit actor=authenticated user_id (not the forged req.user).
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from fusion_multi_node.security.permission import UserRole
 from fusion_multi_node.server.master_server import MasterServer
 
 
-# 建带 user_store 的 master + 预建用户, 返 (server, {user_id: token})。
+# builds a master with user_store + pre-created users, returns (server, {user_id: token}).
 def _make_server(tmp_path, monkeypatch, *, users=None):
     monkeypatch.setenv("FUSION_USERS_FILE", str(tmp_path / "users.json"))
     monkeypatch.setenv("FUSION_AUDIT_LOG", str(tmp_path / "audit.log"))
@@ -67,7 +67,7 @@ class TestUserRbacTaskSubmit:
                 json={"reason": "x"},
                 headers={"Authorization": f"Bearer {tok['bob']}"},
             )
-        # VIEWER 无 task:cancel → 403 (先于 404 任务不存在)
+        # VIEWER lacks task:cancel → 403 (before the 404 for a nonexistent task)
         assert resp.status_code == 403
 
     async def test_user_cannot_migrate(self, tmp_path, monkeypatch):
@@ -77,7 +77,7 @@ class TestUserRbacTaskSubmit:
                 "/api/tasks/ghost/migrate",
                 headers={"Authorization": f"Bearer {tok['alice']}"},
             )
-        # USER 无 task:migrate → 403 (先于 node-RBAC)
+        # USER lacks task:migrate → 403 (before node-RBAC)
         assert resp.status_code == 403
 
     async def test_admin_can_migrate(self, tmp_path, monkeypatch):
@@ -87,7 +87,7 @@ class TestUserRbacTaskSubmit:
                 "/api/tasks/ghost/migrate",
                 headers={"Authorization": f"Bearer {tok['root']}"},
             )
-        # ADMIN 有 task:migrate → 过用户层鉴权; 任务不存在 → 500 (migrate_task 失败)
+        # ADMIN has task:migrate → passes user-layer auth; task missing → 500 (migrate_task fails)
         assert resp.status_code in (500, 404)
 
     async def test_user_cannot_degrade(self, tmp_path, monkeypatch):
@@ -106,18 +106,18 @@ class TestUserRbacTaskSubmit:
                 "/api/tasks/ghost/degrade",
                 headers={"Authorization": f"Bearer {tok['root']}"},
             )
-        # ADMIN 有 task:degrade → 过鉴权; 任务不存在 → 400
+        # ADMIN has task:degrade → passes auth; task missing → 400
         assert resp.status_code in (400, 404)
 
 
 class TestTamperProofAudit:
-    # 用户令牌提交 → task.user=已认证 user_id, 忽略伪造 req.user。
+    # user-token submit → task.user=authenticated user_id, forged req.user ignored.
     async def test_task_user_is_authenticated(self, tmp_path, monkeypatch):
         server, tok = _make_server(tmp_path, monkeypatch, users={"alice": UserRole.USER})
         async with _client(server) as c:
             resp = await c.post(
                 "/api/tasks/submit",
-                # 客户端伪造 user="rootadmin" — 须被忽略, 实际 task.user=alice
+                # client forges user="rootadmin" — must be ignored; actual task.user=alice
                 json={"name": "t1", "user": "rootadmin"},
                 headers={"Authorization": f"Bearer {tok['alice']}"},
             )
@@ -125,9 +125,9 @@ class TestTamperProofAudit:
         task_id = resp.json()["task_id"]
         task = await server.master.get_task(task_id)
         assert task is not None
-        assert task.user == "alice"  # 已认证身份, 非 "rootadmin"
+        assert task.user == "alice"  # authenticated identity, not "rootadmin"
 
-    # 审计日志 actor=已认证 user_id, 非伪造 req.user。
+    # audit log actor=authenticated user_id, not the forged req.user.
     async def test_audit_actor_is_authenticated(self, tmp_path, monkeypatch):
         server, tok = _make_server(tmp_path, monkeypatch, users={"alice": UserRole.USER})
         async with _client(server) as c:
@@ -139,9 +139,9 @@ class TestTamperProofAudit:
         al = AuditLogger(log_path=str(tmp_path / "audit.log"))
         submits = [e for e in al.read() if e["action"] == "task_submit"]
         assert len(submits) == 1
-        assert submits[0]["actor"] == "alice"  # 非 "evil"
+        assert submits[0]["actor"] == "alice"  # not "evil"
 
-    # VIEWER 提交被拒 → 审计 permission_deny, actor=viewer。
+    # VIEWER submit rejected → audit permission_deny, actor=viewer.
     async def test_user_deny_audited(self, tmp_path, monkeypatch):
         server, tok = _make_server(tmp_path, monkeypatch, users={"bob": UserRole.VIEWER})
         async with _client(server) as c:
@@ -158,7 +158,7 @@ class TestTamperProofAudit:
 
 
 class TestClusterTokenBypass:
-    # 集群令牌 (内部可信) → task.user=req.user (自声明), 用户层鉴权不拦。
+    # cluster token (internally trusted) → task.user=req.user (self-declared), user-layer auth does not block.
     async def test_cluster_token_submit_uses_req_user(self, tmp_path, monkeypatch):
         server, _ = _make_server(tmp_path, monkeypatch, users={"alice": UserRole.USER})
         async with _client(server) as c:
@@ -170,7 +170,7 @@ class TestClusterTokenBypass:
         assert resp.status_code in (200, 202)
         task_id = resp.json()["task_id"]
         task = await server.master.get_task(task_id)
-        assert task.user == "internal-cli"  # 集群令牌保留 req.user
+        assert task.user == "internal-cli"  # cluster token keeps req.user
 
     async def test_cluster_token_list_nodes_ok(self, tmp_path, monkeypatch):
         server, _ = _make_server(tmp_path, monkeypatch, users={"alice": UserRole.USER})
@@ -179,12 +179,12 @@ class TestClusterTokenBypass:
         assert resp.status_code == 200
 
 
-# P1-5 (审计 §3.4) RBAC fail-closed: 未登记路径拒用户令牌。
-# P1-6: 集群内部路由 (CLUSTER_INTERNAL) 拒用户令牌, 仅 cluster_token 可达;
-# 用户面新增路由 (config/metrics/observability-export) 登记鉴权。
+# P1-5 (audit §3.4) RBAC fail-closed: unregistered paths reject user tokens.
+# P1-6: cluster-internal routes (CLUSTER_INTERNAL) reject user tokens; only cluster_token reaches them;
+# new user-facing routes (config/metrics/observability-export) registered with auth.
 class TestP15P16RbacFailClosed:
     async def test_unregistered_path_denies_user_token(self, tmp_path, monkeypatch):
-        # P1-5: 未登记路由 (/api/foobar) → 用户令牌 fail-closed 拒 (旧 fail-open 放行)。
+        # P1-5: unregistered route (/api/foobar) → user token rejected fail-closed (old fail-open let it through).
         from fusion_multi_node.security.permission import check_user_path_access
 
         assert check_user_path_access(UserRole.ADMIN, "/api/foobar-unknown", "GET") is False
@@ -197,7 +197,7 @@ class TestP15P16RbacFailClosed:
         assert check_user_path_access(UserRole.VIEWER, "/docs", "GET") is True
 
     async def test_cluster_internal_route_denies_all_user_roles(self, tmp_path, monkeypatch):
-        # P1-6: /api/ha/vote 等 CLUSTER_INTERNAL — 用户令牌任何角色皆拒。
+        # P1-6: /api/ha/vote and other CLUSTER_INTERNAL — user tokens rejected for every role.
         from fusion_multi_node.security.permission import check_user_path_access
 
         for role in (UserRole.ADMIN, UserRole.USER, UserRole.VIEWER):
@@ -206,7 +206,8 @@ class TestP15P16RbacFailClosed:
             assert check_user_path_access(role, "/api/nodes/register", "POST") is False
 
     async def test_admin_can_config_reload(self, tmp_path, monkeypatch):
-        # P1-6: /api/v1/config/reload 登记 user:manage — ADMIN 可过鉴权 (未注 ClusterConfig → 503, 非 403)。
+        # P1-6: /api/v1/config/reload registered as user:manage — ADMIN passes auth (no ClusterConfig injected → 503,
+        # not 403).
         server, toks = _make_server(tmp_path, monkeypatch, users={"root": UserRole.ADMIN})
         async with _client(server) as c:
             resp = await c.post(
@@ -216,7 +217,7 @@ class TestP15P16RbacFailClosed:
         assert resp.status_code != 403, "ADMIN 应过 config/reload 用户层鉴权"
 
     async def test_viewer_cannot_config_reload(self, tmp_path, monkeypatch):
-        # P1-6: VIEWER 无 user:manage → config/reload 拒 403。
+        # P1-6: VIEWER lacks user:manage → config/reload rejected 403.
         server, toks = _make_server(tmp_path, monkeypatch, users={"bob": UserRole.VIEWER})
         async with _client(server) as c:
             resp = await c.post(
@@ -226,7 +227,7 @@ class TestP15P16RbacFailClosed:
         assert resp.status_code == 403
 
     async def test_user_token_denied_ha_vote(self, tmp_path, monkeypatch):
-        # P1-6: 用户令牌调集群内部 /api/ha/vote → 403 (CLUSTER_INTERNAL 仅 cluster_token)。
+        # P1-6: user token calling cluster-internal /api/ha/vote → 403 (CLUSTER_INTERNAL is cluster_token only).
         server, toks = _make_server(tmp_path, monkeypatch, users={"alice": UserRole.ADMIN})
         async with _client(server) as c:
             resp = await c.post(
@@ -237,7 +238,7 @@ class TestP15P16RbacFailClosed:
         assert resp.status_code == 403
 
     async def test_viewer_can_read_metrics(self, tmp_path, monkeypatch):
-        # P1-6: /api/v1/metrics 登记 cluster:stats — VIEWER 可读 (非 403)。
+        # P1-6: /api/v1/metrics registered as cluster:stats — VIEWER can read (not 403).
         server, toks = _make_server(tmp_path, monkeypatch, users={"bob": UserRole.VIEWER})
         async with _client(server) as c:
             resp = await c.get(
@@ -247,11 +248,12 @@ class TestP15P16RbacFailClosed:
         assert resp.status_code == 200
 
 
-# P2-8 (审计 §3.4): F2 动态子路径全 op — 写 op 各自权限, 读 op 继承父 task:list。
-# 旧 F2 仅覆盖 cancel/migrate/degrade, GET 读子路径 (progress/timeline) 无登记。
+# P2-8 (audit §3.4): F2 dynamic sub-paths all ops — write ops have their own permission, read ops inherit parent
+# task:list.
+# Old F2 only covered cancel/migrate/degrade; GET read sub-paths (progress/timeline) were unregistered.
 class TestP2_8DynamicSubpathAllOps:
     async def test_viewer_can_read_task_detail(self, tmp_path, monkeypatch):
-        # GET /api/tasks/{id} 详情 → task:list (VIEWER 可读) → 非 403 (任务不存在→404)。
+        # GET /api/tasks/{id} detail → task:list (VIEWER readable) → not 403 (task missing → 404).
         server, toks = _make_server(tmp_path, monkeypatch, users={"bob": UserRole.VIEWER})
         async with _client(server) as c:
             resp = await c.get(
@@ -261,7 +263,7 @@ class TestP2_8DynamicSubpathAllOps:
         assert resp.status_code != 403, "VIEWER 读任务详情被拒 (应 task:list 放行)"
 
     async def test_viewer_can_read_progress(self, tmp_path, monkeypatch):
-        # GET /api/v1/tasks/{id}/progress → task:list (VIEWER 可读) → 非 403。
+        # GET /api/v1/tasks/{id}/progress → task:list (VIEWER readable) → not 403.
         server, toks = _make_server(tmp_path, monkeypatch, users={"bob": UserRole.VIEWER})
         async with _client(server) as c:
             resp = await c.get(
@@ -271,7 +273,7 @@ class TestP2_8DynamicSubpathAllOps:
         assert resp.status_code != 403, "VIEWER 读 progress 被拒 (应 task:list 放行)"
 
     async def test_viewer_can_read_timeline(self, tmp_path, monkeypatch):
-        # GET /api/v1/tasks/{id}/timeline → task:list (VIEWER 可读) → 非 403。
+        # GET /api/v1/tasks/{id}/timeline → task:list (VIEWER readable) → not 403.
         server, toks = _make_server(tmp_path, monkeypatch, users={"bob": UserRole.VIEWER})
         async with _client(server) as c:
             resp = await c.get(
@@ -281,14 +283,15 @@ class TestP2_8DynamicSubpathAllOps:
         assert resp.status_code != 403, "VIEWER 读 timeline 被拒 (应 task:list 放行)"
 
     async def test_unknown_write_op_fail_closed(self, tmp_path, monkeypatch):
-        # POST 未知尾部 op (/api/tasks/{id}/result) → fail-closed 403 (非白名单不继承)。
+        # POST unknown tail op (/api/tasks/{id}/result) → fail-closed 403 (not on the allowlist, no inheritance).
         from fusion_multi_node.security.permission import check_user_path_access
 
         assert check_user_path_access(UserRole.ADMIN, "/api/tasks/ghost/result", "POST") is False
         assert check_user_path_access(UserRole.USER, "/api/tasks/ghost/retry", "POST") is False
 
     async def test_write_op_still_enforced(self, tmp_path, monkeypatch):
-        # POST cancel 仍走 task:cancel — VIEWER 无 → 403 (回归保护, P2-8 未放松写权限)。
+        # POST cancel still uses task:cancel — VIEWER lacks it → 403 (regression guard; P2-8 did not loosen write
+        # permissions).
         server, toks = _make_server(tmp_path, monkeypatch, users={"bob": UserRole.VIEWER})
         async with _client(server) as c:
             resp = await c.post(

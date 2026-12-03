@@ -37,10 +37,11 @@ class TestCavemanCompressorBuildDictionary:
             assert token in c._dictionary
 
     def test_build_dictionary_large_index(self):
-        # AR审计硬伤4: dictionary_size 上限 65536 (2 字节码 >H), 超 65536 截断。
-        # 原 4 字节变长码 (i>=65536) 导致解压只读 2 字节永不匹配 → 静默损坏。
+        # AR audit finding 4: dictionary_size capped at 65536 (2-byte code >H); values above 65536 are truncated.
+        # The old 4-byte variable-length code (i>=65536) made decompression read only 2 bytes that never match ->
+        # silent corruption.
         c = CavemanCompressor(dictionary_size=70000)
-        assert c.dictionary_size == 65536  # 截断到上限
+        assert c.dictionary_size == 65536  # Truncate to the cap
         tokens = list(range(70000))
         c.build_dictionary(tokens)
         assert len(c._dictionary) == 65536
@@ -148,8 +149,8 @@ class TestCavemanCompressorDictDecompress:
         assert decompressed == original
 
     def test_dict_decompress_single_byte_passthrough(self):
-        # AR审计硬伤4: 单字节非命中 token 经 compress→decompress 须无损还原。
-        # 新格式原始透传字节带 0x02 控制前缀, 避免与字典码误命中。
+        # AR audit finding 4: single-byte non-hit tokens must round-trip losslessly through compress->decompress.
+        # The new format prefixes raw passthrough bytes with a 0x02 control byte to avoid false dictionary-code hits.
         c = CavemanCompressor()
         tokens = [100]
         c.build_dictionary(tokens)

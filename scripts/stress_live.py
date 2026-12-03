@@ -1,12 +1,14 @@
-# 容器集群真压测客户端 — 经 master:11452 并发提交任务, 测吞吐/尾延迟/成功率。
+# Real container-cluster stress-test client — submits concurrent tasks via master:11452 to measure throughput/tail
+# latency/success rate.
 #
-# 用法:
-# python scripts/stress_live.py --master 127.0.0.1:11452 --token <TOKEN>         --tasks 100 --concurrency 20 --model mlx-community-Llama-3.2-1B-Instruct-4bit
+# Usage:
+# python scripts/stress_live.py --master 127.0.0.1:11452 --token <TOKEN>         --tasks 100 --concurrency 20 --model
+# mlx-community-Llama-3.2-1B-Instruct-4bit
 #
-# 阶段3: 吞吐/延迟基线 (N=4 节点, 并发 M 任务)。
-# 阶段4: 故障注入 (kill master→HA / kill agent→重派 / 网络分区→熔断)。
+# Phase 3: throughput/latency baseline (N=4 nodes, M concurrent tasks).
+# Phase 4: fault injection (kill master→HA failover / kill agent→redispatch / network partition→circuit breaker).
 #
-# 输出: JSON 汇总 + 逐任务 CSV → stress-result-<ts>.json / .csv
+# Output: JSON summary + per-task CSV → stress-result-<ts>.json / .csv
 #!/usr/bin/env python3
 
 from __future__ import annotations
@@ -45,7 +47,7 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-# 提交单任务 → 轮询至终态, 返回时延/状态记录。
+# Submit one task → poll until terminal state, return latency/status record.
 async def submit_and_poll(
     client: httpx.AsyncClient,
     base: str,
@@ -90,7 +92,7 @@ async def submit_and_poll(
         return rec
 
 
-# 阶段3: 并发提交 M 任务, 测吞吐/尾延迟/成功率。
+# Phase 3: submit M concurrent tasks, measure throughput/tail latency/success rate.
 async def run_phase3(args: argparse.Namespace) -> dict[str, Any]:
     base = f"http://{args.master}"
     headers = {"Authorization": f"Bearer {args.token}", "Content-Type": "application/json"}
@@ -106,8 +108,9 @@ async def run_phase3(args: argparse.Namespace) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
     t_start = time.monotonic()
 
-    # 客户端速率门 — 对齐上游限流桶 (fusion-mlx 60rpm/key, 多 agent 共享 key=1 桶)。
-    # token bucket: 每 1/rps 秒放一张提交券, 提交前 acquire。
+    # Client rate gate — aligned with the upstream rate-limit bucket (fusion-mlx 60rpm/key, multiple agents sharing a
+    # key = 1 bucket).
+    # token bucket: releases one submit permit every 1/rps seconds, acquire before each submit.
     rps = max(0.0, args.rps)
     bucket_tokens = 0.0
     bucket_lock = asyncio.Lock()
@@ -140,7 +143,7 @@ async def run_phase3(args: argparse.Namespace) -> dict[str, Any]:
     return summary
 
 
-# 汇总压测指标。
+# Summarize stress-test metrics.
 def summarize(records: list[dict[str, Any]], wall: float, args: argparse.Namespace) -> dict[str, Any]:
     total = len(records)
     by_status: dict[str, int] = {}
@@ -176,7 +179,7 @@ def summarize(records: list[dict[str, Any]], wall: float, args: argparse.Namespa
     return summary
 
 
-# 落盘 JSON + CSV。
+# Write JSON + CSV outputs to disk.
 def write_outputs(summary: dict[str, Any], records: list[dict[str, Any]], prefix: str) -> None:
     ts = int(time.time())
     jpath = f"{prefix}-{ts}.json"

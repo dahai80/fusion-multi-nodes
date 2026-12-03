@@ -1,4 +1,4 @@
-# #69 cluster drain: drain-status 契约 + 排空判定 + 长任务阻塞。
+# #69 cluster drain: drain-status contract + drain readiness + long-task blocking.
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -95,7 +95,7 @@ class TestClusterDrain:
         st = st_resp.json()
         assert st["in_flight"] == 1
         assert st["ready"] is False
-        # 模拟任务完成
+        # Simulate task completion
         master_server.master.tasks[tid].status = TaskStatus.COMPLETED
         st2 = (await client.get("/api/nodes/n1/drain-status", headers=AUTH_HEADERS)).json()
         assert st2["in_flight"] == 0
@@ -108,7 +108,7 @@ class TestClusterDrain:
         r = await _submit(client, "t1")
         tid = r.json()["task_id"]
         task = master_server.master.tasks[tid]
-        task.timeout_seconds = 600.0  # > 阈值 60 → 长任务
+        task.timeout_seconds = 600.0  # > threshold 60 -> long task
         await client.post("/api/nodes/n1/drain", headers=AUTH_HEADERS)
         st = (await client.get("/api/nodes/n1/drain-status", headers=AUTH_HEADERS)).json()
         assert st["long_task_active"] is True
@@ -122,7 +122,7 @@ class TestClusterDrain:
         r = await _submit(client, "t1")
         assert r.json()["assigned_nodes"] == ["n2"]
         await client.post("/api/nodes/n1/undrain", headers=AUTH_HEADERS)
-        # n1 恢复可派发 (排除 n2 强制选 n1)
+        # n1 becomes dispatchable again (exclude n2 to force selecting n1)
         r2 = await _submit(client, "t2", exclude=["n2"])
         assert r2.status_code == 200
         assert r2.json()["assigned_nodes"] == ["n1"]
@@ -134,7 +134,7 @@ class TestClusterDrain:
 
     @pytest.mark.asyncio
     async def test_drain_wait_cli_ready(self, client, master_server, monkeypatch):
-        # CLI _drain_wait 逻辑: drain → ready → 退出 0
+        # CLI _drain_wait logic: drain -> ready -> exit 0
         from fusion_multi_node import cli
 
         await _register_node(client)

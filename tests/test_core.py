@@ -1,4 +1,4 @@
-# Fusion-Multi-Node 单元测试。
+# Fusion-Multi-Node unit tests.
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from fusion_multi_node.master import (
 )
 from fusion_multi_node.observability import ClusterObservability, LogEntry
 
-# ── Cluster Master 测试 ──
+# ── Cluster Master tests ──
 
 
 class TestClusterMaster:
@@ -143,7 +143,7 @@ class TestClusterMaster:
         assert 0 <= score <= 1.0
 
 
-# ── Node Agent 测试 ──
+# ── Node Agent tests ──
 
 
 class TestNodeAgent:
@@ -158,7 +158,7 @@ class TestNodeAgent:
         assert config.master_host == "192.168.1.1"
 
     def test_collect_hardware(self):
-        # Apple Silicon 硬件采集断言 — 仅 darwin/arm64 可验, Linux CI 跳过。
+        # Apple Silicon hardware collection assertions — verifiable only on darwin/arm64; skipped on Linux CI.
         import sys
 
         if sys.platform != "darwin":
@@ -171,7 +171,7 @@ class TestNodeAgent:
         assert info["node_id"] != ""
 
 
-# ── Distributed MLX 测试 ──
+# ── Distributed MLX tests ──
 
 
 class TestDistributedMLX:
@@ -196,7 +196,7 @@ class TestDistributedMLX:
         assert shard.layers == [0, 1, 2, 3]
 
 
-# ── Observability 测试 ──
+# ── Observability tests ──
 
 
 class TestObservability:
@@ -249,7 +249,7 @@ class TestObservability:
         assert "active_alerts" in report
 
 
-# ── 配置测试 ──
+# ── Config tests ──
 
 
 class TestClusterConfig:
@@ -259,7 +259,7 @@ class TestClusterConfig:
         config_path = str(tmp_path / "test_config.json")
         config = ClusterConfig(config_path=config_path)
         assert config.get("cluster.master_port") == 11452
-        #130: fusion-mlx 实际默认 11434 (11432 是 fusion-gateway)。
+        #130: fusion-mlx actual default is 11434 (11432 is fusion-gateway).
         assert config.get("mlx.fusion_mlx_port") == 11434
         assert config.get("mcp.token_budget") == 10_000_000
 
@@ -271,7 +271,7 @@ class TestClusterConfig:
         assert config.get("cluster.master_port") == 19753
 
 
-# ── Phase 5: Caveman 压缩测试 ──
+# ── Phase 5: Caveman compression tests ──
 
 
 class TestCaveman:
@@ -300,7 +300,7 @@ class TestCaveman:
         from fusion_multi_node.distributed_mlx import CavemanCompressor
 
         compressor = CavemanCompressor()
-        # 使用 zlib 无损压缩测试
+        # Lossless compression tests using zlib
         data = b"ABCABCABCABCABCABCABC" * 10
         compressed, stats = compressor.compress(data, method="zlib")
         decompressed = compressor.decompress(compressed, "zlib")
@@ -311,7 +311,7 @@ class TestCaveman:
         from fusion_multi_node.distributed_mlx import CavemanCompressor
 
         compressor = CavemanCompressor()
-        # 小数据
+        # Small data
         small = b"hello"
         _compressed, stats = compressor.compress(small, method="auto")
         assert stats.method == "dict"
@@ -338,7 +338,7 @@ class TestCaveman:
         assert eth1g["method"] == "zlib"
 
 
-# ── Phase 5: 网络拓扑测试 ──
+# ── Phase 5: network topology tests ──
 
 
 class TestNetworkTopology:
@@ -355,7 +355,7 @@ class TestNetworkTopology:
         from fusion_multi_node.utils import NetworkTopologyDetector
 
         detector = NetworkTopologyDetector()
-        # 手动添加接口
+        # Manually add an interface
         detector._interfaces["lo0"] = type(
             "Link",
             (),
@@ -381,7 +381,7 @@ class TestNetworkTopology:
         assert detector._classify_wifi(2400) == LinkType.WIFI_6E
 
 
-# ── Phase 5: KV 缓存共享测试 ──
+# ── Phase 5: KV cache sharing tests ──
 
 
 class TestKVSharing:
@@ -435,19 +435,19 @@ class TestKVSharing:
             prompt_prefix="",
             total_tokens=10,
             total_size_bytes=100,
-            created_at=time.time() - 7200,  # 2小时前
-            ttl_seconds=3600,  # 1小时TTL
+            created_at=time.time() - 7200,  # 2 hours ago
+            ttl_seconds=3600,  # 1 hour TTL
         )
         manager.store_local(entry)
         found = manager.lookup_local("test", "old")
-        assert found is None  # 已过期
+        assert found is None  # Expired
 
     def test_lru_eviction(self):
         import time
 
         from fusion_multi_node.distributed_mlx import KVCacheEntry, KVSharingManager
 
-        manager = KVSharingManager(max_local_cache_mb=0.001)  # 极小缓存
+        manager = KVSharingManager(max_local_cache_mb=0.001)  # Tiny cache
 
         for i in range(10):
             entry = KVCacheEntry(
@@ -462,7 +462,7 @@ class TestKVSharing:
             manager.store_local(entry)
 
         stats = manager.get_stats()
-        assert stats["local_entries"] < 10  # 应该淘汰了一些
+        assert stats["local_entries"] < 10  # Some entries should have been evicted
 
     def test_prefix_match(self):
         import time

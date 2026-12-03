@@ -1,11 +1,11 @@
-# v0.14.0 item 6 — CLI backup/restore 测试。
+# v0.14.0 item 6 — CLI backup/restore tests.
 #
-# 覆盖:
-# - create 生成 tar.gz + 含全部数据文件 + 0600 权限。
-# - restore 解包回写。
-# - --yes 跳确认。
-# - 空目录容错 (无数据文件仍生成空 tar 不抛)。
-# - 路径逃逸校验 (含 .. / 绝对路径的恶意 tar 拒解包)。
+# Covers:
+# - create produces a tar.gz containing all data files with 0600 permissions.
+# - restore unpacks and writes back.
+# - --yes skips confirmation.
+# - Empty directory tolerated (still produces an empty tar without raising when no data files exist).
+# - Path escape validation (malicious tars with .. / absolute paths are rejected).
 
 from __future__ import annotations
 
@@ -19,14 +19,14 @@ from click.testing import CliRunner
 from fusion_multi_node.cli import cli
 
 
-# 隔离 HOME → tmp, backup 命令读 Path.home() / .fusion/multi-node。
+# Isolate HOME to tmp; the backup command reads Path.home() / .fusion/multi-node.
 @pytest.fixture
 def isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     return tmp_path
 
 
-# 在 ~/.fusion/multi-node/ 写入测试数据文件, 返回 {name: content}。
+# Write test data files under ~/.fusion/multi-node/, return {name: content}.
 def _seed_data(home: Path) -> dict[str, str]:
     mn = home / ".fusion" / "multi-node"
     mn.mkdir(parents=True, exist_ok=True)
@@ -57,13 +57,13 @@ class TestBackupCreate:
         result = runner.invoke(cli, ["backup", "create"])
         assert result.exit_code == 0, result.output
         assert "备份已创建" in result.output
-        # 找生成的 tar.gz
+        # Locate the generated tar.gz
         backups_dir = isolated_home / ".fusion" / "multi-node" / "backups"
         archives = list(backups_dir.glob("mn-*.tar.gz"))
         assert len(archives) == 1
-        # 权限 0600
+        # Permission 0600
         assert oct(archives[0].stat().st_mode)[-3:] == "600"
-        # 解 tar 验内容
+        # Untar and verify contents
         with tarfile.open(archives[0], "r:gz") as tar:
             names = tar.getnames()
         assert "config.json" in names
@@ -82,7 +82,7 @@ class TestBackupCreate:
         assert len(list(out_dir.glob("mn-*.tar.gz"))) == 1
 
     def test_create_empty_dir_no_crash(self, isolated_home):
-        # 无数据文件 → 仍生成 tar (空/仅子目录), 不抛
+        # No data files -> still produces a tar (empty / subdirs only), no raise
         runner = CliRunner()
         result = runner.invoke(cli, ["backup", "create"])
         assert result.exit_code == 0, result.output
@@ -104,7 +104,7 @@ class TestBackupRestore:
         result = runner.invoke(cli, ["backup", "create"])
         assert result.exit_code == 0
         archive = list((isolated_home / ".fusion" / "multi-node" / "backups").glob("mn-*.tar.gz"))[0]
-        # 清空原数据 (模拟数据丢失)
+        # Wipe the original data (simulating data loss)
         mn = isolated_home / ".fusion" / "multi-node"
         for name in files:
             (mn / name).unlink()
@@ -113,11 +113,11 @@ class TestBackupRestore:
         result = runner.invoke(cli, ["backup", "restore", "--in", str(archive), "--yes"])
         assert result.exit_code == 0, result.output
         assert "恢复完成" in result.output
-        # 验回写
+        # Verify write-back
         assert (mn / "config.json").read_text() == files["config.json"]
         assert (mn / "rule_epoch.json").read_text() == files["rule_epoch.json"]
         assert (mn / ".cluster_token").read_text() == files[".cluster_token"]
-        # token 权限复原 0600
+        # Token permission restored to 0600
         assert oct((mn / ".cluster_token").stat().st_mode)[-3:] == "600"
 
     def test_restore_confirm_prompt_aborted(self, isolated_home, tmp_path):
@@ -125,7 +125,7 @@ class TestBackupRestore:
         runner = CliRunner()
         runner.invoke(cli, ["backup", "create"])
         archive = list((isolated_home / ".fusion" / "multi-node" / "backups").glob("mn-*.tar.gz"))[0]
-        # 无 --yes 且输入 n → 中止
+        # Without --yes and answering n -> abort
         result = runner.invoke(cli, ["backup", "restore", "--in", str(archive)], input="n\n")
         assert result.exit_code != 0
 
@@ -138,16 +138,16 @@ class TestBackupRestore:
         assert "损坏" in result.output or "tar.gz" in result.output
 
     def test_restore_rejects_path_traversal(self, isolated_home, tmp_path):
-        # 构造恶意 tar 含 .. 路径 → restore 拒解包
+        # Craft a malicious tar with .. paths -> restore refuses to unpack
         evil = tmp_path / "evil.tar.gz"
         with tarfile.open(evil, "w:gz") as tar:
-            # 加一个合法条目让 tar 非空
+            # Add one valid entry so the tar is non-empty
             info = tarfile.TarInfo("config.json")
             info.size = 2
             import io
 
             tar.addfile(info, io.BytesIO(b"{}"))
-            # 恶意逃逸条目
+            # Malicious escape entry
             info2 = tarfile.TarInfo("../escape.txt")
             info2.size = 4
             tar.addfile(info2, io.BytesIO(b"evil"))
@@ -155,14 +155,15 @@ class TestBackupRestore:
         result = runner.invoke(cli, ["backup", "restore", "--in", str(evil), "--yes"])
         assert result.exit_code != 0
         assert "不安全路径" in result.output
-        # 验逃逸文件未被写出
+        # Verify the escape file was not written
         assert not (tmp_path.parent / "escape.txt").exists()
 
     def test_restore_rejects_symlink_escape(self, isolated_home, tmp_path):
-        # TarSlip 变种: symlink linkname 越界 → restore 拒解包 (双层防护: 显式校验 + filter='data')
+        # TarSlip variant: out-of-bounds symlink linkname -> restore refuses to unpack (dual protection: explicit
+        # validation + filter='data')
         evil = tmp_path / "evil-symlink.tar.gz"
         with tarfile.open(evil, "w:gz") as tar:
-            # symlink 指向 dest 外绝对路径
+            # Symlink pointing to an absolute path outside dest
             link = tarfile.TarInfo("evil-link")
             link.type = tarfile.SYMTYPE
             link.linkname = "/etc/passwd"
@@ -171,11 +172,11 @@ class TestBackupRestore:
         result = runner.invoke(cli, ["backup", "restore", "--in", str(evil), "--yes"])
         assert result.exit_code != 0
         assert "不安全链接" in result.output
-        # 验 symlink 未被创建于 dest
+        # Verify the symlink was not created in dest
         assert not (isolated_home / ".fusion" / "multi-node" / "evil-link").exists()
 
     def test_restore_rejects_hardlink_escape(self, isolated_home, tmp_path):
-        # hardlink linkname 越界 → restore 拒解包 (与 symlink 同校验路径)
+        # Out-of-bounds hardlink linkname -> restore refuses to unpack (same validation path as symlink)
         evil = tmp_path / "evil-hardlink.tar.gz"
         with tarfile.open(evil, "w:gz") as tar:
             link = tarfile.TarInfo("evil-hard")

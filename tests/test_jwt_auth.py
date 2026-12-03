@@ -1,7 +1,8 @@
-# #74 BearerAuthMiddleware JWT 分支测试。
+# #74 BearerAuthMiddleware JWT branch tests.
 #
-# jwt_verifier 注入后: JWT 令牌 → claims 注入 scope; 无效/吊销 → 401 fail-closed;
-# 异常 → 401 fail-closed; fmu_ 令牌仍走旧路径; cluster_token 仍通过 (未注入 verifier 时默认)。
+# With jwt_verifier injected: JWT tokens -> claims injected into scope; invalid/revoked -> 401 fail-closed;
+# exceptions -> 401 fail-closed; fmu_ tokens still take the legacy path; cluster_token still passes (default when no
+# verifier is injected).
 
 from __future__ import annotations
 
@@ -78,8 +79,9 @@ class TestJwtAuth:
         assert sent["status"] == 401
 
     async def test_fmu_token_still_works_with_verifier_set(self):
-        # fmu_ 前缀 → 非 JWT, 跳过 verifier, 落 cluster_token 路径 (无 user_store → 显式拒)
-        # 这里 fmu_ 令牌非 cluster_token → 401, 验证 verifier 未被调用
+        # fmu_ prefix -> not a JWT, verifier skipped, falls to the cluster_token path (no user_store -> explicit
+        # rejection)
+        # Here the fmu_ token is not the cluster_token -> 401, verifying the verifier was never called
         verifier = MagicMock(return_value={"tid": "t1"})
         capture, sent = await _run("fmu_alice_secret", jwt_verifier=verifier)
         assert sent["status"] == 401
@@ -92,13 +94,13 @@ class TestJwtAuth:
         verifier.assert_not_called()
 
     async def test_no_verifier_jwt_token_falls_to_cluster_token(self):
-        # 未注入 verifier → JWT 形令牌落 cluster_token 路径, 非 cluster_token → 401
+        # No verifier injected -> JWT-shaped tokens fall to the cluster_token path; not the cluster_token -> 401
         capture, sent = await _run("a.b.c", jwt_verifier=None)
         assert sent["status"] == 401
 
     async def test_jwt_excluded_from_exempt_path(self):
         verifier = MagicMock()
-        # exempt path → 中间件直接放行, verifier 不调
+        # Exempt path -> middleware allows directly, verifier not called
         app, capture, scope, receive, send, sent = _make_request("a.b.c", path="/api/health")
         app._jwt_verifier = verifier
         await app(scope, receive, send)

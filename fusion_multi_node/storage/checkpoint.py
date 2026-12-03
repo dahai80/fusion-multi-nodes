@@ -1,4 +1,4 @@
-# M9 任务检查点 — 推理任务的状态持久化与恢复。
+# M9 task checkpoints — state persistence and recovery for inference tasks.
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
-# 检查点条目。
+# Checkpoint entry.
 @dataclass
 class CheckpointEntry:
     checkpoint_id: str
@@ -25,11 +25,11 @@ class CheckpointEntry:
     metadata: dict[str, str] = field(default_factory=dict)
 
 
-# 检查点管理器。
+# Checkpoint manager.
 #
-# - 保存/加载任务执行状态
-# - 自动清理过期检查点
-# - 支持按 task_id 查询最新检查点
+# - Save/load task execution state
+# - Automatically clean up expired checkpoints
+# - Look up the latest checkpoint by task_id
 #
 class CheckpointManager:
     def __init__(
@@ -73,7 +73,7 @@ class CheckpointManager:
         entry = self._entries.get(checkpoint_id)
         if entry:
             return entry
-        # 尝试从磁盘加载
+        # Try loading from disk
         for task_dir in Path(self._dir).iterdir():
             if not task_dir.is_dir():
                 continue
@@ -85,7 +85,7 @@ class CheckpointManager:
     def load_latest(self, task_id: str) -> CheckpointEntry | None:
         task_dir = Path(self._dir) / task_id
         if not task_dir.exists():
-            # 从内存查
+            # Look up in memory
             task_entries = [e for e in self._entries.values() if e.task_id == task_id]
             if task_entries:
                 return max(task_entries, key=lambda e: e.step)

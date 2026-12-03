@@ -1,10 +1,10 @@
-# issue #52 原语 3 — confirm 中继 + MAC + RBAC 测试。
+# issue #52 primitive 3 — confirm relay + MAC + RBAC tests.
 #
-# 3 类:
-# - TestConfirmRelayMac — POST 存 / 坏 MAC 401 / 缺 MAC 401 / 幂等覆盖 / GET 聚合 /
-# GET 按 epoch 过滤 / GET 空。
-# - TestConfirmRelayRbac — 用户令牌拒 POST / 拒 GET / 集群令牌 ok。
-# - TestConfirmRelayHelper — post_confirm 往返 / 坏 MAC 401。
+# 3 categories:
+# - TestConfirmRelayMac — POST stores / bad MAC 401 / missing MAC 401 / idempotent overwrite / GET aggregation /
+# GET filtered by epoch / GET empty.
+# - TestConfirmRelayRbac — user token denied POST / denied GET / cluster token ok.
+# - TestConfirmRelayHelper — post_confirm round-trip / bad MAC 401.
 
 from __future__ import annotations
 
@@ -37,8 +37,8 @@ def _make_server(tmp_path, monkeypatch, *, users=None, token=TEST_TOKEN) -> tupl
     reset_audit_logger()
     server = MasterServer(shared_token=token)
     server._approval_manager = None
-    # receive_confirm 经 master._get_dispatch_token() 派生 MAC 密钥 — 须注入同 token,
-    # 否则读 token 文件 (与 shared_token 异) → MAC 不匹配 401。
+    # receive_confirm derives the MAC key from master._get_dispatch_token() — the same token must be injected,
+    # otherwise it reads the token file (differing from shared_token) -> MAC mismatch 401.
     server.master._dispatch_token = token
     tokens = {}
     if users:
@@ -53,7 +53,7 @@ def _client(server):
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test")
 
 
-# 用同 cluster_token 派生密钥构合法 MAC (与 master.receive_confirm 同源)。
+# Build a valid MAC using a key derived from the same cluster_token (same source as master.receive_confirm).
 def _good_mac(confirm_id, node_id, action, epoch, ts):
     key = derive_confirm_relay_key(TEST_TOKEN)
     payload = {"confirm_id": confirm_id, "node_id": node_id, "action": action, "epoch": epoch, "ts": ts}
@@ -88,7 +88,7 @@ class TestConfirmRelayMac:
     async def test_bad_mac_401(self, tmp_path, monkeypatch):
         server, _ = _make_server(tmp_path, monkeypatch)
         payload = _confirm_payload()
-        payload["mac"] = "0" * 64  # 坏 MAC
+        payload["mac"] = "0" * 64  # Bad MAC
         async with _client(server) as c:
             resp = await c.post("/api/confirm", json=payload, headers=AUTH_HEADERS)
         assert resp.status_code == 401
@@ -185,17 +185,19 @@ class TestConfirmRelayRbac:
 class TestConfirmRelayHelper:
     @pytest.mark.asyncio
     async def test_post_confirm_roundtrip(self, tmp_path, monkeypatch):
-        # post_confirm 助手经 ASGI transport 往返 master /api/confirm。
+        # The post_confirm helper round-trips master /api/confirm over an ASGI transport.
         server, _ = _make_server(tmp_path, monkeypatch)
-        # 助手用真 httpx.AsyncClient — monkeypatch 经 transport 路由到 master app。
-        # post_confirm 内惰性 import build_safe_url — 须 patch 源模块 auth 属性才拦得住。
+        # The helper uses a real httpx.AsyncClient — monkeypatched to route to the master app via a transport.
+        # post_confirm lazily imports build_safe_url — the source module's auth attribute must be patched to intercept
+        # it.
         monkeypatch.setattr(
             "fusion_multi_node.utils.auth.build_safe_url",
             lambda scheme, host, port, path: f"http://{host}:{port}{path}",
         )
         from httpx import ASGITransport
 
-        # patch 前绑真 AsyncClient — 否则 _FakeAsyncClient.__init__ 调被 patch 的名 = 无限递归。
+        # Bind the real AsyncClient before patching — otherwise _FakeAsyncClient.__init__ calls the patched name =
+        # infinite recursion.
         real_async_client = httpx.AsyncClient
         routing = ASGITransport(app=server.app)
 
@@ -228,9 +230,9 @@ class TestConfirmRelayHelper:
 
     @pytest.mark.asyncio
     async def test_post_confirm_bad_mac_rejected(self, tmp_path, monkeypatch):
-        # 助手用错 token 派生密钥 → MAC 与 master 不匹配 → 401 → status=error code=401。
+        # Helper derives the key from the wrong token -> MAC mismatches master -> 401 -> status=error code=401.
         server, _ = _make_server(tmp_path, monkeypatch)
-        # post_confirm 内惰性 import build_safe_url — patch 源模块 auth 属性。
+        # post_confirm lazily imports build_safe_url — patch the source module's auth attribute.
         monkeypatch.setattr(
             "fusion_multi_node.utils.auth.build_safe_url",
             lambda scheme, host, port, path: f"http://{host}:{port}{path}",
@@ -255,7 +257,7 @@ class TestConfirmRelayHelper:
         result = await post_confirm(
             "127.0.0.1",
             11452,
-            "wrong-token",  # 错 token → 派生密钥异 → MAC 坏
+            "wrong-token",  # Wrong token -> different derived key -> bad MAC
             confirm_id="bad-c1",
             node_id="n1",
             action="apply_rule",

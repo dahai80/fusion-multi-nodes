@@ -1,6 +1,8 @@
-# P2-13 docker-compose 资源限制校验 — 解析 YAML 断言两服务含 mem_limit/cpus + deploy.resources.limits。
+# P2-13 docker-compose resource limit validation — parse YAML and assert both services carry mem_limit/cpus +
+# deploy.resources.limits.
 #
-# 不依赖 docker daemon (CI 无 docker); 纯 YAML 解析。yaml 为传递依赖, 缺则 skip。
+# Does not need a docker daemon (CI has no docker); pure YAML parsing. yaml is a transitive dependency; skips if
+# missing.
 
 from __future__ import annotations
 
@@ -18,7 +20,7 @@ def _load_compose():
 
 
 def _assert_resource_limits(svc: dict, name: str) -> None:
-    # P2-13: compose v2 字段 — mem_limit + cpus 必须存在 (env 覆盖默认 4g/4)。
+    # P2-13: compose v2 fields — mem_limit + cpus must exist (env overrides the 4g/4 default).
     assert "mem_limit" in svc, f"{name} 缺 mem_limit (P2-13 资源上限)"
     assert "cpus" in svc, f"{name} 缺 cpus (P2-13 资源上限)"
     assert "${" in str(svc["mem_limit"]), f"{name} mem_limit 须 env 可覆盖"
@@ -43,7 +45,7 @@ def test_agent_has_resource_limits():
 
 
 def test_resource_limits_default_values():
-    # P2-13: env 未覆盖时默认 4g/4 (Apple Silicon M 系), 与 .env.example 一致。
+    # P2-13: default 4g/4 when env is unset (Apple Silicon M-series), consistent with .env.example.
     compose = _load_compose()
     for name in ("master", "agent"):
         svc = compose["services"][name]
@@ -52,7 +54,7 @@ def test_resource_limits_default_values():
 
 
 def test_env_example_documents_resource_vars():
-    # P2-13: .env.example 须文档化资源上限 env, 供 operator 调整。
+    # P2-13: .env.example must document the resource cap env vars for operator tuning.
     env = (_COMPOSE.parent / ".env.example").read_text()
     assert "FUSION_MASTER_MEM_LIMIT" in env, ".env.example 缺 FUSION_MASTER_MEM_LIMIT"
     assert "FUSION_AGENT_MEM_LIMIT" in env, ".env.example 缺 FUSION_AGENT_MEM_LIMIT"
@@ -60,7 +62,8 @@ def test_env_example_documents_resource_vars():
     assert "FUSION_AGENT_CPUS" in env, ".env.example 缺 FUSION_AGENT_CPUS"
 
 
-# v0.14.0 企业生产 env 透传 — mTLS / 告警 / 多租户 bootstrap 经 compose env 注入 (默认空=关)。
+# v0.14.0 enterprise production env passthrough — mTLS / alerting / multi-tenant bootstrap injected via compose env
+# (empty default = off).
 _MTLS_ENV = (
     "FUSION_MTLS_ENABLED",
     "FUSION_MTLS_CA_CERT",
@@ -72,7 +75,7 @@ _MTLS_ENV = (
 
 
 def test_compose_master_mtls_env_passthrough():
-    # v0.14.0: master service 须透传 mTLS env (默认空=关, 生产显式设值开启)。
+    # v0.14.0: the master service must pass through mTLS env (empty default = off; set explicitly in production).
     compose = _load_compose()
     env = compose["services"]["master"]["environment"]
     for key in _MTLS_ENV:
@@ -82,7 +85,7 @@ def test_compose_master_mtls_env_passthrough():
 
 
 def test_compose_agent_mtls_env_passthrough():
-    # v0.14.0: agent 亦须透传 mTLS env (集群双向认证, 与 master 同 CA)。
+    # v0.14.0: the agent must also pass through mTLS env (cluster mutual auth, same CA as master).
     compose = _load_compose()
     env = compose["services"]["agent"]["environment"]
     for key in _MTLS_ENV:
@@ -90,7 +93,8 @@ def test_compose_agent_mtls_env_passthrough():
 
 
 def test_compose_mtls_env_default_empty():
-    # v0.14.0: mTLS env 须带 :- 空默认 (关), 不带弱硬编码 (fail-closed 由 mtls.py 保证, 非 compose 默认开)。
+    # v0.14.0: mTLS env must use :- empty defaults (off), not weak hardcoded values (fail-closed is guaranteed by
+    # mtls.py, not by compose defaulting on).
     compose = _load_compose()
     for name in ("master", "agent"):
         env = compose["services"][name]["environment"]
@@ -99,7 +103,7 @@ def test_compose_mtls_env_default_empty():
 
 
 def test_compose_mtls_volume_mount():
-    # v0.14.0: mTLS 开启需证书文件挂载 — volumes 须含 tls 目录只读挂载。
+    # v0.14.0: enabling mTLS requires cert mounts — volumes must include a read-only tls directory.
     compose = _load_compose()
     for name in ("master", "agent"):
         svc = compose["services"][name]
@@ -108,14 +112,16 @@ def test_compose_mtls_volume_mount():
 
 
 def test_env_example_documents_mtls_and_alert():
-    # v0.14.0: .env.example 须文档化 mTLS + 告警 + bootstrap env (注释引导, 生产必配)。
+    # v0.14.0: .env.example must document mTLS + alerting + bootstrap env (with comments guiding required production
+    # settings).
     env = (_COMPOSE.parent / ".env.example").read_text()
     for key in _MTLS_ENV + ("FUSION_ALERT_WEBHOOK_URL", "FUSION_BOOTSTRAP_ADMIN"):
         assert key in env, f".env.example 缺 {key} (v0.14.0 企业生产文档)"
 
 
 def test_plist_mtls_env_placeholders():
-    # v0.14.0: launchd plist 模板须含 mTLS/alert/token/bootstrap 占位符 (start.sh install-launchd 渲染)。
+    # v0.14.0: the launchd plist template must contain mTLS/alert/token/bootstrap placeholders (rendered by start.sh
+    # install-launchd).
     plist = (_COMPOSE.parent / "deploy" / "com.dahai80.fusion-multi-node.plist").read_text()
     for ph in (
         "@@MTLS_ENABLED@@",
@@ -133,7 +139,7 @@ def test_plist_mtls_env_placeholders():
 
 
 def test_startsh_renders_mtls_placeholders():
-    # v0.14.0: start.sh install-launchd sed 须替换新占位符 (从 env 读, 默认空)。
+    # v0.14.0: the start.sh install-launchd sed must replace the new placeholders (read from env, empty default).
     startsh = (_COMPOSE.parent / "start.sh").read_text()
     for ph in (
         "@@MTLS_ENABLED@@",

@@ -1,19 +1,20 @@
-# #82 常驻节点调度宿主 — resident node 上托管定时任务, 关机工作不断。
+# #82 resident node schedule host — hosts scheduled tasks on a resident node, work survives shutdown.
 #
-# 动机 (insight/fusion-cowork-vs-anthropic-1021.md §7.2 #6): Cowork 云端常驻执行
-# ("合盖继续跑") vs 本地 APScheduler 依赖本机开机。本模块让常驻节点 agent 自带
-# 调度宿主: cowork/用户经 AgentServer /api/schedules 注册 ScheduleSpec, agent 事件循环
-# 到点触发本地执行 (复用 execute_task 全链路: dedup/sandbox gate/并发 gate), 运行记录
-# 落盘持久化, 笔记本离线期间任务照跑, 回来后查 /api/schedules/{id} 取结果。
+# Motivation (insight/fusion-cowork-vs-anthropic-1021.md §7.2 #6): Cowork cloud-resident execution
+# ("keep running with the lid closed") vs local APScheduler depending on the machine being on. This module gives the
+# resident node agent its own schedule host: cowork/users register ScheduleSpecs via AgentServer /api/schedules;
+# the agent event loop triggers local execution when due (execute_task chain: dedup/sandbox/concurrency gates),
+# persists run records to disk, tasks keep running while the laptop is offline,
+# and results are fetched via /api/schedules/{id} afterwards.
 #
-# 设计约束:
-# - 仅常驻节点 (config.resident) 承接 — 非 resident 节点 /api/schedules 一律 403。
-# - 可调度任务类型仅 inference/embedding (模型服务类; plugin/test 不开放定时触发,
-# 避免 operator 命令被定时重放)。
-# - 持久化: schedules.json 原子写 (tmp+replace+fsync), schedules + 运行记录都存;
-# agent 重启恢复。interval 型重启后从 now+every 重排 (错过的 tick 不补跑, 防风暴);
-# daily/weekly 取下一匹配时刻自然续跑。
-# - 全单事件循环内操作, 无锁; 文件 IO 经 asyncio.to_thread 移出事件循环。
+# Design constraints:
+# - Only resident nodes (config.resident) accept them — /api/schedules on non-resident nodes always 403.
+# - Schedulable task types are inference/embedding only (model-serving; plugin/test are not open to scheduled triggers,
+# preventing operator commands from being replayed on a timer).
+# - Persistence: schedules.json atomic write (tmp+replace+fsync), both schedules + run records stored;
+# restored on agent restart. interval-type re-arms from now+every_seconds after restart (missed ticks are not caught up,
+# storm guard); daily/weekly naturally continue from the next matching time.
+# - All operations inside a single event loop, lock-free; file IO moved off the event loop via asyncio.to_thread.
 
 from __future__ import annotations
 
@@ -30,20 +31,20 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# 可定时触发的任务类型 — 仅模型服务类。plugin/test/supervisor_rpc 等命令类不开放,
-# 防止定时器重放 operator 命令 (#82 安全边界)。
+# Task types that can be scheduled — model-serving only. Command-type plugin/test/supervisor_rpc etc. are not open,
+# preventing timers from replaying operator commands (#82 security boundary).
 SCHEDULABLE_TASK_TYPES = {"inference", "embedding"}
 
 _SCHEDULE_KINDS = {"interval", "daily", "weekly"}
 
-# 单 schedule 运行记录环上限 — 防长跑常驻节点内存无界。
+# Per-schedule run record ring cap — prevents unbounded memory on long-running resident nodes.
 _MAX_RUNS_PER_SCHEDULE = 50
 
-# interval 下限 — 低于此视为配置错误 (hot loop)。
+# interval lower bound — below this counts as a config error (hot loop).
 _MIN_INTERVAL_SECONDS = 60
 
 
-# 定时任务规格 — kind 三态: interval (every_seconds) / daily (at) / weekly (weekday+at)。
+# Scheduled task spec — kind tri-state: interval (every_seconds) / daily (at) / weekly (weekday+at).
 @dataclass
 class ScheduleSpec:
     schedule_id: str
@@ -57,7 +58,7 @@ class ScheduleSpec:
     timeout_seconds: float = 300.0
     enabled: bool = True
 
-    # 校验字段, 非法抛 ValueError (server 层转 400)。
+    # Validate fields; raise ValueError on invalid (server layer converts to 400).
     def validate(self) -> None:
         if self.kind not in _SCHEDULE_KINDS:
             raise ValueError(f"kind 须为 {_SCHEDULE_KINDS} 之一, 得到 {self.kind!r}")
@@ -84,14 +85,14 @@ class ScheduleSpec:
         except (ValueError, AttributeError):
             return None
 
-    # 计算下一触发时刻 (epoch 秒, 与 now 同源)。确定性与 now 直接相关。
+    # Compute the next trigger time (epoch seconds, same source as now). Deterministic and directly tied to now.
     def next_run_at(self, now: float | None = None) -> float:
         now = now if now is not None else time.time()
         if self.kind == "interval":
             return now + self.every_seconds
         hh, mm = self._parse_at() or (0, 0)
         now_dt = time.localtime(now)
-        # 用 struct_time 拆字段重建今天 at 时刻 (mktime 本地时区, 与 time.time() 同源)。
+        # Rebuild today's at time from struct_time fields (mktime local timezone, same source as time.time()).
         base = time.mktime(
             (
                 now_dt.tm_year,
@@ -107,10 +108,10 @@ class ScheduleSpec:
         )
         if base > now:
             return base
-        # 今日已过 → 明天 (daily) / 下一匹配星期 (weekly)
+        # Today already passed → tomorrow (daily) / next matching weekday (weekly)
         if self.kind == "daily":
             return base + 86400
-        # weekly: weekday 0=周一 (time.localtime tm_wday 同约定 0=周一)
+        # weekly: weekday 0=Monday (same convention as time.localtime tm_wday, 0=Monday)
         days_ahead = (self.weekday - now_dt.tm_wday) % 7
         if days_ahead == 0 and base > now:
             return base
@@ -148,7 +149,7 @@ class ScheduleSpec:
         )
 
 
-# 单次触发记录 — 任务结果全存 (含 inference 输出), 环上限防无界。
+# Single-trigger record — full task result stored (incl. inference output); ring cap prevents unbounded growth.
 @dataclass
 class ScheduleRun:
     seq: int
@@ -183,10 +184,10 @@ class ScheduleRun:
         )
 
 
-# 常驻节点调度宿主 — 注册/触发/记录/持久化, 事件循环内单线程无锁。
+# Resident node schedule host — register/trigger/record/persist, single-threaded lock-free inside the event loop.
 #
-# executor 契约: async (task: dict) -> dict — 直接传 NodeAgent.execute_task。
-# 任务体对齐 execute_task 消费契约 {task_id, type, model, params}。
+# executor contract: async (task: dict) -> dict — pass NodeAgent.execute_task directly.
+# Task body aligns with the execute_task consumption contract {task_id, type, model, params}.
 #
 class ScheduleHost:
     def __init__(
@@ -207,16 +208,16 @@ class ScheduleHost:
         self._loop_task: asyncio.Task | None = None
         self._running = False
 
-    # ── 注册/查询 (同步内存操作) ──
+    # ── Register/query (synchronous in-memory ops) ──
 
-    # 注册或覆盖 (同 id = PATCH)。校验失败抛 ValueError。
+    # Register or overwrite (same id = PATCH). Raises ValueError on validation failure.
     def register(self, spec: ScheduleSpec) -> dict[str, Any]:
         if not self._resident:
             raise PermissionError("not_resident")
         spec.validate()
         if not spec.schedule_id:
             spec.schedule_id = f"sched-{uuid.uuid4().hex[:8]}"
-        # params 须可 JSON 序列化 — 持久化前提, 注册期即拒不可序列化载荷。
+        # params must be JSON-serializable — persistence prerequisite; unserializable payloads rejected at registration.
         try:
             json.dumps(spec.params)
         except (TypeError, ValueError) as e:
@@ -253,7 +254,7 @@ class ScheduleHost:
             "runs": [r.to_dict() for r in self._runs.get(schedule_id, [])],
         }
 
-    # 启停 — disabled 不触发但保留注册 (cowork 暂停语义)。
+    # Enable/disable — disabled does not trigger but keeps the registration (cowork pause semantics).
     def set_enabled(self, schedule_id: str, enabled: bool) -> dict[str, Any] | None:
         spec = self._schedules.get(schedule_id)
         if spec is None:
@@ -263,10 +264,10 @@ class ScheduleHost:
         self.save()
         return spec.to_dict()
 
-    # ── 持久化 ──
+    # ── Persistence ──
 
-    # 原子落盘 (tmp+replace+fsync)。文件 IO 同步执行 — 触发路径外调用 (注册/移除时),
-    # 触发循环内不落盘 (仅内存追加, stop/load 时落盘), 不阻塞事件循环。
+    # Atomic persist (tmp+replace+fsync). File IO runs synchronously at register/remove, outside the trigger path;
+    # the trigger loop never persists (in-memory append only, flushed at stop/load), so the event loop is not blocked.
     #
     def save(self) -> None:
         try:
@@ -286,10 +287,10 @@ class ScheduleHost:
         except Exception as e:
             logger.error(f"#82 定时任务落盘失败: {e}")
 
-    # 启动恢复。损坏文件 warn 后从空开始。返回恢复数。
+    # Startup restore. Corrupt file warns and starts empty. Returns the restored count.
     #
-    # interval 型: next_run = now + every_seconds (重启错过的 tick 不补跑)。
-    # daily/weekly: 取下一匹配时刻。disabled 保持 disabled。
+    # interval-type: next_run = now + every_seconds (missed ticks across restart are not caught up).
+    # daily/weekly: take the next matching time. disabled stays disabled.
     #
     def load(self) -> int:
         if not self._store_path.exists():
@@ -324,7 +325,7 @@ class ScheduleHost:
         logger.info(f"#82 定时任务恢复: {restored} schedules ({self._store_path})")
         return restored
 
-    # ── 触发循环 ──
+    # ── Trigger loop ──
 
     def start(self) -> None:
         if self._loop_task is not None and not self._loop_task.done():
@@ -345,7 +346,7 @@ class ScheduleHost:
         self.save()
         logger.info("#82 调度宿主停止")
 
-    # 到点触发 — 单线程事件循环, fire 内 await executor (execute_task) 并发 gate 兜底。
+    # Due trigger — single-threaded event loop; fire awaits executor (execute_task), concurrency gate as backstop.
     async def _loop(self) -> None:
         while self._running:
             try:
@@ -363,7 +364,7 @@ class ScheduleHost:
                 logger.error(f"#82 调度循环异常: {e}")
             await asyncio.sleep(self._tick_seconds)
 
-    # 触发一次 — 构建任务体 → executor (execute_task) → 记录运行结果 → 重排下一轮。
+    # Trigger once — build the task body → executor (execute_task) → record the run result → re-arm the next round.
     async def _fire(self, schedule_id: str, now: float) -> None:
         spec = self._schedules.get(schedule_id)
         if spec is None:
@@ -396,7 +397,7 @@ class ScheduleHost:
         runs.append(run)
         if len(runs) > _MAX_RUNS_PER_SCHEDULE:
             del runs[:-_MAX_RUNS_PER_SCHEDULE]
-        # 重排: 从触发时刻起算 (interval 漂移累积可接受; daily/weekly 下一匹配)。
-        # 错过多 tick 只触发一次 (due 集合去重), 不补跑风暴。
+        # Re-arm: counted from the trigger time (interval drift accumulation is acceptable; daily/weekly next match).
+        # Multiple missed ticks trigger once (dedup via the due set), no catch-up storm.
         self._next_run[schedule_id] = spec.next_run_at()
         logger.info(f"#82 定时任务完成: {task_id} status={run.status} 耗时 {run.finished_at - run.started_at:.1f}s")

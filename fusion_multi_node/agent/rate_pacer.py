@@ -1,14 +1,14 @@
-# GAP-6 客户端限流适配 — 429 退避重试。
+# GAP-6 client rate-limit adapter — backoff retry on 429.
 #
-# fusion-mlx 上游 --rate-limit 限流 (issue #635 已修: --rate-limit 0 真正关闭,
-# 默认即关; 显式设上限值时仍会返 429)。本模块在 agent→fusion-mlx HTTP 调用层
-# 拦截 429: 读 Retry-After 头, 指数退避 sleep, 在任务超时预算内重试。
-# 预算耗尽仍 429 → 上抛 RateLimitExhausted 供调用方归类为瞬时失败 (可重试),
-# 而非逻辑错误 (不该 ban 节点)。
+# fusion-mlx upstream --rate-limit throttling (issue #635 fixed: --rate-limit 0 truly disables,
+# off by default; an explicitly set cap still returns 429). It intercepts 429 in the agent→fusion-mlx HTTP layer:
+# reads the Retry-After header, sleeps with exponential backoff, retries within the task timeout budget.
+# Budget exhausted and still 429 → raise RateLimitExhausted for the caller to classify as transient (retryable),
+# not a logic error (should not ban the node).
 #
-# 旧缺陷: FusionMLXBackend.chat 直接 raise_for_status → 429 一律 HTTPStatusError
-# → agent 包成 {"error":...} → master 归 logic_fail → report_fault 累计 ban 节点
-# (健康节点被限流却拉黑 300s, GAP-6 审计 §7)。
+# Old defect: FusionMLXBackend.chat called raise_for_status directly → every 429 became HTTPStatusError
+# → agent wrapped it as {"error":...} → master classified logic_fail → report_fault accumulated and banned the node
+# (healthy node rate-limited yet blacklisted for 300s, GAP-6 audit §7).
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 
-# 429 重试预算耗尽 — 调用方应归类为瞬时失败 (可重试), 非 ban 信号。
+# 429 retry budget exhausted — callers should classify as transient (retryable), not a ban signal.
 class RateLimitExhausted(Exception):
     def __init__(self, last_status: int, retry_after: float, attempts: int) -> None:
         self.last_status = last_status
@@ -31,31 +31,31 @@ class RateLimitExhausted(Exception):
         super().__init__(f"fusion-mlx 限流未恢复 (429): 重试 {attempts} 次, 末次 Retry-After={retry_after:.1f}s")
 
 
-# 限流退避参数 — 确定性 (Rule 5), 无随机。
+# Rate-limit backoff parameters — deterministic (Rule 5), no randomness.
 @dataclass
 class PacerConfig:
     max_retries: int = 3
     initial_backoff: float = 0.5
     max_backoff: float = 5.0
-    # 单次调用总重试预算上限 — 不超过任务级超时, 防无限阻塞。
+    # Total retry budget cap per call — must not exceed the task-level timeout, prevents unbounded blocking.
     budget_seconds: float = 10.0
 
-    # 指数退避: initial * 2^attempt, 上限 max_backoff。确定性无 jitter。
+    # Exponential backoff: initial * 2^attempt, capped at max_backoff. Deterministic, no jitter.
     def next_backoff(self, attempt: int) -> float:
         return min(self.initial_backoff * (2**attempt), self.max_backoff)
 
 
-# 解析 Retry-After 头 — 秒数或 HTTP-date。缺/非法回落 1.0s。
+# Parse the Retry-After header — seconds or HTTP-date. Missing/invalid falls back to 1.0s.
 def parse_retry_after(resp: httpx.Response) -> float:
     raw = resp.headers.get("retry-after", "").strip()
     if not raw:
         return 1.0
-    # 秒数形式
+    # Seconds form
     try:
         return max(0.0, float(raw))
     except ValueError:
         pass
-    # HTTP-date 形式
+    # HTTP-date form
     try:
         from email.utils import parsedate_to_datetime
 
@@ -67,11 +67,11 @@ def parse_retry_after(resp: httpx.Response) -> float:
         return 1.0
 
 
-# 包一次 HTTP 发送, 429 时按 pacer 退避重试, 预算内返回非 429 响应。
+# Wrap an HTTP send; on 429 retry with pacer backoff, return the first non-429 response within budget.
 #
-# send_request: async callable () -> httpx.Response (每次调用发一次请求)。
-# 返回首个非 429 响应。预算耗尽仍 429 → raise RateLimitExhausted。
-# 其他状态码 (含 5xx/401) 原样返回, 交调用方处理。
+# send_request: async callable () -> httpx.Response (sends one request per call).
+# Returns the first non-429 response. Budget exhausted and still 429 → raise RateLimitExhausted.
+# Other status codes (incl. 5xx/401) are returned as-is for the caller to handle.
 #
 async def dispatch_with_pacing(
     send_request,
@@ -84,11 +84,11 @@ async def dispatch_with_pacing(
         if resp.status_code != 429:
             return resp
         last_retry_after = parse_retry_after(resp)
-        # 末次不 sleep, 直接抛
+        # Last attempt: no sleep, raise directly
         if attempt >= pacer.max_retries:
             break
         wait = min(last_retry_after, pacer.next_backoff(attempt))
-        # 不超预算
+        # Within budget
         remaining = deadline - time.time()
         if remaining <= 0:
             break

@@ -139,9 +139,9 @@ class TestNodeAgentReportHardware:
 
     @pytest.mark.asyncio
     async def test_report_hardware_collects_off_event_loop(self):
-        # P1-10 (审计 §4.5): collect_hardware_info 现 async, 其内同步阻塞段
-        # _ensure_static_hardware (system_profiler/ipconfig, 至 5s) 须在 to_thread 里跑,
-        # 不在事件循环线程 — 验证调用线程 ≠ 当前事件循环线程。
+        # P1-10 (audit §4.5): collect_hardware_info is now async; its synchronous blocking section
+        # _ensure_static_hardware (system_profiler/ipconfig, up to 5s) must run inside to_thread,
+        # not on the event-loop thread — verify the calling thread != the current event-loop thread.
         import threading
 
         loop_thread = threading.get_ident()
@@ -288,10 +288,10 @@ class TestNodeAgentExecuteTask:
 
     @pytest.mark.asyncio
     async def test_execute_task_dedup_rejects_running_task_id(self):
-        # P1-14 (审计 §5.3): 同 task_id 仍在运行 → 拒重复派发, 返回 dedup_blocked。
+        # P1-14 (audit §5.3): same task_id still running → reject duplicate dispatch, return dedup_blocked.
         agent = NodeAgent()
         agent._dispatch_token = "test-token"
-        # 植入一个"运行中"占位句柄, 模拟上一执行未结束
+        # plant a "running" placeholder handle to simulate the previous execution not finished
         placeholder = asyncio.sleep(100)
         agent._running_task_handles["dup-tid"] = asyncio.create_task(placeholder)
         try:
@@ -309,11 +309,11 @@ class TestNodeAgentExecuteTask:
 
     @pytest.mark.asyncio
     async def test_execute_task_overload_rejects_at_capacity(self):
-        # P1-18 (审计 §6.6): _running_task_handles 达 max_tasks 上限 → 拒收 overload=True。
+        # P1-18 (audit §6.6): _running_task_handles at max_tasks capacity → reject with overload=True.
         cfg = AgentConfig()
         cfg.max_tasks = 1
         agent = NodeAgent(config=cfg)
-        # 植入 1 个占位运行句柄填满容量 (max_tasks=1)
+        # plant 1 placeholder running handle to fill capacity (max_tasks=1)
         placeholder = asyncio.sleep(100)
         agent._running_task_handles["running-1"] = asyncio.create_task(placeholder)
         try:
@@ -331,7 +331,8 @@ class TestNodeAgentExecuteTask:
 
     @pytest.mark.asyncio
     async def test_execute_task_anon_id_no_collision(self):
-        # P1-14: 无 task_id 的直接调用分配匿名 id, 多次顺序调用序号递增不撞键。
+        # P1-14: direct calls without task_id get anonymous ids; sequential calls increment the sequence without key
+        # collisions.
         agent = NodeAgent()
         agent._dispatch_token = "test-token"
         assert agent._anon_task_seq == 0
@@ -340,11 +341,11 @@ class TestNodeAgentExecuteTask:
         assert agent._anon_task_seq == 3
 
 
-# M6-02 WorkerSandbox 接 NodeAgent 执行路径 (AR审计 #24 硬伤5)。
+# M6-02 WorkerSandbox wired into the NodeAgent execution path (AR audit #24 blocker 5).
 class TestNodeAgentSandboxGate:
     @pytest.mark.asyncio
     async def test_no_sandbox_passthrough(self):
-        # 无沙箱 = 原行为, 不 gate
+        # no sandbox = original behavior, no gating
         agent = NodeAgent()
         assert agent._sandbox is None
         mock_resp = MagicMock()
@@ -421,7 +422,8 @@ class TestNodeAgentSandboxGate:
 
     @pytest.mark.asyncio
     async def test_model_sync_rejects_unsafe_model_name(self):
-        # 硬化 _execute_model_sync: 无沙箱也拒 ../ 与分隔符 (与 master_server 一致)
+        # hardened _execute_model_sync: rejects ../ and separators even without a sandbox (consistent with
+        # master_server)
         agent = NodeAgent()
         result = await agent._execute_model_sync(
             {"model_name": "../etc", "model_id": "x", "source_node": "192.168.1.10"}
@@ -438,11 +440,11 @@ class TestNodeAgentSandboxGate:
         assert "error" in result
         assert "不安全对端主机" in result["error"]
 
-    # ── E5: 插件路径穿越 / 恶意 model_name 段段校验 ──
+    # ── E5: plugin path traversal / malicious model_name per-segment validation ──
 
     @pytest.mark.asyncio
     async def test_plugin_rejects_traversal_plugin(self):
-        # E5: plugin 含 ../ 应被拒, 不转发到 fusion-desk
+        # E5: plugin containing ../ must be rejected, not forwarded to fusion-desk
         agent = NodeAgent()
         result = await agent._execute_plugin({"task_id": "e5a", "plugin": "../../../admin", "action": "shutdown"})
         assert "error" in result
@@ -457,7 +459,7 @@ class TestNodeAgentSandboxGate:
 
     @pytest.mark.asyncio
     async def test_plugin_rejects_slash_in_segment(self):
-        # E5: plugin 含分隔符 / 应被拒 (拼接 URL 会越段)
+        # E5: plugin containing the / separator must be rejected (URL concatenation would cross segments)
         agent = NodeAgent()
         result = await agent._execute_plugin({"task_id": "e5c", "plugin": "x/y", "action": "z"})
         assert "error" in result
@@ -465,7 +467,7 @@ class TestNodeAgentSandboxGate:
 
     @pytest.mark.asyncio
     async def test_inference_rejects_unsafe_model_name(self):
-        # E5: inference model 含特殊字符应被拒
+        # E5: inference model with special characters must be rejected
         agent = NodeAgent()
         result = await agent._execute_inference(
             {"task_id": "e5d", "model": "model;rm -rf /", "params": {"prompt": "hi"}}
@@ -475,7 +477,7 @@ class TestNodeAgentSandboxGate:
 
     @pytest.mark.asyncio
     async def test_sandbox_gate_blocks_plugin_traversal(self):
-        # E5: _sandbox_gate 覆盖 plugin 类型, 无沙箱配置也强制段校验
+        # E5: _sandbox_gate covers the plugin type; per-segment validation enforced even without sandbox config
         from fusion_multi_node.security.sandbox import SandboxConfig, WorkerSandbox
 
         sandbox = WorkerSandbox(SandboxConfig(allowed_paths=["/tmp"]))
@@ -494,8 +496,9 @@ class TestNodeAgentSandboxGate:
 
     @pytest.mark.asyncio
     async def test_sandbox_gate_blocks_traversal_without_sandbox(self):
-        # AR #24: 默认部署 sandbox=None, E5 段校验仍须强制防穿越 (旧实现被 None 短路绕过)
-        agent = NodeAgent()  # 默认无沙箱
+        # AR #24: default deployment has sandbox=None; E5 per-segment validation must still be enforced against
+        # traversal (old implementation was short-circuited by None)
+        agent = NodeAgent()  # no sandbox by default
         result = await agent.execute_task(
             {
                 "task_id": "e5f",
@@ -530,7 +533,7 @@ class TestNodeAgentReportFault:
 
 
 class TestRegistrationRetry:
-    #128: 首次注册失败 → 后台退避重试, 成功即止; 停机取消。
+    #128: first registration failure → background backoff retry until success; cancelled at shutdown.
 
     @pytest.mark.asyncio
     async def test_retry_loop_succeeds_after_failures(self):
@@ -571,7 +574,7 @@ class TestRegistrationRetry:
         assert agent._running is True
         assert agent._registration_task is not None
         assert not agent._registration_task.done()
-        # 清理: 置停 + 取消重试任务, 防悬挂到下个测试
+        # cleanup: stop + cancel the retry task so nothing hangs into the next test
         agent._running = False
         agent._registration_task.cancel()
         try:
@@ -652,8 +655,8 @@ class TestNodeAgentLifecycle:
         agent.config.report_interval = 0.05
         call_count = 0
 
-        # R1: _hardware_report_loop 调 _collect_dynamic_load (psutil + MLX 抓取),
-        # 非 collect_hardware_info。mock 后者 loop 不触发 → 永不置 _running=False → hang。
+        # R1: _hardware_report_loop calls _collect_dynamic_load (psutil + MLX fetch),
+        # not collect_hardware_info. Mocking the latter means the loop never fires → _running never set False → hang.
         original_collect = agent._collect_dynamic_load
 
         async def mock_collect():
@@ -743,7 +746,7 @@ class TestAgentSandboxAssembly:
 
 
 class TestMLXDefaultPort:
-    #130: fusion-mlx 默认端口对齐 monorepo 固定核心端口 11434 (11432 是 fusion-gateway)。
+    #130: fusion-mlx default port aligned to the monorepo fixed core port 11434 (11432 is fusion-gateway).
 
     def test_backend_default_base_url(self):
         from fusion_multi_node.agent.node_agent import FusionMLXBackend
@@ -757,7 +760,7 @@ class TestMLXDefaultPort:
 
 
 class TestWebExtraImportGuard:
-    #129: uvicorn 缺失 (裸 core 安装) → 可操作 RuntimeError, 非裸 ModuleNotFoundError。
+    #129: uvicorn missing (bare core install) → actionable RuntimeError, not a bare ModuleNotFoundError.
 
     @pytest.mark.asyncio
     async def test_agent_server_start_without_uvicorn_hint(self):
@@ -773,8 +776,9 @@ class TestWebExtraImportGuard:
 
 
 class TestHeartbeatFailStreak:
-    #138: 心跳失败分级日志 — 首次失败 WARNING, 连续失败 DEBUG (防刷屏), 恢复 INFO;
-    # streak 计数暴露于 /api/health/deep, 节点 flap offline 不再无迹可寻。
+    # 138: heartbeat failure leveled logging — first failure WARNING, consecutive failures DEBUG (anti-spam), recovery
+    # INFO;
+    # streak counter exposed at /api/health/deep; node flapping offline is no longer untraceable.
 
     @pytest.mark.asyncio
     async def test_first_failure_warning_streak_one(self, caplog):
@@ -835,8 +839,8 @@ class TestHeartbeatFailStreak:
 
 
 class TestHttpPoolSelfHeal:
-    #139: 长寿命共享 client 连接失败自愈 — keepalive_expiry 2s 低于 master keep-alive;
-    # ConnectError 后 _reset_http_client 丢池, 下次请求拿全新 client。
+    #139: long-lived shared client connection-failure self-healing — keepalive_expiry 2s below the master keep-alive;
+    # after a ConnectError, _reset_http_client drops the pool and the next request gets a fresh client.
 
     @pytest.mark.asyncio
     async def test_reset_closes_and_clears_client(self):

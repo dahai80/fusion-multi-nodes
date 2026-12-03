@@ -1,14 +1,15 @@
-# S4 E2E DATA 并行真实模型推理 — 接上游 fusion-mlx /v1/chat/completions。
+# S4 E2E DATA parallel real-model inference — calls upstream fusion-mlx /v1/chat/completions.
 #
-# 真实链: ClusterMaster DATA 派发 → PortRoutingTransport → 两 AgentServer 真 FastAPI
+# Real chain: ClusterMaster DATA dispatch -> PortRoutingTransport -> two real-FastAPI AgentServers
 # → NodeAgent._execute_inference → FusionMLXBackend.chat → fusion-mlx /v1/chat/completions
-# (真模型 Llama-3.2-1B-Instruct-4bit)。两节点各跑同一 prompt, 各返回独立 content +
-# usage, 末节点 COMPLETED, result.outputs 长度 == 节点数。
+# (real model Llama-3.2-1B-Instruct-4bit). Both nodes run the same prompt, each returning independent content +
+# usage; the last node is COMPLETED and len(result.outputs) == node count.
 #
-# DATA 并行语义: 同模型多副本并发服务批量请求, 各节点独立完整推理 (非层切分)。
-# 对照 PIPELINE (test_pipeline_e2e.py 切层链传 hidden_states)。
+# DATA parallel semantics: multiple replicas of the same model serve batch requests concurrently, each node running
+# full independent inference (not layer splitting).
+# Contrast with PIPELINE (test_pipeline_e2e.py splits layers and chains hidden_states).
 #
-# 依赖真 fusion-mlx 运行 + 小模型已下载; 不满足则 skip (不假模型, 不 mock)。
+# Requires a running fusion-mlx + the small model downloaded; skips otherwise (no fake model, no mocks).
 
 from __future__ import annotations
 
@@ -56,7 +57,7 @@ def _mlx_alive() -> bool:
 
 
 def _model_available() -> bool:
-    # 模型 id 在 fusion-mlx /v1/models 列表内即视为可加载 (非预加载检查)。
+    # A model id present in the fusion-mlx /v1/models list counts as loadable (not a preload check).
     import httpx
 
     try:
@@ -79,7 +80,7 @@ _skip_no_backend = pytest.mark.skipif(
 )
 
 
-# 按 URL 端口路由到对应 agent ASGI app (复用 P5/P3 测试约定)。
+# Route by URL port to the corresponding agent ASGI app (reusing the P5/P3 test conventions).
 class PortRoutingTransport(AsyncBaseTransport):
     def __init__(self, port_to_app: dict[int, Any]):
         self._port_to_app = port_to_app
@@ -104,7 +105,7 @@ class PortRoutingTransport(AsyncBaseTransport):
             await c.aclose()
 
 
-# 真实 NodeAgent + 真 FusionMLXBackend (指向 live fusion-mlx)。
+# Real NodeAgent + real FusionMLXBackend (pointing at live fusion-mlx).
 def _make_real_agent_server(node_id: str, port: int) -> AgentServer:
     backend = FusionMLXBackend(base_url=_MLX_URL, api_key=_MLX_API_KEY)
     agent = NodeAgent(
@@ -134,7 +135,7 @@ def _register_node(client: AsyncClient, node_id: str, port: int) -> Any:
     return client.post("/api/nodes/register", json=payload, headers=AUTH_HEADERS)
 
 
-# 真实 DATA 并行推理端到端 — 真 fusion-mlx + 真模型 chat。
+# Real DATA parallel inference end to end — real fusion-mlx + real model chat.
 @_skip_no_backend
 class TestDataParallelismE2E:
     @pytest.fixture
@@ -181,10 +182,10 @@ class TestDataParallelismE2E:
                 return
             await asyncio.sleep(0.05)
 
-    # 两节点 DATA 并行: 同 prompt 派发到两节点, 各独立推理, 合并两份 content。
+    # Two-node DATA parallel: same prompt dispatched to both nodes, each infers independently, both contents merged.
     #
-    # 真 fusion-mlx /v1/chat/completions 真模型, 非退化非 mock。
-    # 断言: COMPLETED, node_count==2, 两 outputs 各带 node_id + content。
+    # Real fusion-mlx /v1/chat/completions with the real model — no degradation, no mocks.
+    # Assert: COMPLETED, node_count==2, both outputs carry node_id + content.
     #
     async def test_data_parallel_two_node_real_inference(self, cluster):
         master = cluster["master"]
@@ -199,8 +200,9 @@ class TestDataParallelismE2E:
                 name="e2e-real-data",
                 mode=ParallelMode.DATA,
                 model_name=_MODEL_NAME,
-                # DATA 并行节点数 = len(model_shards) (cluster_master:639 count=...or 1)。
-                # 两 shard → 两节点各独立推理 (非层切分; shard 元数据仅定节点数)。
+                # DATA parallel node count = len(model_shards) (cluster_master:639 count=...or 1).
+                # Two shards -> two nodes each inferring independently (no layer splitting; shard metadata only fixes
+                # the node count).
                 model_shards=[{"id": "s0"}, {"id": "s1"}],
                 task_type="inference",
                 params={

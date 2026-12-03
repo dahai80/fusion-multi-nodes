@@ -1,7 +1,7 @@
-# Cluster Master 测试。
+# Cluster Master tests.
 #
-# 测试 ClusterMaster、NodeInfo、ClusterTask、KVCacheEntry 等。
-# 用户指令：要求测试覆盖率90%+。
+# Tests ClusterMaster, NodeInfo, ClusterTask, KVCacheEntry, etc.
+# User directive: require test coverage 90%+.
 # No external API callers — these are internal unit tests.
 # Data schemas: NodeInfo, ClusterTask, KVCacheEntry dataclasses from cluster_master module.
 
@@ -128,7 +128,7 @@ class TestClusterMaster:
 
     @pytest.mark.asyncio
     async def test_start_wires_observability(self):
-        # P0-8: start() 接线 _observability (路由经此读, 原恒 None → 503)
+        # P0-8: start() wires up _observability (routes read via it; previously always None -> 503)
         master = ClusterMaster()
         assert master._observability is None
         await master.start(with_server=False, with_mdns=False)
@@ -137,7 +137,7 @@ class TestClusterMaster:
 
     @pytest.mark.asyncio
     async def test_collect_observability_records_metrics(self):
-        # P0-8: 注册一节点 → _collect_observability_locked 记录 mem_used_gb/active_tasks
+        # P0-8: register a node -> _collect_observability_locked records mem_used_gb/active_tasks
         master = ClusterMaster()
         await master.start(with_server=False, with_mdns=False)
         info = NodeInfo(
@@ -217,7 +217,8 @@ class TestClusterMaster:
 
     @pytest.mark.asyncio
     async def test_assign_task_no_nodes(self):
-        # P1-H: 无可用节点 → 入优先级队列 (非 503), 返回 True, PENDING 待节点上线。
+        # P1-H: no available node -> enqueue into the priority queue (not 503), return True, PENDING until a node comes
+        # online.
         master = ClusterMaster()
         task = ClusterTask(task_id="t1", name="infer", mode=ParallelMode.PIPELINE)
         ok = await master.assign_task(task)
@@ -225,14 +226,15 @@ class TestClusterMaster:
         assert task.status == TaskStatus.PENDING
         assert task.task_id in {t.task_id for t in master._pending_queue}
 
-    # select_nodes 锁外执行 → 并发抢占首选节点满载 → 锁内补选其它空闲节点。
-    # 模拟: 首选 n1 被并发抢满 (active_tasks=max_tasks), n2/n3 仍空闲,
-    # assign_task 不应 503, 而补选到空闲节点。
+    # select_nodes runs outside the lock -> a concurrent claim fills the preferred node -> in-lock reselection picks
+    # another idle node.
+    # Simulate: preferred n1 concurrently filled to capacity (active_tasks=max_tasks) while n2/n3 stay idle,
+    # assign_task must not fail; it should reselect an idle node.
     #
     @pytest.mark.asyncio
     async def test_assign_task_toctou_backfill(self):
         master = ClusterMaster()
-        # n1 满载 (模拟并发抢占后), n2/n3 空闲且评分相近
+        # n1 at capacity (after simulated concurrent claim), n2/n3 idle with similar scores
         for nid, active in (("n1", 4), ("n2", 0), ("n3", 0)):
             info = NodeInfo(
                 node_id=nid,
@@ -247,12 +249,13 @@ class TestClusterMaster:
                 last_heartbeat=time.time(),
             )
             await master.register_node(info)
-        # PIPELINE 单分片 → select_nodes 按 score 排序选 n1 (score 最高, 因 active 不参与 PIPELINE 排序)
-        # 锁内 reconfirm 发现 n1 满 → 补选 n2 或 n3
+        # PIPELINE single shard -> select_nodes picks n1 by score (highest; active_tasks is not part of PIPELINE
+        # ordering)
+        # In-lock reconfirm finds n1 full -> reselects n2 or n3
         task = ClusterTask(task_id="t-toctou", name="infer", mode=ParallelMode.PIPELINE, model_name="test")
         ok = await master.assign_task(task)
         assert ok is True
-        # 派发到的不应是满载的 n1
+        # The dispatched node must not be the full n1
         assert "n1" not in task.assigned_nodes
         assert len(task.assigned_nodes) == 1
         assert task.assigned_nodes[0] in ("n2", "n3")
@@ -462,7 +465,7 @@ class TestClusterMaster:
         )
         await master.register_node(info1)
         await master.register_node(info2)
-        # #31 exclude_nodes 硬黑名单: n1 规避, 只剩 n2
+        # #31 exclude_nodes hard blocklist: n1 excluded, only n2 left
         selected = await master.select_nodes(
             ParallelMode.DATA,
             required_memory_gb=10.0,
@@ -486,7 +489,7 @@ class TestClusterMaster:
             last_heartbeat=time.time(),
         )
         await master.register_node(info1)
-        # #31 全部节点规避 → 无候选, 返回空 (不回退到黑名单节点)
+        # #31 all nodes excluded -> no candidates, returns empty (no fallback to blocklisted nodes)
         selected = await master.select_nodes(
             ParallelMode.DATA,
             required_memory_gb=10.0,
@@ -520,7 +523,7 @@ class TestClusterMaster:
         )
         await master.register_node(info1)
         await master.register_node(info2)
-        # preferred_node_id 软提示: 优先选 n1 (preferred_bonus)
+        # preferred_node_id soft hint: prefer n1 (preferred_bonus)
         selected = await master.select_nodes(
             ParallelMode.DATA,
             required_memory_gb=10.0,
@@ -532,7 +535,7 @@ class TestClusterMaster:
 
     @pytest.mark.asyncio
     async def test_assign_task_exclude_nodes_passthrough(self):
-        # #31 端到端: assign_task 透传 exclude_nodes, 被规避节点不派发
+        # #31 end-to-end: assign_task passes exclude_nodes through; excluded nodes get no dispatch
         master = ClusterMaster()
         bad = NodeInfo(
             node_id="bad",
@@ -661,8 +664,8 @@ class TestClusterMaster:
 
     @pytest.mark.asyncio
     async def test_find_kv_cache_lock_order_no_nested_cross_domain(self):
-        # P1-12 (审计 §2.4/§4.4): find_kv_cache 须 nodes→kv 顺序, 两锁不嵌套持有。
-        # _kv_lock 持有区不得 await 跨域 _nodes_lock。
+        # P1-12 (audit §2.4/§4.4): find_kv_cache must follow nodes->kv order; the two locks must never nest.
+        # Must not await cross-domain _nodes_lock while holding _kv_lock.
         master = ClusterMaster()
         info = NodeInfo(
             node_id="n1",
@@ -719,8 +722,8 @@ class TestClusterMaster:
         from unittest.mock import MagicMock, patch
 
         master = ClusterMaster()
-        # mock 真实 Zeroconf，避免后台线程事件循环与 close() 竞态
-        # （Python 3.14 + zeroconf 0.150：_async_setup 未完成即 close → RuntimeError Event loop is closed）
+        # Mock the real Zeroconf to avoid a race between the background thread's event loop and close()
+        # (Python 3.14 + zeroconf 0.150: close() before _async_setup completes -> RuntimeError Event loop is closed)
         mock_zc = MagicMock()
         with (
             patch("zeroconf.Zeroconf", return_value=mock_zc),
@@ -738,19 +741,19 @@ class TestClusterMaster:
 
     @pytest.mark.asyncio
     async def test_get_online_nodes_stale_excluded_pure_snapshot(self):
-        # R6: get_online_nodes 纯快照, 不改状态。stale 节点被排除但状态保持 ONLINE。
+        # R6: get_online_nodes is a pure snapshot, no state change. Stale nodes are excluded but stay ONLINE.
         master = ClusterMaster(heartbeat_timeout=0.01)
         info = NodeInfo(node_id="n1", hostname="mac1", ip_address="10.0.0.1", port=11458)
         await master.register_node(info)
         master.nodes["n1"].last_heartbeat = time.time() - 100
         online = await master.get_online_nodes()
         assert len(online) == 0
-        # 读操作不应有副作用 — 状态仍 ONLINE, 跃迁交给 _refresh_node_statuses
+        # Reads must not have side effects — state stays ONLINE; transitions are left to _refresh_node_statuses
         assert master.nodes["n1"].status == NodeStatus.ONLINE
 
     @pytest.mark.asyncio
     async def test_refresh_node_statuses_stale_goes_offline(self):
-        # R6: 状态跃迁统一在 _refresh_node_statuses (health loop 调用), 非读路径。
+        # R6: state transitions happen only in _refresh_node_statuses (called by the health loop), not on read paths.
         master = ClusterMaster(heartbeat_timeout=0.01)
         info = NodeInfo(node_id="n1", hostname="mac1", ip_address="10.0.0.1", port=11458)
         await master.register_node(info)
@@ -760,7 +763,7 @@ class TestClusterMaster:
 
     @pytest.mark.asyncio
     async def test_refresh_node_statuses_busy_to_online(self):
-        # R6: BUSY 节点 active_tasks 下降时恢复 ONLINE。
+        # R6: a BUSY node returns to ONLINE when active_tasks drops.
         master = ClusterMaster()
         info = NodeInfo(node_id="n1", hostname="mac1", ip_address="10.0.0.1", port=11458)
         info.status = NodeStatus.BUSY
@@ -793,7 +796,7 @@ class TestClusterMaster:
 
     @pytest.mark.asyncio
     async def test_dispatch_http_timeout_follows_task_timeout_seconds(self):
-        # P1-13 (审计 §5.4): _dispatch_to_node HTTP 超时须随 task.timeout_seconds, 不固定 300s。
+        # P1-13 (audit §5.4): _dispatch_to_node HTTP timeout must follow task.timeout_seconds, not a fixed 300s.
         master = ClusterMaster()
         info = NodeInfo(
             node_id="n1",
@@ -829,12 +832,12 @@ class TestClusterMaster:
         )
         result = await master._dispatch_to_node(FakeClient(), task, "n1", nodes_snap, token)
         assert result == {"ok": True, "node_id": "n1"}
-        # 600s 任务 → HTTP 超时 = 600 + 30 缓冲 = 630 (>300, 不再被掐断)
+        # 600s task -> HTTP timeout = 600 + 30 buffer = 630 (>300, no longer cut short)
         assert captured["timeout"] == 630.0
 
     @pytest.mark.asyncio
     async def test_dispatch_http_timeout_floor(self):
-        # P1-13: 极小 timeout_seconds 不得让 HTTP 超时 < 30s 下限。
+        # P1-13: a tiny timeout_seconds must not push the HTTP timeout below the 30s floor.
         master = ClusterMaster()
         info = NodeInfo(
             node_id="n1",
@@ -869,7 +872,7 @@ class TestClusterMaster:
             timeout_seconds=1.0,
         )
         await master._dispatch_to_node(FakeClient(), task, "n1", nodes_snap, token)
-        # 1s + 30 缓冲 = 31, > 下限 30
+        # 1s + 30 buffer = 31, above the 30 floor
         assert captured["timeout"] == 31.0
 
     @pytest.mark.asyncio
@@ -942,7 +945,8 @@ class TestClusterMaster:
         assert mem >= 0
 
 
-# P0-1: 背景循环逐次异常隔离 — 单轮抛非 CancelledError 不杀整个循环。
+# P0-1: per-iteration exception isolation in background loops — a non-CancelledError in one iteration must not kill the
+# loop.
 class TestP01LoopFaultTolerance:
     @pytest.mark.asyncio
     async def test_persist_loop_survives_persist_failure(self):
@@ -965,7 +969,8 @@ class TestP01LoopFaultTolerance:
         cm.asyncio.sleep = fast_sleep
         try:
             await master.start(with_server=False, with_mdns=False)
-            # P1-11: _persist_loop 仅在脏标置位时快照, 无派发 → 须手动置脏触发循环体执行。
+            # P1-11: _persist_loop snapshots only when the dirty flag is set; with no dispatch the test must set the
+            # flag manually to trigger the loop body.
             master._persist_dirty = True
             await orig_sleep(0.05)
             assert master._persist_task is not None
@@ -1062,7 +1067,7 @@ class TestP01LoopFaultTolerance:
             await master.stop()
 
 
-# 审计 0826 Batch2 P1 容错/调度组 — cluster_master 9 项修复验证。
+# Audit 0826 Batch2 P1 fault-tolerance/scheduling group — verification of 9 cluster_master fixes.
 class TestP1FaultToleranceScheduling:
     def _online_node(self, node_id: str = "n1", port: int = 30001) -> NodeInfo:
         return NodeInfo(
@@ -1087,7 +1092,7 @@ class TestP1FaultToleranceScheduling:
             params={"prompt": "hi", "messages": [], "max_tokens": 8},
         )
 
-    # ── P1-1: H3 RUNNING→PENDING 重派 — _task_from_dict 转 PENDING + 清 assigned + 并 exclude ──
+    # ── P1-1: H3 RUNNING->PENDING redispatch — _task_from_dict sets PENDING, clears assigned, merges exclude ──
 
     def test_p1_1_running_recovery_to_pending(self):
         master = ClusterMaster()
@@ -1136,7 +1141,7 @@ class TestP1FaultToleranceScheduling:
         assert t.started_at == 0.0
         assert "n-old" in t.exclude_nodes and "n-existing" in t.exclude_nodes, "assigned 并入既有 exclude 不丢"
 
-    # ── P1-14: 超时重试补 exclude_nodes + 退避 ──
+    # ── P1-14: timeout retry adds exclude_nodes + backoff ──
 
     @pytest.mark.asyncio
     async def test_p1_14_retry_merges_exclude(self):
@@ -1159,12 +1164,14 @@ class TestP1FaultToleranceScheduling:
         master._enqueue_retry(task)
         assert task.exclude_nodes.count("dup") == 1, "exclude_nodes 不重复"
 
-    # ── P1-21: 重试退避指数 + next_retry_at 持久化 ──
+    # ──
+  # P1-21: exponential retry backoff + next_retry_at persistence ──
 
     @pytest.mark.asyncio
     async def test_p1_21_backoff_exponential(self):
         master = ClusterMaster()
-        master._max_retry_attempts = 5  # 默认 1 (finalize 路径仅 1 次重试), 抬高以验指数退避
+        master._max_retry_attempts = 5  # Default
+        # 1 (finalize path allows only 1 retry); raised to exercise exponential backoff
         task = self._task("t-bo")
         master._enqueue_retry(task)
         b1 = task.next_retry_at - time.time()
@@ -1182,7 +1189,7 @@ class TestP1FaultToleranceScheduling:
         assert d["next_retry_at"] == 12345.0, "next_retry_at 须持久化"
         assert d["_retry_count"] == 2, "_retry_count 须持久化"
 
-    # ── P1-23: agent 429 不累熔断 fault (返 rate_limited dict 不 raise) ──
+    # ── P1-23: agent 429 does not accumulate circuit-breaker faults (returns a rate_limited dict, no raise) ──
 
     @pytest.mark.asyncio
     async def test_p1_23_dispatch_429_no_fault(self, monkeypatch):
@@ -1215,13 +1222,14 @@ class TestP1FaultToleranceScheduling:
         assert "n1" not in master._banned_nodes, "429 不应 ban 节点"
         assert not master._fault_counts.get("n1"), "429 不应累熔断 fault"
 
-    # ── P1-18: agent overload 不累熔断 fault (transient, 可重试到他节点) ──
+    # ── P1-18: agent overload does not accumulate circuit-breaker faults (transient, retryable on other nodes) ──
 
     @pytest.mark.asyncio
     async def test_p1_18_dispatch_overload_no_fault(self, monkeypatch):
         master = ClusterMaster()
         master._dispatch_token = "tok"
-        # _dispatch_data 并发调 _dispatch_to_node; mock 返 overload dict 验分类逻辑
+        # _dispatch_data calls _dispatch_to_node concurrently; the mock returns an overload dict to verify
+        # classification
         fault_calls = []
 
         async def _fake_dispatch(client, task, nid, nodes, tok):
@@ -1239,16 +1247,16 @@ class TestP1FaultToleranceScheduling:
         task = self._task("t-overload")
         task.assigned_nodes = ["n1", "n2"]
         await master._dispatch_data(task, ["n1", "n2"], nodes_snap, "tok")
-        # overload = transient, 不调 report_fault, 不 ban
+        # overload = transient; no report_fault call, no ban
         assert not fault_calls, "overload 不应累熔断 fault"
         assert "n1" not in master._banned_nodes and "n2" not in master._banned_nodes, "overload 不应 ban"
 
-    # ── P1-19: 优先级队列上限 — 满则 assign 返 False ──
+    # ── P1-19: priority queue cap — assign returns False when full ──
 
     @pytest.mark.asyncio
     async def test_p1_19_pending_queue_cap_rejects(self):
         master = ClusterMaster()
-        master.configure_scheduling(0, max_pending_queue=3)  # 配额不限, 队列上限 3
+        master.configure_scheduling(0, max_pending_queue=3)  # Unlimited quota, queue cap 3
         for i in range(3):
             ok = await master.assign_task(self._task(f"q-{i}"))
             assert ok is True, f"前 3 个应入队: q-{i}"
@@ -1267,7 +1275,7 @@ class TestP1FaultToleranceScheduling:
         assert ok is True, "force 重入队绕上限"
         assert len(master._pending_queue) == 3, "force 不受 cap"
 
-    # ── P1-15: 节点 OFFLINE 自动迁移在途任务 (转 MIGRATED→重试) ──
+    # ── P1-15: node OFFLINE auto-migrates in-flight tasks (to MIGRATED -> retry) ──
 
     @pytest.mark.asyncio
     async def test_p1_15_offline_requeues_running(self, monkeypatch):
@@ -1307,13 +1315,13 @@ class TestP1FaultToleranceScheduling:
         assert task.assigned_nodes == ["n1"]
 
         async with master._nodes_lock:
-            node.last_heartbeat = 0.0  # 心跳超时 → 刷新逻辑标 OFFLINE
+            node.last_heartbeat = 0.0  # Heartbeat timeout -> refresh logic marks OFFLINE
         await master._refresh_node_statuses()
         assert node.status == NodeStatus.OFFLINE, "心跳超时应标 OFFLINE"
         assert "n1" in task.exclude_nodes, "OFFLINE 节点应并入 task.exclude_nodes"
         assert task.status in (TaskStatus.PENDING, TaskStatus.MIGRATED), f"在途任务应转 PENDING/MIGRATED: {task.status}"
 
-    # ── P1-13: httpx.Limits 显式配置 ──
+    # ── P1-13: explicit httpx.Limits configuration ──
 
     @pytest.mark.asyncio
     async def test_p1_13_dispatch_http_limits(self):
@@ -1336,7 +1344,7 @@ class TestP1FaultToleranceScheduling:
         assert not client.is_closed
         await client.aclose()
 
-    # ── P1-11: 派发热路径落盘节流 — 高频 assign 不每 call 即时写 ──
+    # ── P1-11: dispatch hot-path persistence throttling — high-frequency assign does not write on every call ──
 
     @pytest.mark.asyncio
     async def test_p1_11_dispatch_persist_throttle(self, monkeypatch):
@@ -1384,7 +1392,7 @@ class TestP1FaultToleranceScheduling:
         assert write_count == first_count, "节流窗内第二次派发不应即时写 (defer 给 persist_loop)"
         assert master._persist_dirty is True, "节流 defer 应设脏标"
 
-    # ── P1-16: sync_kv_cache 瞬时失败分类 (记 metric 不静默) ──
+    # ── P1-16: sync_kv_cache transient failure classification (metric recorded, never silent) ──
 
     @pytest.mark.asyncio
     async def test_p1_16_kv_sync_transient_metric(self, monkeypatch):
@@ -1493,12 +1501,14 @@ class TestP1FaultToleranceScheduling:
         assert found, "连接拒 (瞬时) 应记 transient metric"
 
 
-# P2-10 (审计 §5.9): PARTIAL 终态崩溃补全 (env FUSION_PARTIAL_RECOVERY=1)。
+# P2-10 (audit §5.9): PARTIAL terminal-state crash recovery (env FUSION_PARTIAL_RECOVERY=1).
 #
-# PARTIAL = DATA 并行部分节点成功。旧: PARTIAL 终态不落盘 → 崩溃即失已成功节点工作。
-# 修复: env 开 → PARTIAL 落盘; _restore_tasks 转 PENDING + 已成功节点 exclude + 旧 outputs
-# 存 _partial_prev_outputs; _dispatch_data 补全重派后合并 outputs (非覆盖)。
-# env 关 → 维持 P3-29 旧行为 (PARTIAL 不存, 不重派)。
+# PARTIAL = DATA parallelism with some nodes succeeded. Old behavior: PARTIAL was terminal and not persisted -> a crash
+# lost the successful nodes' work.
+# Fix: env on -> PARTIAL is persisted; _restore_tasks sets PENDING, excludes already-succeeded nodes, and keeps old
+# outputs
+# in _partial_prev_outputs; _dispatch_data merges outputs after the completion redispatch (merge, not overwrite).
+# env off -> keeps the P3-29 old behavior (PARTIAL not stored, not redispatched).
 #
 class TestP2_10PartialRecovery:
     def _partial_dict(self, succeeded_nodes: list[str]) -> dict:
@@ -1525,7 +1535,8 @@ class TestP2_10PartialRecovery:
         }
 
     def test_p2_10_partial_recovery_to_pending(self, monkeypatch):
-        # env 开 → PARTIAL 转 PENDING + 已成功节点 (n1) 并入 exclude + 旧 outputs 存 _partial_prev_outputs。
+        # env on -> PARTIAL becomes PENDING, the succeeded node (n1) joins exclude, and old outputs are stored in
+        # _partial_prev_outputs.
         monkeypatch.setenv("FUSION_PARTIAL_RECOVERY", "1")
         master = ClusterMaster()
         t = master._task_from_dict(self._partial_dict(["n1"]))
@@ -1538,7 +1549,7 @@ class TestP2_10PartialRecovery:
         assert prev is not None and len(prev) == 1 and prev[0]["node_id"] == "n1"
 
     def test_p2_10_partial_no_recovery_env_off(self, monkeypatch):
-        # env 关 → 维持 P3-29 旧行为: PARTIAL 保持终态, 不转 PENDING, 不动 exclude。
+        # env off -> keeps the P3-29 old behavior: PARTIAL stays terminal, no PENDING conversion, exclude untouched.
         monkeypatch.delenv("FUSION_PARTIAL_RECOVERY", raising=False)
         master = ClusterMaster()
         t = master._task_from_dict(self._partial_dict(["n1"]))
@@ -1547,7 +1558,7 @@ class TestP2_10PartialRecovery:
         assert not hasattr(t, "_partial_prev_outputs") or not getattr(t, "_partial_prev_outputs", None)
 
     def test_p2_10_partial_persisted_when_env_on(self, monkeypatch):
-        # env 开 → PARTIAL 入 _persist_tasks_locked 快照 (可落盘)。
+        # env on -> PARTIAL enters the _persist_tasks_locked snapshot (persistable).
         monkeypatch.setenv("FUSION_PARTIAL_RECOVERY", "1")
         master = ClusterMaster()
         task = ClusterTask(task_id="t-p", name="t-p", mode=ParallelMode.DATA, model_name="m")
@@ -1559,7 +1570,7 @@ class TestP2_10PartialRecovery:
         assert "t-p" in ids, "env 开 PARTIAL 应入快照可落盘"
 
     def test_p2_10_partial_not_persisted_when_env_off(self, monkeypatch):
-        # env 关 → PARTIAL 不入快照 (维持旧行为, 终态不存)。
+        # env off -> PARTIAL is left out of the snapshot (old behavior; terminal states are not stored).
         monkeypatch.delenv("FUSION_PARTIAL_RECOVERY", raising=False)
         master = ClusterMaster()
         task = ClusterTask(task_id="t-p2", name="t-p2", mode=ParallelMode.DATA, model_name="m")
@@ -1570,9 +1581,10 @@ class TestP2_10PartialRecovery:
 
     @pytest.mark.asyncio
     async def test_p2_10_dispatch_data_merges_prev_outputs(self, monkeypatch):
-        # _dispatch_data 补全重派: task 带 _partial_prev_outputs (旧 n1 已成功) + 本次 n2 成功
-        # → result.outputs 含 n1(旧) + n2(新) 合并, 非 n2 单一覆盖。
-        # 直接 mock _dispatch_to_node 返成功 dict, 绕开 SSRF/HTTP (聚焦合并逻辑)。
+        # _dispatch_data completion redispatch: task carries _partial_prev_outputs (n1 succeeded previously) and n2
+        # succeeds this round
+        # -> result.outputs contains n1 (old) + n2 (new) merged, not a single n2 overwrite.
+        # Mock _dispatch_to_node directly to return a success dict, bypassing SSRF/HTTP (focus on merge logic).
         monkeypatch.setenv("FUSION_PARTIAL_RECOVERY", "1")
         master = ClusterMaster()
         task = ClusterTask(
@@ -1583,9 +1595,9 @@ class TestP2_10PartialRecovery:
             task_type="inference",
             params={"prompt": "hi", "messages": [], "max_tokens": 8},
         )
-        task.assigned_nodes = ["n2"]  # 仅未完成节点 (n1 已 exclude)
-        task.status = TaskStatus.RUNNING  # _finalize_task 仅回填 RUNNING 任务
-        task._partial_prev_outputs = [{"node_id": "n1", "text": "out-n1"}]  # 上次已成功
+        task.assigned_nodes = ["n2"]  # Only incomplete nodes (n1 already excluded)
+        task.status = TaskStatus.RUNNING  # _finalize_task only finalizes RUNNING tasks
+        task._partial_prev_outputs = [{"node_id": "n1", "text": "out-n1"}]  # Succeeded last round
         master.tasks[task.task_id] = task
 
         async def _fake_dispatch_to_node(client, t, nid, nodes_snap, token, pipeline_step_params=None):
@@ -1593,17 +1605,18 @@ class TestP2_10PartialRecovery:
 
         master._dispatch_to_node = _fake_dispatch_to_node
         await master._dispatch_data(task, ["n2"], master.nodes, "tok")
-        # 补全成功 → COMPLETED, outputs 含 n1(旧合并) + n2(本次)
+        # Completion succeeds -> COMPLETED; outputs contain n1 (old, merged) + n2 (this round)
         assert task.status == TaskStatus.COMPLETED, "补全全成功应 COMPLETED"
         outputs = task.result.get("outputs", [])
         node_ids = {o.get("node_id") for o in outputs}
         assert node_ids == {"n1", "n2"}, f"应合并旧+新 outputs, 实际 {node_ids}"
 
 
-# P2-11 (审计 §6.7): PIPELINE 段级检查点 (env FUSION_PIPELINE_CHECKPOINT=1)。
+# P2-11 (audit §6.7): PIPELINE per-stage checkpointing (env FUSION_PIPELINE_CHECKPOINT=1).
 #
-# 各段 hidden_states 落 task.params["_pipeline_ckpt"]; 段失败 retryable=True 重派后
-# 从最近完成段续 (跳过已成功段), 避重跑昂贵层前向。语义不变: 任一段失败仍整体失败。
+# Each stage's hidden_states go to task.params["_pipeline_ckpt"]; after a retryable=True stage failure redispatch,
+# execution resumes from the last completed stage (skipping succeeded stages), avoiding re-running expensive layer
+# forwards. Semantics unchanged: any stage failure still fails the whole task.
 #
 class TestP2_11PipelineCheckpoint:
     def _pipeline_task(self, n_steps: int = 3, ckpt: dict | None = None) -> ClusterTask:
@@ -1621,7 +1634,7 @@ class TestP2_11PipelineCheckpoint:
         return task
 
     async def _run_pipeline(self, master, task, dispatch_results: dict) -> None:
-        # dispatch_results: node_id → 返回 dict (或 Exception)。按 node 顺序调用。
+        # dispatch_results: node_id -> returned dict (or Exception). Called in node order.
         node_ids = task.assigned_nodes or [f"n{i}" for i in range(len(task.model_shards))]
         task.assigned_nodes = node_ids
         task.status = TaskStatus.RUNNING
@@ -1641,8 +1654,8 @@ class TestP2_11PipelineCheckpoint:
 
     @pytest.mark.asyncio
     async def test_p2_11_checkpoint_resumes_from_ckpt(self, monkeypatch):
-        # env 开 + task 带 ckpt (段 0 已完成, hidden_states=hs0) → 续跑从段 1, 跳过 n0。
-        # n1/n2 成功 → COMPLETED, n0 未被调用。
+        # env on + task with checkpoint (stage 0 done, hidden_states=hs0) -> resume from stage 1, skipping n0.
+        # n1/n2 succeed -> COMPLETED, n0 never invoked.
         monkeypatch.setenv("FUSION_PIPELINE_CHECKPOINT", "1")
         master = ClusterMaster()
         task = self._pipeline_task(
@@ -1665,7 +1678,7 @@ class TestP2_11PipelineCheckpoint:
 
     @pytest.mark.asyncio
     async def test_p2_11_no_ckpt_runs_from_start(self, monkeypatch):
-        # env 开 + 无 ckpt → 从段 0 跑全 3 段。
+        # env on + no checkpoint -> runs all 3 stages from stage 0.
         monkeypatch.setenv("FUSION_PIPELINE_CHECKPOINT", "1")
         master = ClusterMaster()
         task = self._pipeline_task(n_steps=3)
@@ -1680,7 +1693,7 @@ class TestP2_11PipelineCheckpoint:
 
     @pytest.mark.asyncio
     async def test_p2_11_env_off_no_checkpoint(self, monkeypatch):
-        # env 关 → 即使 task.params 带 _pipeline_ckpt 也不续跑, 从头跑 (保旧行为)。
+        # env off -> even with _pipeline_ckpt in task.params it does not resume; runs from scratch (old behavior).
         monkeypatch.delenv("FUSION_PIPELINE_CHECKPOINT", raising=False)
         master = ClusterMaster()
         task = self._pipeline_task(n_steps=2, ckpt={"step": 0, "hidden_states": "hs0", "steps": []})
@@ -1694,8 +1707,9 @@ class TestP2_11PipelineCheckpoint:
 
     @pytest.mark.asyncio
     async def test_p2_11_checkpoint_written_per_step(self, monkeypatch):
-        # env 开 + 从头跑全成功 → 每段完成应落 ckpt (末段后清)。
-        # 验证: 跑过程中 ckpt.step 递增; 全成功后清。
+        # env on + full successful run from scratch -> each completed stage should write a checkpoint (cleared after
+        # the last stage).
+        # Verify: ckpt.step increments during the run; cleared after full success.
         monkeypatch.setenv("FUSION_PIPELINE_CHECKPOINT", "1")
         master = ClusterMaster()
         task = self._pipeline_task(n_steps=3)
@@ -1706,7 +1720,7 @@ class TestP2_11PipelineCheckpoint:
             return res
 
         async def _spy_finalize(task_, success, error, result=None, retryable=False, partial=False):
-            # 捕获 _finalize_task 调用时 ckpt 状态
+            # Capture the checkpoint state at _finalize_task call time
             captured_ckpts.append(task_.params.get("_pipeline_ckpt", {}).get("step") if success else None)
 
         task.assigned_nodes = ["n0", "n1", "n2"]
@@ -1715,16 +1729,17 @@ class TestP2_11PipelineCheckpoint:
         master._dispatch_to_node = _fake_dispatch
         master._finalize_task = _spy_finalize
         await master._dispatch_pipeline(task, ["n0", "n1", "n2"], master.nodes, "tok")
-        # 末段后 _dispatch_pipeline 清 ckpt 再调 _finalize_task → 捕获到的 step 应为 None (已清)。
+        # After the last stage _dispatch_pipeline clears the checkpoint before calling _finalize_task -> the captured
+        # step should be None (already cleared).
         assert captured_ckpts == [None], f"全成功后 ckpt 应已清, 实际 {captured_ckpts}"
         assert "_pipeline_ckpt" not in task.params
 
 
-# 审计 0826 Batch3 P2-5 — ban 期满主动健康探测 (cluster_master.py)。
+# Audit 0826 Batch3 P2-5 — proactive health probing of expired bans (cluster_master.py).
 #
-# 旧实现 ban 到期仅被动解封 (下次 select_nodes 调 _is_node_banned 才惰性清),
-# 持续 ban 的坏节点错过恢复窗。修复: _health_check_loop 调 _probe_banned_nodes
-# 对到期 ban 节点 GET /api/health 探测, OK 解封, 失败续 ban。
+# Old behavior: an expired ban was cleared lazily only when the next select_nodes called _is_node_banned,
+# so a persistently banned bad node missed its recovery window. Fix: _health_check_loop calls _probe_banned_nodes
+# to GET /api/health on nodes with expired bans; OK lifts the ban, failure keeps it.
 #
 class TestP2_5BanExpiryProactiveProbe:
     def _online_node(self, node_id: str = "n1", port: int = 30050) -> NodeInfo:
@@ -1741,7 +1756,8 @@ class TestP2_5BanExpiryProactiveProbe:
         )
 
     def _ban_node(self, master: ClusterMaster, node_id: str, expired: bool) -> None:
-        # 直接填 _banned_nodes: expired=True 设过去时刻 (已到期), False 设未来 (未到期)。
+        # Populate _banned_nodes directly: expired=True uses a past timestamp (expired), False a future one (not yet
+        # expired).
         unban_at = time.time() - 10 if expired else time.time() + 300
         master._banned_nodes[node_id] = unban_at
 
@@ -1807,7 +1823,7 @@ class TestP2_5BanExpiryProactiveProbe:
 
     @pytest.mark.asyncio
     async def test_p2_5_not_expired_skip_probe(self, monkeypatch):
-        # 未到期 ban 节点不应被探测 (client.get 不应被调)。
+        # Nodes with unexpired bans must not be probed (client.get must not be called).
         master = ClusterMaster()
         master._dispatch_token = "tok"
         node = self._online_node("n1", 30052)
@@ -1834,7 +1850,7 @@ class TestP2_5BanExpiryProactiveProbe:
 
     @pytest.mark.asyncio
     async def test_p2_5_no_nodeinfo_lazy_clears(self, monkeypatch):
-        # 无 NodeInfo 的 ban 条目 (外部 ban/已清理节点) — 惰性清条目不探测。
+        # Ban entries without NodeInfo (external bans / cleaned-up nodes) — entry is cleared lazily, no probing.
         master = ClusterMaster()
         master._dispatch_token = "tok"
         master._banned_nodes["ghost"] = time.time() - 10
@@ -1882,3 +1898,58 @@ class TestP2_5BanExpiryProactiveProbe:
         master._dispatch_http = _500Client()
         await master._probe_banned_nodes()
         assert "n1" in master._banned_nodes, "HTTP 500 探测失败应续 ban"
+
+
+class TestDrainStatePersistence:
+    @pytest.mark.asyncio
+    async def test_drain_intent_survives_master_restart(self):
+        m1 = ClusterMaster()
+        await m1.register_node(NodeInfo(node_id="n1", hostname="h1", ip_address="10.0.0.1", port=11458))
+        assert await m1.set_node_draining("n1", True) is True
+        m2 = ClusterMaster()
+        assert m2._drain_state.get("n1") is True
+        await m2.register_node(NodeInfo(node_id="n1", hostname="h1", ip_address="10.0.0.1", port=11458))
+        assert m2.nodes["n1"].draining is True
+
+    @pytest.mark.asyncio
+    async def test_undrain_clears_persisted_state(self):
+        m1 = ClusterMaster()
+        await m1.register_node(NodeInfo(node_id="n1", hostname="h1", ip_address="10.0.0.1", port=11458))
+        assert await m1.set_node_draining("n1", True) is True
+        assert await m1.set_node_draining("n1", False) is True
+        m2 = ClusterMaster()
+        assert "n1" not in m2._drain_state
+        await m2.register_node(NodeInfo(node_id="n1", hostname="h1", ip_address="10.0.0.1", port=11458))
+        assert m2.nodes["n1"].draining is False
+
+    def test_corrupt_drain_state_file_starts_empty(self):
+        from fusion_multi_node.master.cluster_master import Path as _P
+
+        p = _P.home() / ".fusion" / "multi-node" / "drain_state.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("not json")
+        m = ClusterMaster()
+        assert m._drain_state == {}
+
+
+class TestIdempotencyPersistence:
+    @pytest.mark.asyncio
+    async def test_idempotency_keys_restored_from_task_store(self):
+        m1 = ClusterMaster()
+        await m1.register_idempotency("key-1", "task-1")
+        snap = m1._persist_tasks_locked()
+        m1._write_task_store(snap)
+        m2 = ClusterMaster()
+        await m2._restore_tasks()
+        assert await m2.try_idempotency("key-1") == "task-1"
+
+    @pytest.mark.asyncio
+    async def test_expired_idempotency_keys_not_restored(self):
+        m1 = ClusterMaster()
+        await m1.register_idempotency("key-1", "task-1")
+        m1._idempotency_keys["key-1"] = ("task-1", time.time() - 10)
+        snap = m1._persist_tasks_locked()
+        m1._write_task_store(snap)
+        m2 = ClusterMaster()
+        await m2._restore_tasks()
+        assert await m2.try_idempotency("key-1") is None

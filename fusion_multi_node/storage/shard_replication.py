@@ -1,6 +1,6 @@
-# M9 分片副本管理 — 模型分片的多副本复制与同步。
+# M9 shard replica management — multi-replica replication and sync for model shards.
 #
-# M9-02: ShardReplicator 实际数据传输/同步（通过 StorageVolume 或 FMP 跨节点传输）
+# M9-02: ShardReplicator actual data transfer/sync (via StorageVolume or FMP cross-node transport)
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
-# 副本配置。
+# Replication config.
 @dataclass
 class ReplicationConfig:
     replication_factor: int = 2
@@ -25,7 +25,7 @@ class ReplicationConfig:
     verify_checksum: bool = True
 
 
-# 分片副本。
+# Shard replica.
 @dataclass
 class ShardReplica:
     shard_id: str
@@ -39,7 +39,7 @@ class ShardReplica:
     status: str = "active"
 
 
-# 同步结果。
+# Sync result.
 @dataclass
 class SyncResult:
     shard_id: str
@@ -51,13 +51,13 @@ class SyncResult:
     error: str = ""
 
 
-# 分片副本管理器。
+# Shard replica manager.
 #
-# 管理模型分片的多副本分布:
-# - 分配副本到不同节点
-# - 检测副本健康状态
-# - M9-02: 实际数据传输与同步
-# - 触发副本同步/修复
+# Manages multi-replica distribution of model shards:
+# - Assign replicas to different nodes
+# - Detect replica health status
+# - M9-02: actual data transfer and sync
+# - Trigger replica sync/repair
 #
 class ShardReplicator:
     def __init__(self, config: ReplicationConfig | None = None, fmp_interface: Any = None):
@@ -67,12 +67,12 @@ class ShardReplicator:
         self._fmp_interface = fmp_interface
         self._local_node_id: str | None = None
 
-    # M9-02 注册分片数据（用于后续同步传输）。
+    # M9-02 register shard data (for later sync transfers).
     def register_shard_data(self, shard_id: str, data: bytes) -> None:
         self._shard_data[shard_id] = data
         logger.debug(f"分片数据注册: {shard_id} ({len(data)} bytes)")
 
-    # 获取缓存的分片数据。
+    # Get cached shard data.
     def get_shard_data(self, shard_id: str) -> bytes | None:
         return self._shard_data.get(shard_id)
 
@@ -103,10 +103,10 @@ class ShardReplicator:
         logger.info(f"分片副本分配: {shard_id} × {count}")
         return replicas
 
-    # M9-02 将分片数据同步到目标节点。
+    # M9-02 sync shard data to a target node.
     #
-    # 当目标节点是远程节点且 fmp_interface 已设置时，通过 FMP 传输；
-    # 否则写入本地 StorageVolume。
+    # When the target is a remote node and fmp_interface is set, transfer via FMP;
+    # otherwise write to the local StorageVolume.
     #
     def sync_to_node(
         self,
@@ -149,7 +149,7 @@ class ShardReplicator:
 
         return self._sync_local(shard_id, target_node_id, data, replica, storage_volume, start)
 
-    # 通过 FMP 协议将分片数据发送到远程节点。
+    # Send shard data to a remote node via the FMP protocol.
     def _sync_via_fmp(
         self,
         shard_id: str,
@@ -181,17 +181,18 @@ class ShardReplicator:
             except RuntimeError:
                 loop = None
 
-            # AR审计硬伤4: 原实现 fire-and-forget (ensure_future 不 await) 却返回
-            # success=True/checksum_verified=True → quorum 写保证虚构 (远端可能从未收到,
-            # 也无 ACK 校验)。诚实化: 仅同步 await 的 send 可声称 success, checksum_verified
-            # 始终 False (无应用层 ACK 确认远端校验)。
+            # AR audit flaw 4: the original code was fire-and-forget (ensure_future without await) yet returned
+            # success=True/checksum_verified=True → fabricated quorum-write guarantee (the remote may never have
+            # received it, and there was no ACK verification). Made honest: only a synchronously awaited send may
+            # claim success; checksum_verified stays False (no application-layer ACK confirming remote verification).
             delivered = False
             if loop and loop.is_running():
-                # 事件循环内: 不阻塞, 标记为未确认
+                # Inside an event loop: do not block, mark as unconfirmed
                 asyncio.ensure_future(self._fmp_interface._conn_mgr.send_to(target_node_id, msg))
                 logger.warning(f"分片 FMP 同步 fire-and-forget: {shard_id} → {target_node_id} 未确认")
             else:
-                # 无事件循环: 同步 await 发送, 确认投递到 socket (仍非应用层 ACK)
+                # No event loop: synchronously await the send, confirming delivery to the socket (still not an
+                # application-layer ACK)
                 asyncio.run(self._fmp_interface._conn_mgr.send_to(target_node_id, msg))
                 delivered = True
 
@@ -222,7 +223,7 @@ class ShardReplicator:
                 error=str(e),
             )
 
-    # 本地 StorageVolume 写入。
+    # Local StorageVolume write.
     def _sync_local(
         self,
         shard_id: str,
@@ -281,13 +282,13 @@ class ShardReplicator:
                 error=str(e),
             )
 
-    # 设置 FMPInterface 和本地节点 ID，启用跨节点传输。
+    # Set the FMPInterface and local node id, enabling cross-node transfer.
     def set_fmp_interface(self, fmp_interface: Any, local_node_id: str) -> None:
         self._fmp_interface = fmp_interface
         self._local_node_id = local_node_id
         logger.info(f"ShardReplicator FMP 传输已启用: local_node={local_node_id}")
 
-    # M9-02 同步分片到所有副本节点。
+    # M9-02 sync a shard to all replica nodes.
     def sync_all_replicas(self, shard_id: str, storage_volume: Any = None) -> list[SyncResult]:
         results = []
         for replica in self._replicas.get(shard_id, []):
@@ -297,7 +298,7 @@ class ShardReplicator:
         logger.info(f"分片全量同步: {shard_id} 成功={sum(1 for r in results if r.success)}/{len(results)}")
         return results
 
-    # 修复失败副本。
+    # Repair a failed replica.
     def repair_replica(self, shard_id: str, target_node_id: str, storage_volume: Any = None) -> SyncResult:
         self.mark_replica_recovering(shard_id, target_node_id)
         result = self.sync_to_node(shard_id, target_node_id, storage_volume)
@@ -349,16 +350,16 @@ class ShardReplicator:
                 result.append(shard_id)
         return result
 
-    # ── M9-02 Quorum 读/写 ──
+    # ── M9-02 Quorum read/write ──
 
-    # M9-02 Quorum 写入：写入多数副本成功即视为写入成功。
+    # M9-02 Quorum write: a write succeeds once a majority of replicas succeed.
     #
-    # 写入 ⌈N/2⌉ 个副本即返回成功，其余异步补齐。
+    # Returns success after writing ⌈N/2⌉ replicas; the rest are filled in asynchronously.
     #
-    # E9: quorum 语义依赖真实多副本持久化 (每副本独立物理介质)。无 storage_volume 时
-    # 本地写路径 (_sync_local) 会跳过 storage_volume.write_file, 仅登记内存元数据
-    # (replica.checksum/last_synced) 却返回 success=True → 谎报多数持久化成功。
-    # 故无 storage_volume 一律拒绝, 不降级到内存自欺。
+    # E9: quorum semantics require real multi-replica persistence (each replica on independent physical media).
+    # Without a storage_volume, the local write path (_sync_local) would skip storage_volume.write_file and only
+    # record in-memory metadata (replica.checksum/last_synced) yet return success=True → falsely claiming majority
+    # persistence. So without a storage_volume this is always rejected — no degradation to in-memory self-deception.
     #
     def quorum_write(self, shard_id: str, data: bytes, storage_volume: Any = None) -> dict[str, Any]:
         if storage_volume is None:
@@ -394,13 +395,14 @@ class ShardReplicator:
             "quorum": quorum,
         }
 
-    # M9-02 Quorum 读取：从多数副本读取并校验一致性。
+    # M9-02 Quorum read: read from a majority of replicas and verify consistency.
     #
-    # 读取 ⌈N/2⌉ 个副本，校验 checksum 一致后返回数据。
+    # Reads ⌈N/2⌉ replicas, verifies checksum agreement, then returns the data.
     #
-    # E9: 无 storage_volume 时所有副本读同一内存 dict (self._shard_data) → checksum
-    # 恒一致, consistent 恒 True, 掩盖真实跨副本不一致。quorum 读必须从每副本独立
-    # 物理介质读取才有意义, 故无 storage_volume 一律拒绝。
+    # E9: without a storage_volume all replicas read the same in-memory dict (self._shard_data) → checksums
+    # always agree, consistent always True, masking real cross-replica divergence. A quorum read is only
+    # meaningful when reading each replica's independent physical media, so without a storage_volume it is always
+    # rejected.
     #
     def quorum_read(self, shard_id: str, storage_volume: Any = None) -> dict[str, Any]:
         if storage_volume is None:

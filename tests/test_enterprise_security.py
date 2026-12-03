@@ -1,9 +1,10 @@
-# GAP-2 / GAP-8 企业级安全修复测试 (复审计 2026-08-26)。
+# GAP-2 / GAP-8 enterprise security fix tests (re-audit 2026-08-26).
 #
-# 覆盖:
-# - GAP-2 mTLS fail-closed: 开启但证书不全 → raise, 不静默回退明文。
-# - GAP-8 审计日志: 安全动作 (鉴权失败/权限拒绝/注册/审批/任务提交) 写 JSONL, 字段完整。
-# - GAP-8 权限强制校验默认开: FUSION_PERMISSION_ENFORCE 默认 "1", 缺 X-Node-Id → 403。
+# Covers:
+# - GAP-2 mTLS fail-closed: enabled but incomplete certs -> raise, no silent plaintext fallback.
+# - GAP-8 audit log: security actions (auth failure / permission denial / register / approve / task submit) are written
+# as JSONL with complete fields.
+# - GAP-8 permission enforcement defaults on: FUSION_PERMISSION_ENFORCE defaults to "1"; missing X-Node-Id -> 403.
 
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ from fusion_multi_node.server.master_server import MasterServer
 # ── GAP-2: mTLS fail-closed ──
 
 
-# 开启但证书路径不全 → raise, 不回退明文。
+# Enabled but incomplete cert paths -> raise, no plaintext fallback.
 class TestMTLSFailClosed:
     def _enable_no_certs(self, monkeypatch):
         monkeypatch.setenv("FUSION_MTLS_ENABLED", "1")
@@ -65,7 +66,7 @@ class TestMTLSFailClosed:
         self._clear(monkeypatch)
         assert mtls_mod.certs_available() is True
 
-    # mTLS 关 → 各 helper 返回 None/{}, 不 raise (明文合法)。
+    # mTLS off -> helpers return None/{} without raising (plaintext is legitimate).
     def test_disabled_returns_none_not_raise(self, monkeypatch):
         self._clear(monkeypatch)
         assert mtls_mod.server_ssl_context() is None
@@ -73,7 +74,8 @@ class TestMTLSFailClosed:
         assert mtls_mod.server_ssl_kwargs() == {}
         assert mtls_mod.client_kwargs() == {}
 
-    # 开启 + 证书齐全 → 正常构建, 不 raise (回归: fail-closed 不误伤合法配置)。
+    # Enabled + complete certs -> built normally without raising (regression: fail-closed must not break legitimate
+    # configs).
     def test_full_certs_build_context_not_raise(self, monkeypatch, tmp_path):
         ca_dir = tmp_path / "ca"
         ca_cert, ca_key = mtls_mod.provision_cluster(str(ca_dir))
@@ -90,10 +92,10 @@ class TestMTLSFailClosed:
         self._clear(monkeypatch)
 
 
-# ── GAP-8: 审计日志 ──
+# ── GAP-8: audit log ──
 
 
-# AuditLogger 追加写 JSONL, 字段完整, 写失败降级。
+# AuditLogger appends JSONL with complete fields, degrading on write failure.
 class TestAuditLogger:
     def test_log_writes_jsonl_line(self, tmp_path):
         log_path = tmp_path / "audit.log"
@@ -133,13 +135,13 @@ class TestAuditLogger:
         al = AuditLogger(log_path=str(tmp_path / "nope.log"))
         assert al.read() == []
 
-    # 写失败 (路径不可写) → 降级 warning, 不抛 (审计日志不拖垮主路径)。
+    # Write failure (unwritable path) -> degraded to warning, no raise (audit logging must not break the main path).
     def test_write_failure_does_not_raise(self, tmp_path):
-        # 用一个已存在文件当目录 → open 失败
+        # Use an existing file as a directory -> open fails
         blocker = tmp_path / "blocker"
         blocker.write_text("x")
         al = AuditLogger(log_path=str(blocker / "audit.log"))
-        # 不应抛
+        # Must not raise
         al.log(action="should_not_raise")
         assert not (blocker / "audit.log").exists()
 
@@ -152,7 +154,8 @@ class TestAuditLogger:
         assert env_path.exists()
 
     def test_write_failure_threshold_escalates_log_level(self, tmp_path, caplog):
-        # P1-7 (审计 §3.5): 连续写失败达阈值 (3) → 日志升级 error (首两次 warning)。
+        # P1-7 (audit §3.5): consecutive write failures reaching the threshold (3) escalate logging to error (first two
+        # are warnings).
         import logging
 
         blocker = tmp_path / "blocker"
@@ -162,7 +165,7 @@ class TestAuditLogger:
         with caplog.at_level(logging.WARNING, logger="fusion_multi_node.security.audit_log"):
             for _ in range(3):
                 al.log(action="fail")
-        # 前两次 warning, 第三次 error
+        # First two warnings, third error
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         errors = [r for r in caplog.records if r.levelno == logging.ERROR]
         assert len(errors) >= 1, "第三次写失败应升级 error"
@@ -170,7 +173,8 @@ class TestAuditLogger:
         assert len(warnings) >= 2, "前两次应为 warning"
 
     def test_write_success_resets_fail_count(self, tmp_path, caplog):
-        # P1-7: 写成功清计数 — 同实例失败两次后写成功 (计数清 0), 再失败一次仍 warning (未达阈值 3)。
+        # P1-7: a successful write resets the counter — after two failures a success clears it (0); one more failure
+        # stays warning (below threshold 3).
         import logging
 
         blocker = tmp_path / "blocker"
@@ -178,14 +182,14 @@ class TestAuditLogger:
         good_path = tmp_path / "good.log"
         al = AuditLogger(log_path=str(blocker / "audit.log"))
         al._WRITE_FAIL_ALERT_THRESHOLD = 3
-        # 两次失败 (计数到 2)
+        # Two failures (counter at 2)
         al.log(action="f1")
         al.log(action="f2")
-        # 切到可写路径写成功 (计数应清 0)
+        # Switch to a writable path and write successfully (counter should reset to 0)
         al._path = good_path
         al.log(action="ok")
         assert good_path.exists()
-        # 切回阻塞路径再失败一次 — 计数从 0 起, 应 warning 不应 error
+        # Switch back to the blocked path and fail once more — counter starts from 0, should be warning not error
         al._path = blocker / "audit.log"
         with caplog.at_level(logging.WARNING, logger="fusion_multi_node.security.audit_log"):
             al.log(action="f3")
@@ -195,10 +199,10 @@ class TestAuditLogger:
         assert errors == [], "计数重置后单次失败不应升级 error"
 
 
-# ── GAP-8: 鉴权失败写审计 (BearerAuthMiddleware) ──
+# ── GAP-8: auth failures are audited (BearerAuthMiddleware) ──
 
 
-# 缺 token / token 不匹配 → 401 + 写 auth_fail 审计条目。
+# Missing token / token mismatch -> 401 + an auth_fail audit entry.
 class TestAuthFailAudit:
     async def test_missing_token_writes_auth_fail(self, tmp_path, monkeypatch):
         from fusion_multi_node.security.audit_log import reset_audit_logger
@@ -240,11 +244,11 @@ class TestAuthFailAudit:
         assert "不匹配" in fails[0]["detail"]
 
 
-# ── GAP-8 (Phase F1): 用户令牌双令牌分流 ──
+# ── GAP-8 (Phase F1): user-token dual-token routing ──
 
 
-# fmu_ 用户令牌在 master 用户面路由通过; 错误令牌 401+审计; cluster 令牌不变;
-# agent 路由拒 fmu_ 前缀。
+# fmu_ user tokens pass on master user-plane routes; bad tokens 401+audit; cluster tokens unchanged;
+# agent routes reject the fmu_ prefix.
 class TestUserTokenAuth:
     async def test_user_token_accepted_on_master(self, tmp_path, monkeypatch):
         from fusion_multi_node.security.audit_log import reset_audit_logger
@@ -298,18 +302,18 @@ class TestUserTokenAuth:
             resp = await c.get("/api/nodes", headers={"Authorization": "Bearer cluster-tok"})
         assert resp.status_code == 200
 
-    # 集群内部流量不携带用户令牌 — agent 路由拒 fmu_ 前缀。
+    # Cluster-internal traffic never carries user tokens — agent routes reject the fmu_ prefix.
     async def test_user_token_rejected_on_agent(self, tmp_path, monkeypatch):
         from fusion_multi_node.security.audit_log import reset_audit_logger
         from fusion_multi_node.security.permission import UserRole
         from fusion_multi_node.security.user_store import UserStore
 
-        # agent 无 user_store (默认); 即便有, agent 路由也不该接受用户令牌
+        # agent has no user_store (default); even if it did, agent routes must not accept user tokens
         monkeypatch.setenv("FUSION_USERS_FILE", str(tmp_path / "users.json"))
         monkeypatch.setenv("FUSION_AUDIT_LOG", str(tmp_path / "audit.log"))
         monkeypatch.setenv("FUSION_PERMISSION_ENFORCE", "0")
         reset_audit_logger()
-        # 先建用户拿令牌 (经独立 store), agent 不注入 user_store
+        # Create a user and grab a token first (via a standalone store); the agent gets no user_store
         store = UserStore()
         store.create_user("alice", UserRole.USER)
         tok = store.issue_token("alice")
@@ -322,7 +326,7 @@ class TestUserTokenAuth:
         fails = [e for e in al.read() if e["action"] == "auth_fail"]
         assert any("节点路由" in e["detail"] for e in fails)
 
-    # 无 FUSION_USERS_FILE / users.json → load_user_store 返回 None → 纯 cluster_token。
+    # No FUSION_USERS_FILE / users.json -> load_user_store returns None -> pure cluster_token.
     async def test_no_user_store_cluster_token_unchanged(self, tmp_path, monkeypatch):
         from fusion_multi_node.security.audit_log import reset_audit_logger
 
@@ -337,7 +341,8 @@ class TestUserTokenAuth:
             resp = await c.get("/api/nodes", headers={"Authorization": "Bearer cluster-tok"})
             bad = await c.get("/api/nodes", headers={"Authorization": "Bearer fmu_alice_x"})
         assert resp.status_code == 200
-        # fmu_ 令牌无 user_store → 落显式拒分支 (用户令牌不可用于节点路由)
+        # fmu_ token with no user_store -> hits the explicit rejection branch (user tokens are not valid for node
+        # routes)
         assert bad.status_code == 401
 
     async def test_bootstrap_admin_env(self, tmp_path, monkeypatch):
@@ -356,17 +361,17 @@ class TestUserTokenAuth:
         assert store.get_user("rootadmin").role.value == "admin"
 
 
-# ── GAP-8: 权限强制校验默认开 ──
+# ── GAP-8: permission enforcement defaults on ──
 
 
-# FUSION_PERMISSION_ENFORCE 默认 "1" → 缺 X-Node-Id → 403 + 审计。
+# FUSION_PERMISSION_ENFORCE defaults to "1" -> missing X-Node-Id -> 403 + audit.
 class TestPermissionEnforceDefault:
     async def test_enforce_default_on_rejects_missing_node_id(self, tmp_path, monkeypatch):
         from fusion_multi_node.security.audit_log import reset_audit_logger
 
         monkeypatch.setenv("FUSION_AUDIT_LOG", str(tmp_path / "audit.log"))
         reset_audit_logger()
-        # 不设 FUSION_PERMISSION_ENFORCE → 默认 "1" 强制。须清掉 conftest 设的 "0"。
+        # FUSION_PERMISSION_ENFORCE unset -> defaults to "1" (enforced). Must clear the "0" set by conftest.
         monkeypatch.delenv("FUSION_PERMISSION_ENFORCE", raising=False)
         monkeypatch.delenv("FUSION_MTLS_ENABLED", raising=False)
         mtls_mod._ENABLED = False
@@ -403,7 +408,7 @@ class TestPermissionEnforceDefault:
                 json={"task_type": "inference", "model_name": "m", "prompt": "p"},
                 headers={"Authorization": f"Bearer {server._shared_token}"},
             )
-        # 不 403 (兼容模式缺 header 放行); 可能 500 (无真推理) 但不 403。
+        # Not 403 (compat mode allows missing header); may be 500 (no real inference) but not 403.
         assert resp.status_code != 403
 
     async def test_enforce_on_master_header_passes(self, tmp_path, monkeypatch):
@@ -426,14 +431,14 @@ class TestPermissionEnforceDefault:
                     "X-Node-Role": "master",
                 },
             )
-        # master 角色有权 → 不 403 (可能 500 无真推理)。
+        # master role is authorized -> not 403 (may be 500 without real inference).
         assert resp.status_code != 403
 
 
-# ── GAP-8: master 路由审计 (register/approve/reject/task_submit) ──
+# ── GAP-8: master route auditing (register/approve/reject/task_submit) ──
 
 
-# master 安全路由写审计条目。
+# Master security routes write audit entries.
 class TestMasterRouteAudit:
     @pytest.fixture
     def _master(self, tmp_path, monkeypatch):
@@ -445,7 +450,7 @@ class TestMasterRouteAudit:
         monkeypatch.delenv("FUSION_MTLS_ENABLED", raising=False)
         mtls_mod._ENABLED = False
         server = MasterServer()
-        server._approval_manager = None  # 测试 escape hatch
+        server._approval_manager = None  # Test escape hatch
         return server, str(tmp_path / "audit.log")
 
     async def test_register_writes_audit(self, _master):
@@ -467,7 +472,7 @@ class TestMasterRouteAudit:
     async def test_task_submit_writes_audit(self, _master):
         server, log_path = _master
         transport = httpx.ASGITransport(app=server.app)
-        # 先注册一个节点供派发
+        # Register a node first for dispatch
         await server.master.register_node(
             __import__("fusion_multi_node.master.cluster_master", fromlist=["NodeInfo", "NodeStatus"]).NodeInfo(
                 node_id="n1",
@@ -484,7 +489,7 @@ class TestMasterRouteAudit:
                 json={"name": "t", "mode": "data", "model_name": "m", "prompt": "p"},
                 headers={"Authorization": f"Bearer {server._shared_token}"},
             )
-        # 可能 200 或 503 (派发失败), 但审计应记录 submit
+        # May be 200 or 503 (dispatch failure), but the audit must record submit
         al = AuditLogger(log_path=log_path)
         events = al.read()
         subs = [e for e in events if e["action"] == "task_submit"]

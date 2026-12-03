@@ -416,13 +416,13 @@ class TestClusterObservabilityAlertRules:
 
     @pytest.mark.asyncio
     async def test_check_alert_rules_dedup_repeated_ticks(self):
-        # P0-8: 周期调用须去重 — 同 (node_id, title) 已活跃则不再重复创建。
+        # P0-8: periodic calls must dedupe — an active (node_id, title) alert is not re-created.
         obs = ClusterObservability()
         nodes = {"n1": {"status": "offline", "hostname": "node1"}}
         first = await obs.check_alert_rules(nodes)
-        # 离线 + 无内存字段 (total 默认 1, avail 0 → 低内存也触发) = 2 条首告警
+        # offline + no memory fields (total defaults to 1, avail 0 → low-memory also fires) = 2 initial alerts
         assert len(first) == 2
-        # 第二/三 tick (10s 周期) 不应再灌同质告警
+        # second/third tick (10s period) must not re-flood identical alerts
         second = await obs.check_alert_rules(nodes)
         third = await obs.check_alert_rules(nodes)
         assert second == []
@@ -614,8 +614,8 @@ class TestOptimizationSuggestions:
 
 
 class TestP05AlertWebhook:
-    # P0-5 (审计 §5.6): 告警出站通道 — env FUSION_ALERT_WEBHOOK_URL 注册 webhook handler,
-    # create_alert → fire-and-forget POST, 不阻塞 create_alert 同步路径。
+    # P0-5 (audit §5.6): alert outbound channel — env FUSION_ALERT_WEBHOOK_URL registers a webhook handler,
+    # create_alert → fire-and-forget POST, never blocks the synchronous create_alert path.
 
     @pytest.mark.asyncio
     async def test_webhook_registered_and_posted(self, tmp_path, monkeypatch):
@@ -651,9 +651,10 @@ class TestP05AlertWebhook:
             t0 = time.monotonic()
             m._observability.create_alert(severity="critical", title="节点离线", message="n1 失联", node_id="n1")
             elapsed = time.monotonic() - t0
-            # create_alert 须 fire-and-forget 即返 (POST 在后台 create_task), 不阻塞同步路径。
+            # create_alert must be fire-and-forget and return immediately (POST runs via background create_task), never
+            # blocking the sync path.
             assert elapsed < 0.05, f"create_alert 被 webhook 拖慢: {elapsed:.3f}s"
-            # 后台 POST 需要一个事件循环 tick 调度 — 等 to_thread 完成。
+            # the background POST needs one event-loop tick to be scheduled — wait for to_thread to finish.
             await asyncio.sleep(0.1)
         finally:
             await m.stop()
@@ -674,21 +675,21 @@ class TestP05AlertWebhook:
         m._task_store_path = tmp_path / "tasks.json"
         await m.start(with_server=False, with_mdns=False)
         try:
-            # 无 env → 零 handler 注册, create_alert 不触发任何出站 (仅内存 deque)。
+            # no env → zero handlers registered, create_alert triggers no outbound delivery (in-memory deque only).
             assert m._observability._alert_handlers == []
             m._observability.create_alert(severity="info", title="t", message="m")
         finally:
             await m.stop()
 
 
-# P2-12 (审计 §6.5): 可观测 deque 持久化 (persist=True, env 门控默认关)。
+# P2-12 (audit §6.5): observability deque persistence (persist=True, env-gated, off by default).
 #
-# save() 落盘 JSONL (metrics/alerts/logs); load() 启动恢复; persist=False no-op。
-# 事件总线不持久化 (SSE 实时语义, 重连从当前开始)。
+# save() writes JSONL to disk (metrics/alerts/logs); load() restores at startup; persist=False is a no-op.
+# The event bus is not persisted (SSE real-time semantics; reconnect starts from now).
 #
 class TestP2_12ObservabilityPersist:
     def test_p2_12_persist_false_no_op(self, tmp_path, monkeypatch):
-        # persist=False → save()/load() no-op, 不读写文件。
+        # persist=False → save()/load() no-op, no file read or write.
         monkeypatch.setenv("FUSION_OBSERVABILITY_FILE", str(tmp_path / "obs.jsonl"))
         obs = ClusterObservability(persist=False)
         assert obs.save() is False
@@ -696,7 +697,7 @@ class TestP2_12ObservabilityPersist:
         assert not (tmp_path / "obs.jsonl").exists()
 
     def test_p2_12_save_load_roundtrip(self, tmp_path, monkeypatch):
-        # persist=True → save 落盘 metrics/alerts/logs; 新实例 load 恢复全部。
+        # persist=True → save persists metrics/alerts/logs; a new instance's load restores all of them.
         path = tmp_path / "obs.jsonl"
         monkeypatch.setenv("FUSION_OBSERVABILITY_FILE", str(path))
         obs = ClusterObservability(persist=True)
@@ -718,13 +719,13 @@ class TestP2_12ObservabilityPersist:
         assert obs2.logs[0].message == "warn"
 
     def test_p2_12_load_missing_file_zero(self, tmp_path, monkeypatch):
-        # persist=True 但文件不存在 (首启) → load 返 0 不报错。
+        # persist=True but file missing (first start) → load returns 0 without error.
         monkeypatch.setenv("FUSION_OBSERVABILITY_FILE", str(tmp_path / "nope.jsonl"))
         obs = ClusterObservability(persist=True)
         assert obs.load() == 0
 
     def test_p2_12_save_atomic_replace(self, tmp_path, monkeypatch):
-        # 原子落盘: .tmp → os.replace, 成功后无残留 .tmp。
+        # atomic persist: .tmp → os.replace, no leftover .tmp on success.
         path = tmp_path / "obs.jsonl"
         monkeypatch.setenv("FUSION_OBSERVABILITY_FILE", str(path))
         obs = ClusterObservability(persist=True)
@@ -735,7 +736,7 @@ class TestP2_12ObservabilityPersist:
 
     @pytest.mark.asyncio
     async def test_p2_12_master_lifecycle_persist(self, tmp_path, monkeypatch):
-        # master.start (persist=True) → stop 触发 save; 文件含采样的指标。
+        # master.start (persist=True) → stop triggers save; the file contains sampled metrics.
         monkeypatch.setenv("FUSION_OBSERVABILITY_FILE", str(tmp_path / "life.jsonl"))
         monkeypatch.setenv("FUSION_PARTIAL_RECOVERY", "0")
         from fusion_multi_node.master.cluster_master import ClusterMaster

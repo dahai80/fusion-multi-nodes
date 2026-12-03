@@ -1,13 +1,13 @@
-# GAP-6 客户端限流适配测试 — 429 退避重试。
+# GAP-6 client rate-limit adapter tests — 429 backoff retry.
 #
-# 验证:
-# (a) 非 429 响应直接返回 (不退避)。
-# (b) 429 间歇后非 429 → 重试到成功。
-# (c) 429 持续 → 耗尽预算抛 RateLimitExhausted。
-# (d) Retry-After 头解析 (秒数 / HTTP-date / 缺失回落)。
-# (e) PacerConfig 退避确定性 (指数, 上限, 无随机)。
-# (f) FusionMLXBackend.chat 429 退避重试到成功。
-# (g) FusionMLXBackend.chat 429 耗尽 → RateLimitExhausted (非 HTTPStatusError)。
+# Verifies:
+# (a) non-429 responses return directly (no backoff).
+# (b) 429 then non-429 → retries to success.
+# (c) persistent 429 → budget exhausted, raises RateLimitExhausted.
+# (d) Retry-After header parsing (seconds / HTTP-date / missing fallback).
+# (e) PacerConfig backoff determinism (exponential, capped, no jitter).
+# (f) FusionMLXBackend.chat 429 backoff retries to success.
+# (g) FusionMLXBackend.chat 429 exhausted → RateLimitExhausted (not HTTPStatusError).
 
 from __future__ import annotations
 
@@ -112,7 +112,7 @@ class TestDispatchWithPacing:
 
     @pytest.mark.asyncio
     async def test_429_budget_cutoff_raises_before_max(self):
-        # budget 极小 → 一次 429 后剩余预算耗尽, 不耗满 max_retries
+        # tiny budget → remaining budget exhausted after one 429, max_retries not fully consumed
         async def send():
             return _resp(429, "100")  # Retry-After 100s
 
@@ -122,7 +122,7 @@ class TestDispatchWithPacing:
 
     @pytest.mark.asyncio
     async def test_5xx_not_retried(self):
-        # 非 429 错误码原样返回, 不退避重试
+        # non-429 error codes returned as-is, no backoff retry
         calls = []
 
         async def send():
@@ -138,7 +138,7 @@ class TestDispatchWithPacing:
 class TestFusionMLXBackendPacing:
     @pytest.mark.asyncio
     async def test_chat_429_retry_then_success(self, monkeypatch):
-        # 模拟 client.post: 首次 429, 二次 200 (含真实 JSON body)
+        # mock client.post: first call 429, second 200 (with real JSON body)
         ok_body = {"choices": [{"message": {"content": "hello"}}], "usage": {}}
         ok_resp = httpx.Response(200, json=ok_body)
         ok_resp._request = httpx.Request("POST", "http://test/v1/chat/completions")
@@ -176,8 +176,9 @@ class TestFusionMLXBackendPacing:
 
     @pytest.mark.asyncio
     async def test_health_probe_carries_api_key_bearer(self, monkeypatch):
-        # issue #60: FusionMLXBackend.health() 探 /v1/models 须带 Bearer api_key —
-        # fusion-mlx 启用鉴权时无头恒 401, health() 恒 False 误判底座不健康。
+        # issue #60: FusionMLXBackend.health() probing /v1/models must carry Bearer api_key —
+        # with auth enabled on fusion-mlx, a headerless call is always 401 and health() always False, misreporting the
+        # backend as unhealthy.
         mock_resp = AsyncMock()
         mock_resp.status_code = 200
         mock_client = AsyncMock()
@@ -190,8 +191,9 @@ class TestFusionMLXBackendPacing:
 
     @pytest.mark.asyncio
     async def test_health_probe_no_key_omits_auth_header(self, monkeypatch):
-        # 无 api_key → 不发 Authorization 头 (回退匿名探测, 兼容未启鉴权的 fusion-mlx)。
-        # client_key() env 链三态全清, 隔离本机 shell 常驻 FUSION_CLIENT_KEY。
+        # no api_key → no Authorization header (falls back to anonymous probe, compatible with fusion-mlx without auth).
+        # Clear all three states of the client_key() env chain, isolating from a resident FUSION_CLIENT_KEY in the
+        # local shell.
         monkeypatch.delenv("FUSION_CLIENT_KEY", raising=False)
         monkeypatch.delenv("FUSION_MLX_API_KEY", raising=False)
         monkeypatch.delenv("MLX_API_KEY", raising=False)
@@ -203,5 +205,5 @@ class TestFusionMLXBackendPacing:
         monkeypatch.setattr(backend, "_get_client", AsyncMock(return_value=mock_client))
         assert await backend.health() is True
         _, kwargs = mock_client.get.call_args
-        # _dist_headers 在无 key 时不含 Authorization (仅 Content-Type)。
+        # _dist_headers omits Authorization when no key is set (Content-Type only).
         assert "Authorization" not in kwargs["headers"]

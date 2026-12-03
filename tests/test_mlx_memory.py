@@ -1,4 +1,4 @@
-# #64: fetch_mlx_memory 显存采集测试 — mock httpx, 验解析 + 容错。
+# #64: fetch_mlx_memory memory collection tests — mocked httpx, verifying parsing + fault tolerance.
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ async def test_fetch_mlx_memory_parses_memory_block():
     assert res["cache_gb"] == 1.0
     assert res["total_gb"] == 16.0
     assert res["oom_risk"] is False
-    # api_key 传入时 Authorization 头存在
+    # Authorization header present when api_key is provided
     _, kwargs = client.get.call_args
     assert kwargs["headers"]["Authorization"] == "Bearer k"
 

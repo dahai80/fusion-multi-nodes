@@ -1,7 +1,7 @@
-# FMP TCP 服务器 — 接受入站 FMP 连接，按 PayloadType 分发消息。
+# FMP TCP server — accepts inbound FMP connections and dispatches messages by PayloadType.
 #
-# 每个节点启动时运行 FMPServer 监听指定端口，接受其他节点的
-# FMPConnection 连入，并将收到的消息分发到已注册的 handler。
+# Each node runs FMPServer at startup to listen on the specified port, accept
+# inbound FMPConnection from other nodes, and dispatch received messages to registered handlers.
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ DEFAULT_FMP_PORT = 11446
 MAX_INBOUND_CONNECTIONS = 64
 
 
-# FMP TCP 服务器 — 监听端口，接受入站连接并分发消息。
+# FMP TCP server — listens on a port, accepts inbound connections and dispatches messages.
 class FMPServer:
     def __init__(
         self,
@@ -43,7 +43,7 @@ class FMPServer:
         self._msg_counter = 0
         self._fmp_sender: Callable | None = None
 
-    # 注册消息处理器。handler 可以是 sync 或 async 函数。
+    # Register a message handler. The handler may be a sync or async function.
     def register_handler(
         self,
         payload_type: PayloadType,
@@ -52,11 +52,11 @@ class FMPServer:
         self._handlers[payload_type] = handler
         logger.info(f"FMP handler 注册: {payload_type.value}")
 
-    # 设置默认处理器 — 处理无匹配 handler 的消息。
+    # Set the default handler — handles messages with no matching handler.
     def set_default_handler(self, handler: Callable[[FMPMessage], Any]) -> None:
         self._default_handler = handler
 
-    # 启动 TCP 服务器。
+    # Start the TCP server.
     async def start(self) -> bool:
         if self._running:
             logger.warning("FMPServer 已在运行")
@@ -74,7 +74,7 @@ class FMPServer:
             logger.error(f"FMPServer 启动失败: {e}")
             return False
 
-    # 停止服务器，关闭所有入站连接。
+    # Stop the server and close all inbound connections.
     async def stop(self) -> None:
         self._running = False
         async with self._lock:
@@ -91,7 +91,7 @@ class FMPServer:
             self._server = None
         logger.info("FMPServer 已停止")
 
-    # 入站连接回调 — 为每个连接创建 _InboundPeer。
+    # Inbound connection callback — creates an _InboundPeer per connection.
     async def _on_connect(
         self,
         reader: asyncio.StreamReader,
@@ -127,7 +127,7 @@ class FMPServer:
                 self._peers.pop(peer_id, None)
             logger.info(f"入站连接断开: {peer_id}")
 
-    # 按 PayloadType 分发消息到注册的 handler。
+    # Dispatch messages to registered handlers by PayloadType.
     async def _dispatch(self, msg: FMPMessage) -> None:
         self._msg_counter += 1
         ptype = msg.business.payload_type
@@ -156,7 +156,7 @@ class FMPServer:
             "handlers": [pt.value for pt in self._handlers],
         }
 
-    # 注册分片同步处理器 — 收到 SHARD_SYNC 后写入本地存储卷。
+    # Register shard-sync handler — writes to the local storage volume on SHARD_SYNC.
     def register_shard_handler(self, storage_volume: Any = None) -> None:
 
         def _on_shard_sync(msg: FMPMessage) -> None:
@@ -178,7 +178,8 @@ class FMPServer:
                 if not is_safe_path_segment(volume_name):
                     logger.error(f"SHARD_SYNC 非法 volume_name: {volume_name!r}")
                     return
-                # file_path 允许多段相对路径, 但禁绝对路径/穿越/盘符/空字节
+                # file_path allows multi-segment relative paths, but forbids
+                # absolute paths/traversal/drive letters/null bytes
                 if not file_path or "\x00" in file_path:
                     logger.error(f"SHARD_SYNC 非法 file_path: {file_path!r}")
                     return
@@ -213,7 +214,7 @@ class FMPServer:
 
         self.register_handler(PayloadType.SHARD_SYNC, _on_shard_sync)
 
-    # 注册 KV 存储处理器 — 收到 KV_GET/KV_PUT 后操作本地 KVStore。
+    # Register KV storage handler — operates the local KVStore on KV_GET/KV_PUT.
     def register_kv_handler(self, kv_store: Any = None) -> None:
 
         def _on_kv_get(msg: FMPMessage) -> None:
@@ -268,12 +269,12 @@ class FMPServer:
         self.register_handler(PayloadType.KV_GET, _on_kv_get)
         self.register_handler(PayloadType.KV_PUT, _on_kv_put)
 
-    # 设置消息发送回调 — 用于 handler 回复消息。
+    # Set the message-send callback — used by handlers to reply.
     def set_fmp_sender(self, sender: Callable) -> None:
         self._fmp_sender = sender
 
 
-# 入站连接 — 从 TCP 流读取 FMP 消息并回调。
+# Inbound connection — reads FMP messages from the TCP stream and invokes callbacks.
 class _InboundPeer:
     def __init__(
         self,
@@ -296,7 +297,7 @@ class _InboundPeer:
     def is_alive(self) -> bool:
         return self._alive and not self._writer.is_closing()
 
-    # 持续读取 FMP 消息帧。
+    # Continuously read FMP message frames.
     async def read_loop(self) -> None:
         while self._alive:
             try:

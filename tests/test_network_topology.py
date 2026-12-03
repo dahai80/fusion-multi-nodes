@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-import subprocess  # noqa: F401  # patch("subprocess.run") 按字符串解析需模块已导入
+import subprocess  # noqa: F401  # patch("subprocess.run") resolves by string, module must be imported
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from fusion_multi_node.utils.network_topology import (
@@ -771,7 +771,7 @@ class TestFullDetect:
             assert self.detector._detected is True
 
     async def test_detect_runs_subprocess_off_event_loop(self):
-        # P1-10 (审计 §4.5): async detect() 内 subprocess.run 须经 to_thread 移出事件循环。
+        # P1-10 (audit §4.5): subprocess.run inside async detect() must be moved off the event loop via to_thread.
         import threading
 
         loop_thread = threading.get_ident()

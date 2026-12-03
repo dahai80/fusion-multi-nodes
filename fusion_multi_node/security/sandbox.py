@@ -1,9 +1,9 @@
-# M6-02 Worker 沙箱 — 限制 Worker 节点的资源与文件访问。
+# M6-02 Worker sandbox — restricts resource and file access of Worker nodes.
 #
-# - CPU/内存/磁盘配额限制
-# - 文件系统路径白名单
-# - 网络出站白名单
-# - 执行超时
+# - CPU/memory/disk quota limits
+# - Filesystem path whitelist
+# - Network egress whitelist
+# - Execution timeout
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from .data_isolation import DataIsolationPolicy
 logger = logging.getLogger(__name__)
 
 
-# 沙箱配置。
+# Sandbox configuration.
 @dataclass
 class SandboxConfig:
     max_cpu_seconds: int = 300
@@ -28,11 +28,13 @@ class SandboxConfig:
     max_disk_mb: int = 10240
     max_processes: int = 8
     execution_timeout: int = 600
-    # P2-9 (审计 §6.2): 子进程 rlimit 强制开关。
-    # 旧 SandboxExecutor.execute_in_sandbox 用 create_subprocess_exec 无 preexec_fn →
-    # python-resource 后端子进程 rlimit 根本未应用 (SandboxConfig 默认值形同虚设)。
-    # 默认 False 保既有行为 (sandbox-exec/unshare 后端由 OS profile 强制, 不靠 rlimit);
-    # operator 按需开 True → 经 preexec_fn 把 rlimit 加到子进程 (仅子进程, 不碰主进程)。
+    # P2-9 (audit §6.2): subprocess rlimit enforcement switch.
+    # The old SandboxExecutor.execute_in_sandbox used create_subprocess_exec without preexec_fn →
+    # the python-resource backend never applied rlimits to the subprocess (SandboxConfig defaults were effectively
+    # dead).
+    # Default False preserves existing behavior (sandbox-exec/unshare backends are enforced by the OS profile, not
+    # rlimits);
+    # operators may set True → apply rlimits to the subprocess via preexec_fn (subprocess only, main process untouched).
     enforce_rlimits: bool = False
     allowed_paths: list[str] = field(
         default_factory=lambda: [
@@ -55,7 +57,7 @@ class SandboxConfig:
     read_only_paths: list[str] = field(default_factory=list)
 
 
-# Worker 沙箱管理器 — 在任务执行前设置资源限制。
+# Worker sandbox manager — applies resource limits before task execution.
 class WorkerSandbox:
     def __init__(self, config: SandboxConfig | None = None):
         self.config = config or SandboxConfig()
@@ -63,7 +65,7 @@ class WorkerSandbox:
         self._allowed_paths_set: frozenset[str] = frozenset(os.path.normpath(p) for p in self.config.allowed_paths)
         self._isolation_policy = DataIsolationPolicy()
 
-    # 为当前进程设置资源限制。仅对 Unix 有效。
+    # Applies resource limits to the current process. Unix only.
     def apply_limits(self, task_id: str) -> bool:
         try:
             resource.setrlimit(
@@ -111,7 +113,7 @@ class WorkerSandbox:
         self._active_sandboxes.pop(task_id, None)
         logger.info(f"沙箱[{task_id}]: 已清理")
 
-    # 检查当前进程资源使用情况，与沙箱限制对比。
+    # Checks current process resource usage against the sandbox limits.
     def check_resource_usage(self, task_id: str) -> dict[str, Any]:
         usage: dict[str, Any] = {
             "task_id": task_id,
@@ -139,7 +141,7 @@ class WorkerSandbox:
             usage["error"] = str(e)
         return usage
 
-    # 生成子进程可继承的环境变量，用于在子进程中执行资源限制。
+    # Builds subprocess-inheritable env vars used to apply resource limits inside the child.
     def apply_to_subprocess(self, task_id: str) -> dict[str, str]:
         env = {
             "FUSION_SANDBOX_TASK_ID": task_id,
@@ -212,9 +214,10 @@ def _apply_rlimits_in_child(
     max_disk_mb: int,
     max_processes: int,
 ) -> None:
-    # P2-9 (审计 §6.2): preexec_fn — fork 后 exec 前在子进程设 rlimit。
-    # 仅在子进程执行, 不碰父 (主推理进程) → 不误杀单长跑 agent (CLAUDE.md 约束)。
-    # 0 = 不限 (跳过该项, 默认 AgentConfig knob 传 0 保单长跑不受限)。
+    # P2-9 (audit §6.2): preexec_fn — sets rlimits in the child after fork, before exec.
+    # Runs in the child only, never touches the parent (main inference process) → no risk of killing a single
+    # long-running agent (CLAUDE.md constraint).
+    # 0 = unlimited (skip that item; default AgentConfig knobs pass 0 to keep long runs unrestricted).
     try:
         if max_cpu_seconds > 0:
             resource.setrlimit(resource.RLIMIT_CPU, (max_cpu_seconds, max_cpu_seconds))
@@ -236,15 +239,17 @@ def _apply_rlimits_in_child(
             except (ValueError, AttributeError):
                 pass
     except Exception as e:
-        # preexec_fn 抛错会终止 fork; 记日志但让子进程继续 (限流非致命, OS 沙箱兜底)。
+        # A preexec_fn exception aborts the fork; log but let the child continue (limits are non-fatal, OS sandbox is
+        # the backstop).
         logger.warning(f"P2-9 子进程 rlimit 设置失败 (继续无 rlimit): {e}")
 
 
-# #107 编排用组合沙箱 — WorkerSandbox 入口 gate + SandboxExecutor 子进程执行。
+# #107 composite sandbox for orchestration — WorkerSandbox entry gate + SandboxExecutor subprocess execution.
 #
-# NodeAgent._sandbox 需同时满足两类契约: 入口路径/网络过滤 (check_path_access/
-# check_network_access, WorkerSandbox) 与 test 任务子进程执行 (execute_in_sandbox,
-# SandboxExecutor)。env FUSION_NODE_SANDBOX=1 时由 NodeAgent 惰性组装, 生产默认关。
+# NodeAgent._sandbox must satisfy two contracts at once: entry path/network filtering
+# (check_path_access/check_network_access, WorkerSandbox) and test-task subprocess execution
+# (execute_in_sandbox, SandboxExecutor). Assembled lazily by NodeAgent when env FUSION_NODE_SANDBOX=1; off by default
+# in production.
 #
 class AgentSandbox:
     def __init__(self, config: SandboxConfig | None = None):
@@ -272,7 +277,7 @@ class AgentSandbox:
         )
 
 
-# M6-02 OS 级沙箱执行器 — macOS sandbox-exec / Linux unshare。
+# M6-02 OS-level sandbox executor — macOS sandbox-exec / Linux unshare.
 class SandboxExecutor:
     def __init__(self, config: SandboxConfig | None = None):
         self.config = config or SandboxConfig()
@@ -297,7 +302,7 @@ class SandboxExecutor:
                 pass
         return "python-resource"
 
-    # 生成 macOS sandbox-exec SBPL profile。
+    # Builds the macOS sandbox-exec SBPL profile.
     def _build_sbpl_profile(self) -> str:
         allow_paths = "\n".join(
             f'    (allow file-read* file-write* (subpath "{p}"))' for p in self.config.allowed_paths
@@ -338,9 +343,10 @@ class SandboxExecutor:
             logger.debug(f"SandboxExecutor: 生成 SBPL profile {profile_path}")
         return self._profile_cache[task_id]
 
-    # 在 OS 沙箱中执行命令，返回执行结果。
+    # Runs a command inside the OS sandbox and returns the execution result.
     #
-    # #79: cwd/env 透传到子进程 (测试任务工作目录 + 环境覆盖)。默认 None = 既有行为。
+    # #79: cwd/env are forwarded to the subprocess (test-task working directory + env overrides). Default None =
+    # existing behavior.
     #
     async def execute_in_sandbox(
         self,
@@ -372,9 +378,10 @@ class SandboxExecutor:
             full_cmd = command
             logger.info(f"SandboxExecutor[{task_id}]: 无 OS 沙箱，直接执行")
 
-        # P2-9 (审计 §6.2): enforce_rlimits=True → preexec_fn 在子进程设 rlimit (仅子进程)。
-        # 旧实现无 preexec_fn → python-resource 后端子进程 rlimit 未应用。
-        # sandbox-exec/unshare 后端由 OS profile 强制, 不需 preexec_fn (rlimit 冗余且可能与 profile 冲突)。
+        # P2-9 (audit §6.2): enforce_rlimits=True → preexec_fn applies rlimits in the subprocess (subprocess only).
+        # The old implementation had no preexec_fn → python-resource backend never applied subprocess rlimits.
+        # sandbox-exec/unshare backends are enforced by the OS profile and need no preexec_fn (rlimits would be
+        # redundant and could conflict with the profile).
         preexec = None
         if self.config.enforce_rlimits and self._backend == "python-resource":
             preexec = functools.partial(
@@ -391,7 +398,7 @@ class SandboxExecutor:
             )
 
         try:
-            # #79: cwd=工作目录, env=环境覆盖 (None → 继承父进程, 既有行为)。
+            # #79: cwd=working directory, env=environment overrides (None → inherit parent process, existing behavior).
             child_env = None
             if env:
                 child_env = dict(os.environ)

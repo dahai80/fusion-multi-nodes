@@ -1,4 +1,4 @@
-# Distributed MLX Bridge 测试。
+# Distributed MLX Bridge tests.
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -221,8 +221,8 @@ class TestDistributedMLXBridge:
         with patch.object(httpx, "AsyncClient", return_value=mock_client):
             result = await bridge.pipeline_inference("test", "hello", ["n1", "n2"])
             assert result["nodes"] == 2
-            # H1: forward 链 2 步 (step_1/step_2) + decode 第 3 步 (step_3)。
-            # mock 全 200 → decode 成功, decoded=True, output 取 decode 输出 step_3。
+            # H1: forward chain of 2 steps (step_1/step_2) + decode as step 3 (step_3).
+            # All mocked 200 -> decode succeeds, decoded=True, output taken from the decode step_3.
             assert result["decoded"] is True
             assert result["output"] == "step_3"
 
@@ -327,7 +327,8 @@ class TestDistributedMLXBridge:
 
     @pytest.mark.asyncio
     async def test_get_model_config_unreachable_raises(self):
-        # E6: fusion-mlx 不可达必须抛错, 不静默回退默认层 → 否则按错误层数切分损坏。
+        # E6: an unreachable fusion-mlx must raise, not silently fall back to default layers -> otherwise the split
+        # uses the wrong layer count and corrupts.
         bridge = DistributedMLXBridge()
 
         mock_client = AsyncMock()
@@ -358,7 +359,7 @@ class TestDistributedMLXBridge:
 
     @pytest.mark.asyncio
     async def test_get_model_config_server_error_raises(self):
-        # E6: 404 等非 200 必须抛错, 不回退默认值。
+        # E6: non-200 responses like 404 must raise, not fall back to defaults.
         bridge = DistributedMLXBridge()
 
         mock_resp = MagicMock()

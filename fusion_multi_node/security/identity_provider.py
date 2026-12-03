@@ -1,14 +1,17 @@
-# #74 OPTIONAL fusion-identity 集成 — 运维显式 opt-in 时启用, 离线默认不变。
+# #74 OPTIONAL fusion-identity integration — enabled only on explicit operator opt-in; offline default unchanged.
 #
-# fusion-identity 是 Fusion 生态的租户/鉴权服务 (签发 JWT + per-tenant 配额 + 用量)。
-# 本模块是它的 OPTIONAL 客户端:
+# fusion-identity is the Fusion ecosystem's tenant/auth service (issues JWTs + per-tenant quotas + usage).
+# This module is its OPTIONAL client:
 #
-# - 运维设置 FUSION_IDENTITY_URL → enabled=True, JWT 令牌经 /verify 校验, per-tenant 配额
-# 从 identity 拉取, 任务完成上报用量。identity 为权威 (opt-in 后 fail-closed: 不可达即拒)。
-# - 未设置 → get_identity_provider() 返 None, 所有行为退回本地 config + fmu_ store (离线默认)。
+# - Operator sets FUSION_IDENTITY_URL → enabled=True, JWT tokens verified via /verify, per-tenant quotas
+# pulled from identity, usage reported on task completion. identity is authoritative (fail-closed after opt-in:
+# unreachable means deny).
+# - Unset → get_identity_provider() returns None; all behavior falls back to local config + fmu_ store (offline
+# default).
 #
-# 设计: 不退役 fmu_ store (UserStore)。JWT 与 fmu_ 共存 — JWT 令牌走本路径, fmu_ 走旧路径。
-# 100% 本地/离线规则不破: identity 是 opt-in, 默认零配置离线。
+# Design: the fmu_ store (UserStore) is not retired. JWT and fmu_ coexist — JWT tokens go through this path, fmu_
+# through the legacy path.
+# The 100% local/offline rule stays intact: identity is opt-in; the default is zero-config offline.
 
 from __future__ import annotations
 
@@ -22,14 +25,15 @@ _provider: IdentityProvider | None = None
 _provider_lock = threading.Lock()
 
 
-# 粗判 JWT — 三段点分 (header.payload.signature)。不校验签名 (校验交 identity /verify)。
+# Coarse JWT check — three dot-separated segments (header.payload.signature). No signature verification (delegated to
+# identity /verify).
 def _looks_like_jwt(token: str) -> bool:
     return token.count(".") == 2 and not token.startswith("fmu_")
 
 
-# fusion-identity 可选客户端。
+# Optional fusion-identity client.
 #
-# enabled = bool(base_url)。env: FUSION_IDENTITY_URL, FUSION_IDENTITY_SERVICE_TOKEN。
+# enabled = bool(base_url). Env: FUSION_IDENTITY_URL, FUSION_IDENTITY_SERVICE_TOKEN.
 #
 class IdentityProvider:
     def __init__(self, base_url: str = "", service_token: str = "", timeout: float = 3.0):
@@ -48,10 +52,10 @@ class IdentityProvider:
             h["Authorization"] = f"Bearer {self._service_token}"
         return h
 
-    # POST /api/v1/auth/verify 校验 JWT → claims {tid, role, scopes, quota, tenant_status, revoked}。
+    # POST /api/v1/auth/verify validates the JWT → claims {tid, role, scopes, quota, tenant_status, revoked}.
     #
-    # 返回 None = 令牌无效/吊销/非 200。enabled 但网络错误 → raise (fail-closed,
-    # 运维已 opt-in, identity 是权威, 不可达即拒, 不静默放行)。
+    # Returns None = invalid token/revoked/non-200. enabled but network error → raise (fail-closed:
+    # the operator already opted in, identity is authoritative, unreachable means deny, never silently allow).
     #
     def verify_jwt(self, token: str) -> dict | None:
         if not self.enabled:
@@ -78,9 +82,10 @@ class IdentityProvider:
             return None
         return claims
 
-    # 取 per-tenant 并发配额。优先 verify 缓存 claims.quota.concurrent, 回退 admin 接口。
+    # Fetches the per-tenant concurrency quota. Prefers cached claims.quota.concurrent from verify, falls back to the
+    # admin API.
     #
-    # None → 调用方退回本地全局配额。enabled 关 → None。
+    # None → caller falls back to the local global quota. enabled off → None.
     #
     def get_tenant_quota(self, tid: str) -> int | None:
         if not self.enabled:
@@ -107,7 +112,7 @@ class IdentityProvider:
             return q
         return None
 
-    # POST /api/v1/tenants/{tid}/usage 上报用量。best-effort, 失败仅日志, 不阻塞调度。
+    # POST /api/v1/tenants/{tid}/usage reports usage. Best-effort; failures are only logged, never block scheduling.
     def report_usage(
         self, tid: str, metric: str, value: int | float, model: str | None = None, user_id: str | None = None
     ) -> None:
@@ -130,9 +135,9 @@ class IdentityProvider:
             logger.warning(f"#74 identity 上报用量非 2xx: {resp.status_code} tid={tid}")
 
 
-# 单例 — env FUSION_IDENTITY_URL 未设 → None (离线默认)。
+# Singleton — env FUSION_IDENTITY_URL unset → None (offline default).
 #
-# 运维显式 opt-in 后, 全进程共享同一实例 (含配额缓存)。
+# After explicit operator opt-in, the whole process shares one instance (including the quota cache).
 #
 def get_identity_provider() -> IdentityProvider | None:
     global _provider
@@ -149,7 +154,7 @@ def get_identity_provider() -> IdentityProvider | None:
     return _provider
 
 
-# 测试重置单例。
+# Test-only singleton reset.
 def reset_identity_provider() -> None:
     global _provider
     with _provider_lock:

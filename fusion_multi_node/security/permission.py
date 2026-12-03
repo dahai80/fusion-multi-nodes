@@ -1,8 +1,8 @@
-# M3-01 Master/Worker 权限隔离 — 基于角色的访问控制。
+# M3-01 Master/Worker permission isolation — role-based access control.
 #
-# - MASTER: 全部管理 API（节点/任务/KV/集群统计）
-# - WORKER: 仅任务执行 + 本地 KV + 硬件信息
-# - 未授权 API 调用返回 403
+# - MASTER: all management APIs (nodes/tasks/KV/cluster stats)
+# - WORKER: task execution + local KV + hardware info only
+# - Unauthorized API calls return 403
 
 from __future__ import annotations
 
@@ -18,11 +18,11 @@ class NodeRole(Enum):
     WORKER = "worker"
 
 
-# 用户层角色 (GAP-8 Phase F) — 与 NodeRole 正交, 管多租户 per-user RBAC。
+# User-plane roles (GAP-8 Phase F) — orthogonal to NodeRole, governs multi-tenant per-user RBAC.
 #
-# ADMIN: 全部用户管理 (CRUD/签发/吊销令牌) + 任务操作
-# USER:  任务提交/取消/查询 + 推理 (/v1/chat/completions), 不可管理用户
-# VIEWER: 只读 (节点/任务列表/集群统计), 不可提交/取消/推理
+# ADMIN: full user management (CRUD/token issue/revoke) + task operations
+# USER:  task submit/cancel/list + inference (/v1/chat/completions), no user management
+# VIEWER: read-only (node/task lists/cluster stats), no submit/cancel/inference
 #
 class UserRole(Enum):
     ADMIN = "admin"
@@ -71,9 +71,10 @@ _ROLE_PERMISSIONS: dict[NodeRole, frozenset[Permission]] = {
     ),
     NodeRole.WORKER: frozenset(
         {
-            #133: NODE_REGISTER 须含于 WORKER — 注册是节点生命周期重宣告 (重启/审批后重连),
-            # 非提权路径 (仍受 cluster_token 鉴权门)。缺它 = 每 node_id 每进程只准注册一次,
-            # agent 重启即 403 循环永久离线。
+            #133: NODE_REGISTER must be in WORKER — registration is a lifecycle re-announce
+            # (restart/reconnect after approval), not a privilege escalation path (still gated
+            # by cluster_token auth). Missing it = one registration per node_id per process,
+            # and an agent restart hits a 403 loop and stays offline forever.
             Permission.NODE_REGISTER,
             Permission.NODE_HEARTBEAT,
             Permission.TASK_EXECUTE,
@@ -93,9 +94,10 @@ _PATH_PERMISSION_MAP: dict[str, Permission] = {
     "/api/tasks/cancel": Permission.TASK_CANCEL,
     "/api/tasks/migrate": Permission.TASK_MIGRATE,
     "/api/execute": Permission.TASK_EXECUTE,
-    # F3 (#27): agent chat 透传路由 — 同 TASK_EXECUTE 权限 (集群内部 master 派发)。
+    # F3 (#27): agent chat forwarding route — same permission as TASK_EXECUTE (internal master dispatch).
     "/api/v1/chat/completions": Permission.TASK_EXECUTE,
-    # #82: 常驻节点定时任务注册/查询 — master/cowork 控制面 (持 cluster_token), 同 execute 权限级。
+    # #82: resident-node schedule register/query — master/cowork control plane (holds cluster_token), same level as
+    # execute.
     "/api/schedules": Permission.TASK_EXECUTE,
     "/api/kv/register": Permission.KV_REGISTER,
     "/api/kv/find": Permission.KV_FIND,
@@ -106,10 +108,10 @@ _PATH_PERMISSION_MAP: dict[str, Permission] = {
     "/api/approval/list": Permission.APPROVAL_LIST,
     "/api/approval/approve": Permission.APPROVAL_APPROVE,
     "/api/hardware": Permission.HARDWARE_READ,
-    # issue #52 跨节点 guard 契约 — agent 接收端 node-RBAC。
-    # /api/v1/audit/chain: guard 拉 agent 审计链 (持 cluster_token, X-Node-Id: master → MASTER 角色)。
+    # issue #52 cross-node guard contract — agent receiver-side node-RBAC.
+    # /api/v1/audit/chain: guard pulls the agent audit chain (holds cluster_token, X-Node-Id: master → MASTER role).
     "/api/v1/audit/chain": Permission.NODE_LIST,
-    # /api/rules/epoch: master 广播到 agent, MASTER + WORKER 皆可收 (NODE_HEARTBEAT 两角色共有)。
+    # /api/rules/epoch: master broadcasts to agent; both MASTER + WORKER may receive (NODE_HEARTBEAT is shared).
     "/api/rules/epoch": Permission.NODE_HEARTBEAT,
 }
 
@@ -122,7 +124,7 @@ class RoleAssignment:
     assigned_by: str = ""
 
 
-# 权限管理器 — 校验节点对 API 的访问权限。
+# Permission manager — validates a node's access to APIs.
 class PermissionManager:
     def __init__(self):
         self._assignments: dict[str, RoleAssignment] = {}
@@ -188,10 +190,10 @@ class PermissionManager:
         logger.info(f"角色分配移除: {node_id}")
 
 
-# --- 用户层 RBAC (GAP-8 Phase F1) ---
-# UserRole 权限映射 — 与 NodeRole 正交。用户令牌仅 master 用户面路由用,
-# agent 路由拒 fmu_ 前缀 (集群内部流量从不携带用户凭据)。
-_USER_PERMISSION = "user_perm"  # 占位, 实际用下面的集合
+# --- User-plane RBAC (GAP-8 Phase F1) ---
+# UserRole permission map — orthogonal to NodeRole. User tokens are only used on master
+# user-plane routes; agent routes reject the fmu_ prefix (cluster-internal traffic never carries user credentials).
+_USER_PERMISSION = "user_perm"  # placeholder, the sets below are what is actually used
 _USER_ROLE_PERMISSIONS: dict[UserRole, frozenset[str]] = {
     UserRole.ADMIN: frozenset(
         {
@@ -230,10 +232,10 @@ _USER_ROLE_PERMISSIONS: dict[UserRole, frozenset[str]] = {
     ),
 }
 
-# 用户面路由 → 所需权限。master handler 用 check_user_path_access 鉴权。
-# 注意: 用户管理路由 (CRUD/令牌) 仅 ADMIN; chat 路由 USER+。
+# User-plane route → required permission. Master handlers authorize via check_user_path_access.
+# Note: user-management routes (CRUD/tokens) are ADMIN-only; chat routes are USER+.
 _USER_PATH_PERMISSION_MAP: dict[tuple[str, str], str] = {
-    # 任务操作
+    # Task operations
     ("POST", "/api/tasks/submit"): "task:submit",
     ("POST", "/api/v1/tasks/submit"): "task:submit",
     ("POST", "/api/tasks/cancel"): "task:cancel",
@@ -244,47 +246,51 @@ _USER_PATH_PERMISSION_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/v1/tasks/migrate"): "task:migrate",
     ("POST", "/api/tasks/degrade"): "task:degrade",
     ("POST", "/api/v1/tasks/degrade"): "task:degrade",
-    # 节点/集群只读
+    # Node/cluster read-only
     ("GET", "/api/nodes"): "node:list",
     ("GET", "/api/v1/nodes"): "node:list",
     ("GET", "/api/cluster/stats"): "cluster:stats",
     ("GET", "/api/v1/cluster/stats"): "cluster:stats",
-    # #82 常驻节点会话登记/交接 — 借用任务权限级 (read=list, write/关闭=submit), 不新增权限串。
+    # #82 resident-node session register/handoff — borrows task permission levels (read=list, write/close=submit), no
+    # new permission strings.
     ("POST", "/api/sessions"): "task:submit",
     ("GET", "/api/sessions"): "task:list",
     ("DELETE", "/api/sessions"): "task:submit",
-    # #84 共享会话存储 — 同 #82 借用任务权限级 (read=task:list VIEWER 可读, 写/fork=task:submit)。
+    # #84 shared session store — borrows task permission levels like #82 (read=task:list VIEWER-readable,
+    # write/fork=task:submit).
     ("GET", "/api/v1/session-store"): "task:list",
     ("PUT", "/api/v1/session-store"): "task:submit",
     ("DELETE", "/api/v1/session-store"): "task:submit",
     ("POST", "/api/v1/session-store"): "task:submit",
-    # #84 sandbox 委派 run 查询 — 只读, 同任务列表权限。
+    # #84 sandbox-delegated run query — read-only, same permission as task list.
     ("GET", "/api/v1/runs"): "task:list",
-    # 观测
+    # Observability
     ("GET", "/api/v1/observability/suggestions"): "observability:read",
     ("GET", "/api/v1/observability/alerts"): "observability:read",
-    # P1-6 (审计 §3.4): 观测日志导出含他租户 task, 仅 ADMIN (user:manage 同级敏感)。
+    # P1-6 (audit §3.4): observability log export contains other tenants' tasks — ADMIN only (sensitive like
+    # user:manage).
     ("GET", "/api/v1/observability/logs/export"): "observability:read",
-    # P1-6: Prometheus 指标端点 — VIEWER 只读可读 (集群聚合 + 节点级, 无租户隔离泄露)。
+    # P1-6: Prometheus metrics endpoint — VIEWER read-only (cluster aggregate + per-node, no tenant-isolation leak).
     ("GET", "/api/v1/metrics"): "cluster:stats",
-    ("GET", "/api/v1/nodes/metrics"): "cluster:stats",  # /{node_id}/metrics 前缀命中
-    # P1-6: 配置热加载 — 仅 ADMIN。
+    ("GET", "/api/v1/nodes/metrics"): "cluster:stats",  # matches the /{node_id}/metrics prefix
+    # P1-6: config hot reload — ADMIN only.
     ("POST", "/api/v1/config/reload"): "user:manage",
-    # KV 读 (USER 可查本租户; 写走集群内部 cluster_token)。
-    # GET /api/kv/find/{model_name} — path-param, 由下方前缀匹配命中。
+    # KV read (USER may query its own tenant; writes go over cluster-internal cluster_token).
+    # GET /api/kv/find/{model_name} — path-param, matched by the prefix logic below.
     ("GET", "/api/kv/find"): "kv:read",
     ("GET", "/api/v1/kv/find"): "kv:read",
-    # 推理代理
+    # Inference proxy
     ("POST", "/v1/chat/completions"): "chat:complete",
-    # 用户管理 (仅 ADMIN)
+    # User management (ADMIN only)
     ("POST", "/api/v1/users"): "user:manage",
     ("GET", "/api/v1/users"): "user:manage",
     ("DELETE", "/api/v1/users"): "user:manage",
     ("POST", "/api/v1/users/tokens"): "user:manage",
     ("DELETE", "/api/v1/users/tokens"): "user:manage",
-    # P1-6 (审计 §3.4): 集群内部路由 — 仅 cluster_token (leader/standby/agent 互信),
-    # 用户令牌全拒。CLUSTER_INTERNAL sentinel 不在任何角色权限集 → 用户令牌必拒。
-    # 集群令牌在 _enforce_user_rbac 提前返 "" (role is None) 不经此函数, 不受影响。
+    # P1-6 (audit §3.4): cluster-internal routes — cluster_token only (leader/standby/agent mutual trust);
+    # user tokens are always rejected. The CLUSTER_INTERNAL sentinel is in no role's permission set
+    # → user tokens are necessarily denied. Cluster tokens return "" early in _enforce_user_rbac
+    # (role is None) and never reach this function, so they are unaffected.
     ("POST", "/api/ha/vote"): "CLUSTER_INTERNAL",
     ("POST", "/api/ha/sync-tasks"): "CLUSTER_INTERNAL",
     ("POST", "/api/ha/sync-state"): "CLUSTER_INTERNAL",
@@ -298,23 +304,24 @@ _USER_PATH_PERMISSION_MAP: dict[tuple[str, str], str] = {
     ("POST", "/api/nodes/reject"): "CLUSTER_INTERNAL",
     ("POST", "/api/kv/register"): "CLUSTER_INTERNAL",
     ("POST", "/api/kv/sync"): "CLUSTER_INTERNAL",
-    # issue #52 跨节点 guard 契约 — 3 原语路由鉴权。
-    # 审计链段含跨租户事件 → 仅集群内部 (guard 持 cluster_token 拉, 非用户令牌)。
+    # issue #52 cross-node guard contract — auth for the 3 primitive routes.
+    # Audit chain segments contain cross-tenant events → cluster-internal only (guard pulls with cluster_token, not
+    # user tokens).
     ("GET", "/api/v1/audit/chain"): "CLUSTER_INTERNAL",
-    # 规则纪元读 — USER/VIEWER 可读 (guard reconcile 基线, 无租户泄露)。
+    # Rule epoch read — USER/VIEWER readable (guard reconcile baseline, no tenant leak).
     ("GET", "/api/v1/rules/epoch"): "cluster:stats",
-    # 规则纪元推进 — 仅 ADMIN (集群规则变更, 高敏感)。
+    # Rule epoch advance — ADMIN only (cluster rule change, highly sensitive).
     ("POST", "/api/v1/rules/epoch/advance"): "user:manage",
-    # 纪元广播接收端 (standby/agent) — 集群内部。
+    # Epoch broadcast receiver (standby/agent) — cluster-internal.
     ("POST", "/api/rules/epoch"): "CLUSTER_INTERNAL",
-    # confirm 中继 — 集群内部 (agent/guard 持 cluster_token + MAC)。
+    # Confirm relay — cluster-internal (agent/guard holds cluster_token + MAC).
     ("POST", "/api/confirm"): "CLUSTER_INTERNAL",
-    # confirm 聚合查询 — 仅集群内部 (guard 持 cluster_token)。
+    # Confirm aggregate query — cluster-internal only (guard holds cluster_token).
     ("GET", "/api/v1/confirms"): "CLUSTER_INTERNAL",
 }
 
-# P1-5 (审计 §3.4): 健康检查/文档/根 — 任何令牌放行 (鉴权中间件已豁免, 此处双保险)。
-# 集群内部纯节点级路由 (agent 侧) 不经 master user-RBAC, 不在此列。
+# P1-5 (audit §3.4): health/docs/root — any token allowed (auth middleware already exempts them; double insurance here).
+# Cluster-internal pure node-level routes (agent side) do not go through master user-RBAC and are not listed here.
 _USER_EXEMPT_PATHS = frozenset(
     {
         "/api/health",
@@ -328,32 +335,33 @@ _USER_EXEMPT_PATHS = frozenset(
 )
 
 
-# 用户层路径鉴权 — 查 (method, path) 所需权限, 验角色是否持有。
+# User-plane path authorization — look up the permission required for (method, path), check the role holds it.
 #
-# P1-5 (审计 §3.4) fail-closed: 未登记路径不再默认放行 (旧 fail-open 可让用户令牌
-# 调任意未登记路由)。健康/文档豁免路径白名单放行; 其余未登记 → 拒 (用户令牌不该
-# 到达集群内部路由, 到达即拒, 交调用方提示用 cluster_token)。
-# CLUSTER_INTERNAL sentinel = 仅 cluster_token, 用户令牌任何角色皆拒。
+# P1-5 (audit §3.4) fail-closed: unregistered paths no longer default to allow (the old fail-open let a user
+# token call any unregistered route). Health/docs exempt paths pass via whitelist; everything else unregistered
+# → deny (a user token should never reach cluster-internal routes; deny on arrival, let the caller be told to use
+# cluster_token).
+# CLUSTER_INTERNAL sentinel = cluster_token only; user tokens are denied in every role.
 #
 def check_user_path_access(role: UserRole, path: str, method: str = "GET") -> bool:
     if path in _USER_EXEMPT_PATHS:
         return True
     perm = _USER_PATH_PERMISSION_MAP.get((method, path))
     if perm is None:
-        # 路径前缀匹配 (带 id 的子路径, 如 /api/v1/users/<id>)
+        # Path prefix matching (sub-paths with ids, e.g. /api/v1/users/<id>)
         for (m, p), pm in _USER_PATH_PERMISSION_MAP.items():
             if m == method and (path == p or path.startswith(p + "/")):
                 perm = pm
                 break
-    # F2 / P2-8 (审计 §3.4): 动态 task 子路径 /api/tasks/{task_id}/<op> — op 在尾部, 非固定前缀。
-    # 前缀匹配够不到 (path=/api/tasks/ghost/cancel 不 startswith /api/tasks/cancel/)。
-    # 按 task 父路径 + 尾部 op 联合判定: /api/tasks|/api/v1/tasks 分段后:
-    #   - POST 尾部 op (cancel/migrate/degrade) → 各自写权限 (USER/ADMIN, VIEWER 拒)
-    #   - GET 尾部 op (progress/timeline) 或纯 {task_id} 详情 → 父读权限 task:list (VIEWER 可读)
-    #   - 其他未知 op → perm 仍 None → 下方 fail-closed 拒 (P1-5, 非白名单不继承放行)
-    # 旧 F2 仅覆盖 cancel/migrate/degrade 3 op, GET 读子路径 (progress/timeline) 无登记
-    # → 走 fail-closed (或路由根本未调 RBAC, 见 master_server 补 _enforce_user_rbac)。
-    # P2-8 补全: 尾部 op 全覆盖 — 写 op 各自权限, 读 op 继承父 task:list。
+    # F2 / P2-8 (audit §3.4): dynamic task sub-path /api/tasks/{task_id}/<op> — op is at the tail, not a fixed prefix.
+    # Prefix matching cannot reach it (path=/api/tasks/ghost/cancel does not start with /api/tasks/cancel/).
+    # Decide by task parent path + tail op jointly: after splitting /api/tasks|/api/v1/tasks:
+    #   - POST tail op (cancel/migrate/degrade) → its own write permission (USER/ADMIN, VIEWER denied)
+    #   - GET tail op (progress/timeline) or plain {task_id} detail → parent read permission task:list (VIEWER readable)
+    #   - other unknown ops → perm stays None → fail-closed deny below (P1-5, non-whitelisted does not inherit allow)
+    # Old F2 covered only cancel/migrate/degrade (3 ops); GET read sub-paths (progress/timeline) were unregistered
+    # → fell to fail-closed (or the route never called RBAC at all; see master_server's added _enforce_user_rbac).
+    # P2-8 completion: full tail-op coverage — write ops get their own permission, read ops inherit parent task:list.
     if perm is None and (path.startswith("/api/tasks/") or path.startswith("/api/v1/tasks/")):
         tail = path.rsplit("/", 1)[-1]
         if method in ("POST", "PUT", "DELETE"):
@@ -364,14 +372,14 @@ def check_user_path_access(role: UserRole, path: str, method: str = "GET") -> bo
             }.get(tail)
             if op_perm is not None:
                 perm = op_perm
-        else:  # GET — 读子路径 (progress/timeline) 或纯 {task_id} 详情 → 父读权限
+        else:  # GET — read sub-path (progress/timeline) or plain {task_id} detail → parent read permission
             perm = "task:list"
     if perm is None:
-        # P1-5: fail-closed — 未登记路径拒用户令牌 (不再默认放行)。
+        # P1-5: fail-closed — deny user tokens on unregistered paths (no longer default-allow).
         logger.warning(f"用户 RBAC 未登记路径, fail-closed 拒绝: {method} {path} role={role.value}")
         return False
     if perm == "CLUSTER_INTERNAL":
-        # 仅 cluster_token 可达; 用户令牌任何角色皆拒。
+        # Only reachable with cluster_token; user tokens are denied in every role.
         logger.warning(f"集群内部路由拒用户令牌: {method} {path} role={role.value}")
         return False
     allowed = _USER_ROLE_PERMISSIONS.get(role, frozenset())

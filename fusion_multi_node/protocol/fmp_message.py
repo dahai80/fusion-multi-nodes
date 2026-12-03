@@ -1,13 +1,13 @@
-# FMP 三层协议消息定义 + AES-GCM 加密。
+# FMP three-layer protocol message definitions + AES-GCM encryption.
 #
-# 三层结构:
-# - LinkLayer: 链路层（路由、hop_count、源/目标）
-# - BusinessLayer: 业务层（payload 类型、序列化数据）
-# - ControlLayer: 控制层（心跳、ACK、流控）
+# Three-layer structure:
+# - LinkLayer: link layer (routing, hop_count, source/target)
+# - BusinessLayer: business layer (payload type, serialized data)
+# - ControlLayer: control layer (heartbeat, ACK, flow control)
 #
-# 加密封装:
-# - AES-GCM 全报文加密
-# - 支持预共享密钥模式
+# Encryption:
+# - AES-GCM full-message encryption
+# - Supports pre-shared key mode
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ class ControlType(Enum):
     DISCONNECT = "disconnect"
 
 
-# 链路层 — 路由与跳数控制。
+# Link layer — routing and hop-count control.
 @dataclass
 class FMPLinkLayer:
     source_id: str
@@ -99,7 +99,7 @@ class FMPLinkLayer:
         )
 
 
-# 业务层 — payload 类型与序列化数据。
+# Business layer — payload type and serialized data.
 @dataclass
 class FMPBusinessLayer:
     payload_type: PayloadType
@@ -154,7 +154,7 @@ class FMPBusinessLayer:
         )
 
 
-# 控制层 — 心跳、ACK、流控。
+# Control layer — heartbeat, ACK, flow control.
 @dataclass
 class FMPControlLayer:
     control_type: ControlType
@@ -183,7 +183,7 @@ class FMPControlLayer:
         )
 
 
-# FMP 完整消息 — 三层封装。
+# Complete FMP message — three-layer envelope.
 @dataclass
 class FMPMessage:
     message_id: str
@@ -236,7 +236,7 @@ class FMPMessage:
             encrypted=d.get("encrypted", False),
         )
 
-    # 序列化为二进制帧: [MAGIC][VERSION][FLAGS][PAYLOAD_LEN][RESERVED][PAYLOAD]
+    # Serialize to binary frame: [MAGIC][VERSION][FLAGS][PAYLOAD_LEN][RESERVED][PAYLOAD]
     #
     # FLAGS: bit0=encrypted, bit1=msgpack(1)/json(0)
     #
@@ -266,7 +266,7 @@ class FMPMessage:
         )
         return header + payload_bytes
 
-    # 从二进制帧反序列化。
+    # Deserialize from binary frame.
     @classmethod
     def deserialize(cls, data: bytes) -> FMPMessage:
         if len(data) < FMP_HEADER_SIZE:
@@ -331,7 +331,7 @@ class KVCacheSyncMessage:
         )
 
 
-# AES-GCM 加密器。
+# AES-GCM encryptor.
 class FMPCrypto:
     def __init__(self, key: bytes | None = None):
         if key and len(key) != 32:

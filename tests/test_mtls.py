@@ -1,10 +1,11 @@
-# P1-G mTLS 传输层测试 — 真实 TCP 端口双向证书认证。
+# P1-G mTLS transport layer tests — mutual certificate auth over real TCP ports.
 #
-# 验收: 节点带证书互连, 无证书拒绝, 非集群 CA 签名拒绝。
-# mTLS 关: 集群内 httpx/http 互连受证书保护, 无证书节点握手即拒 (到不了 ASGI)。
+# Acceptance: nodes with certs connect, cert-less clients are rejected, certs signed by another CA are rejected.
+# mTLS on: in-cluster httpx/http connections are cert-protected; cert-less nodes are rejected at the handshake (never
+# reaching ASGI).
 #
-# 真实端口: 起 AgentServer 真 uvicorn (localhost:0 系统分配端口), 非 ASGITransport。
-# 清理: 测试结束删临时 CA 目录 (过程数据规则 — 只留最终输出件+日志)。
+# Real ports: start AgentServer on real uvicorn (localhost:0 system-assigned port), not ASGITransport.
+# Cleanup: delete the temp CA dir at test end (process-data rule — keep only final outputs + logs).
 
 from __future__ import annotations
 
@@ -27,10 +28,10 @@ def _free_port() -> int:
     return port
 
 
-# 生成集群 CA + master/worker 两节点叶证书, 返回 env 映射。
+# Generate a cluster CA + leaf certs for master/worker nodes, returning the env mapping.
 #
-# P2-1: provision_node 传 ip="127.0.0.1" → 叶证书 SAN 含 IPAddress, 使
-# client_ssl_context check_hostname=True 下连 127.0.0.1 可校验对端身份。
+# P2-1: provision_node with ip="127.0.0.1" -> the leaf cert SAN includes IPAddress so that
+# client_ssl_context check_hostname=True can verify the peer identity when connecting to 127.0.0.1.
 #
 def _provision_cluster(tmpdir: Path) -> dict[str, str]:
     ca_dir = tmpdir / "ca"
@@ -43,7 +44,7 @@ def _provision_cluster(tmpdir: Path) -> dict[str, str]:
     return {"ca_cert": ca_cert, "ca_key": ca_key, "nodes": nodes}
 
 
-# 设 mTLS env 开关 + 指定节点的证书路径。
+# Set the mTLS env toggle + the given node's cert paths.
 def _set_mtls_env(monkeypatch, provisioned: dict[str, str], node_id: str) -> None:
     monkeypatch.setenv("FUSION_MTLS_ENABLED", "1")
     monkeypatch.setenv("FUSION_MTLS_CA_CERT", provisioned["ca_cert"])
@@ -70,7 +71,7 @@ def _clear_mtls_env(monkeypatch) -> None:
 
 async def _start_agent_server(server: AgentServer, host: str, port: int) -> asyncio.Task:
     task = asyncio.create_task(server.start(host=host, port=port))
-    # 轮询健康端点就绪
+    # Poll the health endpoint until ready
     for _ in range(100):
         await asyncio.sleep(0.05)
         try:
@@ -79,7 +80,7 @@ async def _start_agent_server(server: AgentServer, host: str, port: int) -> asyn
             urllib.request.urlopen(f"http://{host}:{port}/api/health", timeout=0.5)
         except Exception:
             try:
-                # mTLS 下 health 也需 https — 用 socket 探活
+                # health needs https under mTLS — probe liveness via socket
                 with socket.create_connection((host, port), timeout=0.3):
                     pass
                 break
@@ -89,9 +90,9 @@ async def _start_agent_server(server: AgentServer, host: str, port: int) -> asyn
     return task
 
 
-# mTLS 双向认证 — 真实端口握手验证。
+# mTLS mutual auth — handshake verification on real ports.
 class TestMtlsTransport:
-    # provision_cluster + provision_node 生成 CA + 叶证书, 节点 CN/role 写入证书 O。
+    # provision_cluster + provision_node generate the CA + leaf certs; node CN/role is written into the cert O.
     @pytest.mark.asyncio
     async def test_provision_cluster_generates_ca_and_leaves(self, tmp_path):
         ca_cert, ca_key = mtls_mod.provision_cluster(str(tmp_path / "ca"))
@@ -106,8 +107,8 @@ class TestMtlsTransport:
         assert cn == "node-x"
         assert org == "worker"
 
-    # P2-1: provision_node 传 ip → 叶证书 SAN 含 DNSName+IPAddress;
-    # client_ssl_context check_hostname=True 开 (校验对端身份)。无 ip 仅 DNSName SAN。
+    # P2-1: provision_node with ip -> the leaf cert SAN includes DNSName+IPAddress;
+    # client_ssl_context check_hostname=True enabled (verifies peer identity). Without ip, only a DNSName SAN.
     @pytest.mark.asyncio
     async def test_p2_1_node_cert_has_san_and_hostname_check(self, tmp_path, monkeypatch):
         import importlib
@@ -116,7 +117,7 @@ class TestMtlsTransport:
         from cryptography import x509
 
         ca_cert, ca_key = mtls_mod.provision_cluster(str(tmp_path / "ca"))
-        # 1) 带 ip → SAN 含 DNSName + IPAddress
+        # 1) With ip -> SAN includes DNSName + IPAddress
         cert_ip, _ = mtls_mod.provision_node(
             "node-ip", "worker", ca_cert, ca_key, str(tmp_path / "node-ip"), ip="10.0.0.5"
         )
@@ -126,13 +127,13 @@ class TestMtlsTransport:
         san_ips = san_ext.value.get_values_for_type(x509.IPAddress)
         assert "node-ip" in san_names
         assert ipmod.ip_address("10.0.0.5") in san_ips
-        # 2) 无 ip → SAN 仅 DNSName, 无 IPAddress
+        # 2) Without ip -> SAN only DNSName, no IPAddress
         cert_noip, _ = mtls_mod.provision_node("node-noip", "worker", ca_cert, ca_key, str(tmp_path / "node-noip"))
         leaf_noip = x509.load_pem_x509_certificate(Path(cert_noip).read_bytes())
         san_noip = leaf_noip.extensions.get_extension_for_class(x509.SubjectAlternativeName)
         assert "node-noip" in san_noip.value.get_values_for_type(x509.DNSName)
         assert san_noip.value.get_values_for_type(x509.IPAddress) == []
-        # 3) client_ssl_context check_hostname=True (SAN 就位后开, 旧实现 False)
+        # 3) client_ssl_context check_hostname=True (enabled once SAN is in place; the old implementation used False)
         _set_mtls_env(monkeypatch, _provision_cluster(tmp_path), "worker-1")
         importlib.reload(mtls_mod)
         _set_mtls_env(monkeypatch, _provision_cluster(tmp_path), "worker-1")
@@ -141,24 +142,24 @@ class TestMtlsTransport:
         _clear_mtls_env(monkeypatch)
         importlib.reload(mtls_mod)
 
-    # 带集群 CA 签名证书的客户端可连; 无证书客户端 TLS 握手失败 (到不了 ASGI)。
+    # Clients with cluster-CA-signed certs connect; cert-less clients fail the TLS handshake (never reaching ASGI).
     @pytest.mark.asyncio
     async def test_cert_client_connects_no_cert_rejected(self, tmp_path, monkeypatch):
         prov = _provision_cluster(tmp_path)
-        # agent 用 worker-1 证书启动 (要求对端客户端证书)
+        # agent starts with the worker-1 cert (requires a client cert from the peer)
         _set_mtls_env(monkeypatch, prov, "worker-1")
-        # server_ssl_context 读 env → reload module 函数
+        # server_ssl_context reads env -> reload the module functions
         import importlib
 
         importlib.reload(mtls_mod)
         _set_mtls_env(monkeypatch, prov, "worker-1")
 
         server = AgentServer(shared_token="test-token")
-        server._rate_limiter = None  # 禁速率限制干扰
+        server._rate_limiter = None  # Disable rate-limit interference
         port = _free_port()
         serve_task = await _start_agent_server(server, "127.0.0.1", port)
         try:
-            # 1) 带 master-1 证书的客户端 → 200
+            # 1) Client with the master-1 cert -> 200
             ctx = mtls_mod.client_ssl_context()
             assert ctx is not None
             async with httpx.AsyncClient(verify=ctx, timeout=5.0) as client:
@@ -168,7 +169,7 @@ class TestMtlsTransport:
                 )
                 assert resp.status_code == 200
 
-            # 2) 无证书客户端 → TLS 握手失败 (ConnectError / SSLError)
+            # 2) Cert-less client -> TLS handshake failure (ConnectError / SSLError)
             with pytest.raises((httpx.ConnectError, Exception)) as ei:
                 async with httpx.AsyncClient(timeout=3.0) as bare:
                     await bare.get(
@@ -186,7 +187,7 @@ class TestMtlsTransport:
             _clear_mtls_env(monkeypatch)
             importlib.reload(mtls_mod)
 
-    # 对端证书由别的 CA 签名 → 校验失败 (client 不信任)。
+    # Peer cert signed by another CA -> validation fails (client does not trust it).
     @pytest.mark.asyncio
     async def test_non_cluster_ca_cert_rejected(self, tmp_path, monkeypatch):
         prov = _provision_cluster(tmp_path)
@@ -201,7 +202,7 @@ class TestMtlsTransport:
         port = _free_port()
         serve_task = await _start_agent_server(server, "127.0.0.1", port)
         try:
-            # 另起一套独立 CA + 签一个叶证书 — 与集群 CA 无关
+            # Stand up an independent CA + sign a leaf cert — unrelated to the cluster CA
             rogue_dir = tmp_path / "rogue"
             rogue_ca, rogue_key = mtls_mod.provision_cluster(str(rogue_dir))
             rogue_cert, rogue_key_leaf = mtls_mod.provision_node(
@@ -214,7 +215,7 @@ class TestMtlsTransport:
             rogue_ctx.check_hostname = False
             rogue_ctx.verify_mode = ssl.CERT_REQUIRED
             rogue_ctx.load_verify_locations(rogue_ca)
-            # 集群端信任 prov CA, 不信任 rogue CA → 握手失败
+            # The cluster side trusts the prov CA, not the rogue CA -> handshake fails
             with pytest.raises(Exception):
                 async with httpx.AsyncClient(verify=rogue_ctx, timeout=3.0) as client:
                     await client.get(
@@ -231,7 +232,7 @@ class TestMtlsTransport:
             _clear_mtls_env(monkeypatch)
             importlib.reload(mtls_mod)
 
-    # mTLS 关 → scheme=http, client_kwargs={} (不破坏现有 http 行为)。
+    # mTLS off -> scheme=http, client_kwargs={} (existing http behavior untouched).
     @pytest.mark.asyncio
     async def test_mtls_disabled_defaults_http(self, monkeypatch):
         _clear_mtls_env(monkeypatch)
@@ -241,13 +242,13 @@ class TestMtlsTransport:
         assert mtls_mod.client_ssl_context() is None
 
 
-# 细粒度权限 — ASGITransport, 强制模式 (enforce=True)。
+# Fine-grained permissions — ASGITransport, enforce mode (enforce=True).
 #
-# 验收: master 角色可 execute+cancel; worker 可 execute 不可 cancel;
-# 缺 X-Node-Id → 403; 越界 → 403。
+# Acceptance: master role can execute+cancel; worker can execute but not cancel;
+# missing X-Node-Id -> 403; out-of-scope -> 403.
 #
 class TestFineGrainedPermission:
-    # master 头 → /api/execute 200, /api/tasks/cancel 404 (无任务但过权限, 非 403)。
+    # master headers -> /api/execute 200, /api/tasks/cancel 404 (no such task but past the permission check, not 403).
     @pytest.mark.asyncio
     async def test_master_can_execute_and_cancel(self):
         from httpx import ASGITransport, AsyncClient
@@ -270,7 +271,7 @@ class TestFineGrainedPermission:
             backend=FakeBackend(),
         )
         server = AgentServer(agent=agent, shared_token="t")
-        server._permission_enforce = True  # 强制模式 (模拟 mTLS 开)
+        server._permission_enforce = True  # Enforce mode (simulating mTLS on)
         server._rate_limiter = None
         hdr = {"Authorization": "Bearer t", "X-Node-Id": "master", "X-Node-Role": "master"}
         transport = ASGITransport(app=server.app)
@@ -282,7 +283,7 @@ class TestFineGrainedPermission:
             )
             assert resp.status_code == 200, resp.text
 
-    # worker 头 → /api/tasks/cancel 403 (TASK_CANCEL 不在 WORKER 权限集)。
+    # worker headers -> /api/tasks/cancel 403 (TASK_CANCEL is not in the WORKER permission set).
     @pytest.mark.asyncio
     async def test_worker_cannot_cancel(self):
         from httpx import ASGITransport, AsyncClient
@@ -302,7 +303,7 @@ class TestFineGrainedPermission:
             resp = await client.post("/api/tasks/cancel", json={"task_id": "x"}, headers=hdr)
             assert resp.status_code == 403, resp.text
 
-    # worker 头 → /api/execute 200 (TASK_EXECUTE 在 WORKER 权限集)。
+    # worker headers -> /api/execute 200 (TASK_EXECUTE is in the WORKER permission set).
     @pytest.mark.asyncio
     async def test_worker_can_execute(self):
         from httpx import ASGITransport, AsyncClient
@@ -337,7 +338,7 @@ class TestFineGrainedPermission:
             )
             assert resp.status_code == 200, resp.text
 
-    # 强制模式缺 X-Node-Id → 403。
+    # Enforce mode missing X-Node-Id -> 403.
     @pytest.mark.asyncio
     async def test_enforce_missing_node_id_403(self):
         from httpx import ASGITransport, AsyncClient
@@ -360,7 +361,7 @@ class TestFineGrainedPermission:
             )
             assert resp.status_code == 403, resp.text
 
-    # 兼容模式 (enforce=False) 无 X-Node-Id → 放行 (现有测试/CLI 无头)。
+    # Compat mode (enforce=False) without X-Node-Id -> allowed (existing tests/CLIs send no header).
     @pytest.mark.asyncio
     async def test_compatible_no_header_allows(self):
         from httpx import ASGITransport, AsyncClient

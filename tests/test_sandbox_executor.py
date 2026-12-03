@@ -1,4 +1,4 @@
-# SandboxExecutor + MetalCryptoBackend 单元测试。
+# SandboxExecutor + MetalCryptoBackend unit tests.
 
 import os
 
@@ -57,7 +57,7 @@ async def test_execute_in_sandbox_echo(executor):
 
 @pytest.mark.asyncio
 async def test_execute_in_sandbox_timeout():
-    # CI (Linux 无 CAP_SYS_ADMIN) unshare 运行时失败 → 超时路径不可测, 跳过。
+    # CI (Linux without CAP_SYS_ADMIN) unshare fails at runtime → timeout path untestable, skip.
     cfg = SandboxConfig(execution_timeout=1)
     ex = SandboxExecutor(cfg)
     if ex.backend == "unshare":
@@ -79,7 +79,7 @@ async def test_execute_in_sandbox_not_found(executor):
 
 @pytest.mark.asyncio
 async def test_execute_in_sandbox_cwd_env(executor):
-    # #79: cwd + env 透传 — pwd 输出指定目录, env 注入自定义变量。
+    # #79: cwd + env passthrough — pwd prints the designated directory, env injects custom variables.
     import tempfile
 
     with tempfile.TemporaryDirectory() as td:
@@ -136,22 +136,22 @@ class TestMetalCryptoBackend:
         assert decrypted == plaintext
 
 
-# P2-9 (审计 §6.2): apply_limits setrlimit 未调 — 子进程 rlimit 根本未应用。
+# P2-9 (audit §6.2): apply_limits never called setrlimit — child-process rlimits were never applied.
 #
-# 修复: SandboxConfig.enforce_rlimits + execute_in_sandbox preexec_fn (仅子进程)。
-# 验证: rlimit 加到子进程 (非主进程), 0=不限 no-op, AgentConfig knob 桥接。
+# Fix: SandboxConfig.enforce_rlimits + execute_in_sandbox preexec_fn (child process only).
+# Verifies: rlimit applied to the child (not the main process), 0=unlimited no-op, AgentConfig knob bridging.
 #
 class TestP2_9RlimitsSubprocessOnly:
     @pytest.mark.asyncio
     async def test_rlimits_apply_to_subprocess(self):
-        # enforce_rlimits=True + max_memory_mb=16 → 子进程 RLIMIT_AS=16MB。
-        # 子进程尝试分配 64MB → 应 MemoryError/被限 (exit_code != 0, 非正常 0)。
-        # 仅 python-resource 后端可测 (sandbox-exec/unshare 走 OS profile, 跳过)。
+        # enforce_rlimits=True + max_memory_mb=16 → child RLIMIT_AS=16MB.
+        # Child attempts a 64MB allocation → should MemoryError / be limited (exit_code != 0, not a clean 0).
+        # Only testable with the python-resource backend (sandbox-exec/unshare use OS profiles, skip).
         cfg = SandboxConfig(max_memory_mb=16, enforce_rlimits=True, execution_timeout=10)
         ex = SandboxExecutor(cfg)
         if ex.backend != "python-resource":
             pytest.skip(f"非 python-resource 后端 ({ex.backend}), rlimit 路径不适用")
-        # 子进程尝试分配超限内存: python -c 分配 64MB, 成功 exit 0, 失败 exit 1。
+        # child attempts an over-limit allocation: python -c allocates 64MB, success exit 0, failure exit 1.
         probe_cmd = [
             "python3",
             "-c",
@@ -162,8 +162,8 @@ class TestP2_9RlimitsSubprocessOnly:
 
     @pytest.mark.asyncio
     async def test_rlimits_disabled_no_op(self):
-        # enforce_rlimits=False (默认) → 无 preexec_fn → 子进程无 rlimit → 分配 64MB 成功 exit 0。
-        # 验证默认不误伤 (保既有行为, 0=不限)。
+        # enforce_rlimits=False (default) → no preexec_fn → child has no rlimit → 64MB allocation succeeds with exit 0.
+        # Verifies the default does not misfire (preserves existing behavior, 0=unlimited).
         cfg = SandboxConfig(max_memory_mb=16, enforce_rlimits=False, execution_timeout=10)
         ex = SandboxExecutor(cfg)
         if ex.backend != "python-resource":
@@ -178,14 +178,16 @@ class TestP2_9RlimitsSubprocessOnly:
 
     @pytest.mark.asyncio
     async def test_main_process_not_limited(self):
-        # P2-9 关键约束: rlimit 仅子进程, 不碰主推理进程 (不误杀单长跑 agent)。
-        # 验证: 跑带 rlimit 子进程后, 主进程仍能分配大块 (未被 setrlimit 影响)。
+        # P2-9 key constraint: rlimit applies to the child only, never the main inference process (must not kill a
+        # long-running agent).
+        # Verifies: after running an rlimited child, the main process can still allocate large blocks (unaffected by
+        # setrlimit).
         cfg = SandboxConfig(max_memory_mb=16, enforce_rlimits=True, execution_timeout=10)
         ex = SandboxExecutor(cfg)
         if ex.backend != "python-resource":
             pytest.skip(f"非 python-resource 后端 ({ex.backend}), rlimit 路径不适用")
         await ex.execute_in_sandbox("p2-9-main", ["echo", "child-ran"])
-        # 主进程尝试分配 64MB — 应成功 (主进程未受限)。
+        # main process attempts a 64MB allocation — should succeed (main process unrestricted).
         try:
             _probe = bytearray(64 * 1024 * 1024)
             del _probe
@@ -193,7 +195,7 @@ class TestP2_9RlimitsSubprocessOnly:
             pytest.fail("主进程被子进程 rlimit 误限 (应仅子进程)")
 
     def test_agent_config_knob_zero_no_enforce(self):
-        # AgentConfig knob 默认 0 → build_subprocess_sandbox_config: enforce=False (不限)。
+        # AgentConfig knob default 0 → build_subprocess_sandbox_config: enforce=False (unlimited).
         from fusion_multi_node.agent.node_agent import AgentConfig, NodeAgent
 
         cfg = AgentConfig()
@@ -206,7 +208,7 @@ class TestP2_9RlimitsSubprocessOnly:
         assert sb_cfg.max_cpu_seconds == 0
 
     def test_agent_config_knob_positive_enforce(self):
-        # AgentConfig knob >0 → enforce=True, 字段桥接对 (仅 mem/cpu, nproc/disk=0)。
+        # AgentConfig knob >0 → enforce=True, field bridging correct (mem/cpu only, nproc/disk=0).
         from fusion_multi_node.agent.node_agent import AgentConfig, NodeAgent
 
         cfg = AgentConfig(task_mem_limit_mb=512, task_cpu_quota=120)
@@ -215,6 +217,6 @@ class TestP2_9RlimitsSubprocessOnly:
         assert sb_cfg.enforce_rlimits is True
         assert sb_cfg.max_memory_mb == 512
         assert sb_cfg.max_cpu_seconds == 120
-        # nproc/disk 不在 AgentConfig 暴露 → 传 0 (_apply_rlimits_in_child 跳过)。
+        # nproc/disk not exposed on AgentConfig → pass 0 (_apply_rlimits_in_child skips them).
         assert sb_cfg.max_processes == 0
         assert sb_cfg.max_disk_mb == 0

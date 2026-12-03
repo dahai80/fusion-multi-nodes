@@ -1,10 +1,10 @@
-# P2-6 (审计 §5.10): 选举 _lock 持锁内 await HTTP + fsync 移锁外 单元测试。
+# P2-6 (audit §5.10): election _lock unit tests — awaiting HTTP while holding the lock, and moving fsync out of it.
 #
-# 验证锁内快照 + 锁外 I/O 范式:
-# - _start_election: send_vote_request (HTTP) + _persist_state_async (fsync) 不持 _lock
-# - handle_vote_request: _persist_state_async 不持 _lock
-# - receive_heartbeat: _persist_state_async 不持 _lock
-# - _broadcast_heartbeat: send_heartbeat (HTTP) 不持 _lock
+# Verifies the snapshot-inside-lock + I/O-outside-lock pattern:
+# - _start_election: send_vote_request (HTTP) + _persist_state_async (fsync) do not hold _lock
+# - handle_vote_request: _persist_state_async does not hold _lock
+# - receive_heartbeat: _persist_state_async does not hold _lock
+# - _broadcast_heartbeat: send_heartbeat (HTTP) does not hold _lock
 
 from __future__ import annotations
 
@@ -30,10 +30,10 @@ def _make_election(tmp_path: Path, send_vote=None, send_heartbeat=None) -> Maste
     return e
 
 
-# P2-6: HTTP/fsync 移锁外 — I/O 执行期间 _lock.locked() 须为 False。
+# P2-6: HTTP/fsync moved out of the lock — _lock.locked() must be False while I/O executes.
 class TestP2_6ElectionLockOutsideIO:
     async def test_p2_6_start_election_http_and_fsync_outside_lock(self, tmp_path):
-        # send_vote 回调 + persist 期间 _lock 不应持锁。
+        # _lock must not be held during the send_vote callback or persist.
         persist_locked: list[bool] = []
         vote_locked: list[bool] = []
 
@@ -45,13 +45,13 @@ class TestP2_6ElectionLockOutsideIO:
             return VoteResponse(term=req.term, vote_granted=True, voter_id=peer)
 
         e = _make_election(tmp_path, send_vote=fake_vote)
-        e._persist_state_async = fake_persist  # 替换锁外落盘
+        e._persist_state_async = fake_persist  # Replace the out-of-lock persistence
         e.state = ElectionState.FOLLOWER
-        # 已知 2 对端 + 自身 = 3, 多数 2; 两票均授 → 胜出 (走完 _become_leader)。
+        # 2 known peers + self = 3, majority 2; both votes granted -> wins (runs through _become_leader).
         await e._start_election()
 
         assert e.state == ElectionState.LEADER
-        # 两次拉票期间锁均释放; 一次 persist 期间锁释放。
+        # The lock is released during both vote rounds and during each persist.
         assert len(vote_locked) == 2 and all(not lk for lk in vote_locked), f"P2-6 拉票持锁: {vote_locked}"
         assert len(persist_locked) >= 1 and all(not lk for lk in persist_locked), f"P2-6 落盘持锁: {persist_locked}"
 
@@ -63,7 +63,7 @@ class TestP2_6ElectionLockOutsideIO:
 
         e = _make_election(tmp_path)
         e._persist_state_async = fake_persist
-        # term 跃迁 (>0) 触发 need_persist, 投票亦 need_persist。
+        # A term jump (>0) triggers need_persist; voting also needs persist.
         req = VoteRequest(term=1, candidate_id="node-2", candidate_priority=5)
         resp = await e.handle_vote_request(req)
 
@@ -91,7 +91,7 @@ class TestP2_6ElectionLockOutsideIO:
             heartbeat_locked.append(e._lock.locked())
 
         e = _make_election(tmp_path, send_heartbeat=fake_heartbeat)
-        # 锁外推心跳 — peers 快照由调用方传入。
+        # Heartbeat pushed outside the lock — the peers snapshot is passed in by the caller.
         await e._broadcast_heartbeat(["node-2", "node-3"])
 
         assert len(heartbeat_locked) == 2 and all(not lk for lk in heartbeat_locked), (
@@ -99,7 +99,8 @@ class TestP2_6ElectionLockOutsideIO:
         )
 
     async def test_p2_6_persist_actually_writes_disk(self, tmp_path):
-        # 落盘移锁外后仍须真正写盘 (语义不变, 仅不持锁)。
+        # Even moved out of the lock, persistence must still actually write (semantics unchanged, only the lock is
+        # dropped).
         e = _make_election(tmp_path)
         e.current_term = 7
         e.voted_for = "node-2"

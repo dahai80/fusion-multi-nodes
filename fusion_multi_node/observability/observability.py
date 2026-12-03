@@ -1,9 +1,9 @@
-# Cluster Observability — 全集群统一可观测模块。
+# Cluster Observability — unified observability module for the whole cluster.
 #
-# 核心能力：
-# - 全集群统一日志聚合
-# - 指标监控（内存/推理TPS/网络RTT/会话耗时）
-# - 告警体系（节点离线/长任务卡死/内存爆满）
+# Core capabilities:
+# - Cluster-wide unified log aggregation
+# - Metric monitoring (memory / inference TPS / network RTT / session duration)
+# - Alerting (node offline / long-task stall / memory exhaustion)
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ class LogLevel(Enum):
         }[self]
 
 
-# 指标数据点。
+# Metric data point.
 @dataclass
 class MetricPoint:
     timestamp: float
@@ -62,7 +62,7 @@ class MetricPoint:
     tags: dict[str, str] = field(default_factory=dict)
 
 
-# 告警定义。
+# Alert definition.
 @dataclass
 class Alert:
     alert_id: str
@@ -75,7 +75,7 @@ class Alert:
     resolved_at: float = 0.0
 
 
-# 日志条目。
+# Log entry.
 @dataclass
 class LogEntry:
     timestamp: float
@@ -86,30 +86,32 @@ class LogEntry:
     task_id: str = ""
 
 
-# 集群可观测模块 — 监控、日志、告警聚合。
+# Cluster observability module — metrics, logs, and alert aggregation.
 class ClusterObservability:
     def __init__(self, retention_hours: float = 168.0, persist: bool = False):
         self.retention_seconds = retention_hours * 3600
         self.metrics: collections.deque = collections.deque(maxlen=10000)
         self.alerts: collections.deque = collections.deque(maxlen=10000)
         self.logs: collections.deque = collections.deque(maxlen=50000)
-        # 与 metrics 同 maxlen 对齐, 避免 metrics 丢弃旧条目后时间索引错位 (AR审计 P2 无界增长)
+        # Same maxlen as metrics, prevents the time index from drifting after metrics drops old entries (AR audit P2
+        # unbounded growth)
         self._metric_times: collections.deque = collections.deque(maxlen=10000)
         self._alert_handlers: list[Callable] = []
         self._running = False
         self._cleanup_task: asyncio.Task | None = None
-        # P2-12 (审计 §6.5): 可观测 deque 持久化 (默认 False 重启即失维持现状)。
-        # persist=True 则 save()/load() 落盘 JSONL, 限最近 maxlen 条 (与 deque 一致)。
-        # FUSION_OBSERVABILITY_FILE 覆盖路径; 默认 ~/.fusion/multi-node/observability.jsonl。
+        # P2-12 (audit §6.5): observability deque persistence (default False, lost on restart, keeps the status quo).
+        # With persist=True, save()/load() write JSONL to disk, capped at the most recent maxlen entries (matching the
+        # deque).
+        # FUSION_OBSERVABILITY_FILE overrides the path; default ~/.fusion/multi-node/observability.jsonl.
         self.persist = persist
         self._persist_path = os.environ.get(
             "FUSION_OBSERVABILITY_FILE",
             str(os.path.join(os.path.expanduser("~"), ".fusion", "multi-node", "observability.jsonl")),
         )
 
-    # ── 指标收集 ──
+    # ── Metric collection ──
 
-    # 记录指标。
+    # Record a metric.
     def record_metric(
         self,
         node_id: str,
@@ -129,7 +131,7 @@ class ClusterObservability:
         )
         self._metric_times.append(ts)
 
-    # 查询指标 — 使用时间索引加速 since 过滤。
+    # Query metrics — uses the time index to accelerate since filtering.
     def get_metrics(
         self,
         name: str,
@@ -152,18 +154,20 @@ class ClusterObservability:
                 break
         return results
 
-    # 获取最新指标值。
+    # Get the latest metric value.
     def get_latest_metric(self, name: str, node_id: str = "") -> MetricPoint | None:
         for m in reversed(self.metrics):
             if m.metric_name == name and (not node_id or m.node_id == node_id):
                 return m
         return None
 
-    # ── P2-12 持久化 ──
+    # ── P2-12 persistence ──
 
-    # P2-12: 落盘 metrics + alerts + logs (JSONL, 限最近 maxlen 条)。
-    # 原子 tmp+replace+fsync (对齐 config.py 范式)。事件总线不持久化 (SSE 实时语义)。
-    # persist=False → no-op。写失败降级 warning 不拖垮主路径 (审计主路径不被拖垮)。
+    # P2-12: persist metrics + alerts + logs (JSONL, capped at the most recent maxlen entries).
+    # Atomic tmp+replace+fsync (mirrors the config.py pattern). The event bus is not persisted (SSE real-time
+    # semantics).
+    # persist=False → no-op. Write failures degrade to warning without dragging down the main path (audit: main path
+    # unharmed).
     #
     def save(self) -> bool:
         if not self.persist:
@@ -231,8 +235,8 @@ class ClusterObservability:
             logger.warning(f"P2-12 可观测数据落盘失败 (继续内存模式): {e}")
             return False
 
-    # P2-12: 启动恢复 — 从 JSONL 读回 metrics/alerts/logs。
-    # persist=False → no-op 返 0。文件不存在 → 0 (首启)。返回恢复条数。
+    # P2-12: startup recovery — read metrics/alerts/logs back from JSONL.
+    # persist=False → no-op returning 0. Missing file → 0 (first start). Returns the number of restored entries.
     #
     def load(self) -> int:
         if not self.persist:
@@ -289,9 +293,9 @@ class ClusterObservability:
             logger.warning(f"P2-12 可观测数据恢复失败 (继续空内存模式): {e}")
         return loaded
 
-    # ── 日志管理 ──
+    # ── Log management ──
 
-    # 添加日志条目。
+    # Add a log entry.
     def add_log(self, entry: LogEntry) -> None:
         normalized = LogLevel.from_str(entry.level)
         entry.level = normalized.value
@@ -305,7 +309,7 @@ class ClusterObservability:
                 node_id=entry.node_id,
             )
 
-    # 查询日志。
+    # Query logs.
     def get_logs(
         self,
         node_id: str = "",
@@ -326,7 +330,7 @@ class ClusterObservability:
                 break
         return results
 
-    # Master侧全节点日志汇总 — 按node_id分组返回。
+    # Master-side log aggregation across all nodes — grouped by node_id.
     def collect_node_logs(
         self,
         node_ids: list[str] | None = None,
@@ -351,9 +355,9 @@ class ClusterObservability:
         logger.debug(f"collect_node_logs: {len(result)} nodes, {sum(len(v) for v in result.values())} entries")
         return dict(result)
 
-    # ── 告警管理 ──
+    # ── Alert management ──
 
-    # 创建告警。
+    # Create an alert.
     def create_alert(
         self,
         severity: str,
@@ -378,7 +382,7 @@ class ClusterObservability:
                 logger.error(f"告警处理异常: {e}")
         return alert
 
-    # 解决告警。
+    # Resolve an alert.
     def resolve_alert(self, alert_id: str) -> bool:
         for alert in self.alerts:
             if alert.alert_id == alert_id and not alert.resolved:
@@ -387,27 +391,28 @@ class ClusterObservability:
                 return True
         return False
 
-    # 获取活跃告警。
+    # Get active alerts.
     def get_active_alerts(self, severity: str = "") -> list[Alert]:
         return [a for a in self.alerts if not a.resolved and (not severity or a.severity == severity)]
 
-    # 注册告警处理器。
+    # Register an alert handler.
     def on_alert(self, handler: Callable) -> None:
         self._alert_handlers.append(handler)
 
-    # ── 告警规则引擎 ──
+    # ── Alert rule engine ──
 
-    # 检查告警规则。
+    # Check alert rules.
     #
-    # P0-8: 每 tick 调用 (接 master 健康循环), 须去重 — 同 (node_id, title)
-    # 已有活跃告警则跳过, 否则每 10s 刷一条, deque 被同质告警灌满。
+    # P0-8: called every tick (wired to the master health loop); must deduplicate — skip if an active
+    # alert with the same (node_id, title) exists, otherwise one is created every 10s and the deque
+    # floods with homogeneous alerts.
     #
     async def check_alert_rules(self, nodes: dict[str, Any]) -> list[Alert]:
         new_alerts = []
         active_keys = {(a.node_id, a.title) for a in self.alerts if not a.resolved}
 
         for node_id, node in nodes.items():
-            # 节点离线
+            # Node offline
             if node.get("status") == "offline":
                 title = f"节点离线: {node_id}"
                 if (node_id, title) not in active_keys:
@@ -420,7 +425,7 @@ class ClusterObservability:
                     new_alerts.append(alert)
                     active_keys.add((node_id, title))
 
-            # 内存不足
+            # Low memory
             mem_available = node.get("available_memory_gb", 0)
             mem_total = node.get("total_memory_gb", 1)
             if mem_total > 0 and mem_available / mem_total < 0.1:
@@ -437,22 +442,22 @@ class ClusterObservability:
 
         return new_alerts
 
-    # ── 统计报表 ──
+    # ── Stats reports ──
 
-    # 生成集群统计报告。
+    # Generate a cluster statistics report.
     def get_cluster_report(self) -> dict[str, Any]:
         now = time.time()
-        since = now - 3600  # 最近1小时
+        since = now - 3600  # last 1 hour
 
-        # 指标统计
+        # Metric stats
         recent_metrics = [m for m in self.metrics if m.timestamp > since]
 
-        # 各节点指标聚合
+        # Per-node metric aggregation
         node_metrics: dict[str, dict[str, list[float]]] = collections.defaultdict(lambda: collections.defaultdict(list))
         for m in recent_metrics:
             node_metrics[m.node_id][m.metric_name].append(m.value)
 
-        # 告警统计
+        # Alert stats
         active_alerts = len(self.get_active_alerts())
         total_alerts = len(self.alerts)
 
@@ -465,15 +470,15 @@ class ClusterObservability:
             "node_summary": {nid: _build_node_summary(metrics) for nid, metrics in node_metrics.items()},
         }
 
-    # ── 生命周期 ──
+    # ── Lifecycle ──
 
-    # 启动可观测模块。
+    # Start the observability module.
     async def start(self) -> None:
         self._running = True
         self._cleanup_task = asyncio.create_task(self._cleanup_loop())
         logger.info("Cluster Observability 已启动")
 
-    # 停止可观测模块。
+    # Stop the observability module.
     async def stop(self) -> None:
         self._running = False
         if self._cleanup_task and not self._cleanup_task.done():
@@ -484,7 +489,7 @@ class ClusterObservability:
                 pass
         logger.info("Cluster Observability 已停止")
 
-    # M8-02 导出日志数据。
+    # M8-02 export log data.
     def export_logs(self, fmt: str = "json", since: float = 0.0, node_id: str = "") -> Any:
         logs = list(self.logs)
         if since:
@@ -511,7 +516,7 @@ class ClusterObservability:
             for l in logs
         ]
 
-    # M8-03 基于告警和日志生成智能优化建议。
+    # M8-03 generate smart optimization suggestions from alerts and logs.
     def generate_optimization_suggestions(self) -> list:
         suggestions = []
         active = [a for a in self.alerts if not a.resolved]
@@ -573,11 +578,11 @@ class ClusterObservability:
 
         return suggestions
 
-    # 定期清理过期数据。
+    # Periodically clean up expired data.
     async def _cleanup_loop(self) -> None:
         try:
             while self._running:
-                await asyncio.sleep(300)  # 每5分钟清理
+                await asyncio.sleep(300)  # cleanup every 5 minutes
                 cutoff = time.time() - self.retention_seconds
                 before_m = len(self.metrics)
                 before_l = len(self.logs)
@@ -595,7 +600,8 @@ class ClusterObservability:
                     f"日志 {before_l}→{len(self.logs)}, "
                     f"告警 {before_a}→{len(self.alerts)}"
                 )
-                # v0.14.0 item 2: 周期 save 防崩溃丢 stop 后数据 (persist=True 时落盘, 复用既有 save)。
+                # v0.14.0 item 2: periodic save prevents a crash from losing data after stop (persists when
+                # persist=True, reuses the existing save).
                 if self.persist:
                     try:
                         self.save()
@@ -605,7 +611,7 @@ class ClusterObservability:
             pass
 
 
-# 构建节点指标摘要。
+# Build a node metric summary.
 def _build_node_summary(metrics: dict) -> dict:
     latency_vals = metrics.get("latency_ms", [])
     tps_vals = metrics.get("tokens_per_sec", [])

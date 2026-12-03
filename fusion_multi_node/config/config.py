@@ -1,4 +1,4 @@
-# Fusion-Multi-Node 配置管理。
+# Fusion-Multi-Node config management.
 
 from __future__ import annotations
 
@@ -14,12 +14,13 @@ from ..agent import AgentConfig
 logger = logging.getLogger(__name__)
 
 
-# 配置项类型/范围校验失败。
+# Config key type/range validation failure.
 class ConfigValidationError(ValueError):
     pass
 
 
-# 已知配置键 → 校验函数。set() 对已知键强制类型/范围, 对未知键保持宽松 (兼容测试/扩展)。
+# Known config keys → validator functions. set() enforces type/range on known keys, stays lenient on unknown keys
+# (tests/extensions).
 def _validate_port(value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ConfigValidationError(f"端口须为整数, 得到 {type(value).__name__}: {value!r}")
@@ -73,7 +74,7 @@ _FIELD_VALIDATORS: dict[str, Any] = {
     "cluster.heartbeat_interval": _validate_positive_float,
     "cluster.report_interval": _validate_positive_float,
     "cluster.master_host": _validate_str,
-    #137: master 监听绑定地址 (空=127.0.0.1 回退; 0.0.0.0 = LAN 可连)。
+    #137: master listen bind address (empty = 127.0.0.1 fallback; 0.0.0.0 = LAN reachable).
     "cluster.bind_host": _validate_str,
     "cluster.name": _validate_str,
     "parallel.pipeline_timeout": _validate_positive_float,
@@ -111,15 +112,16 @@ _FIELD_VALIDATORS: dict[str, Any] = {
 SCHEMA_VERSION = 1
 
 
-# 集群全局配置管理。
+# Cluster-wide config management.
 class ClusterConfig:
     DEFAULT_CONFIG = {
         "schema_version": SCHEMA_VERSION,
         "cluster": {
             "name": "fusion-cluster",
             "master_host": "127.0.0.1",
-            #137: master 监听绑定地址 — 空串 = 沿用 127.0.0.1; 多机部署设 0.0.0.0,
-            # start.sh 读此键, 重启/supervisor 托管不再依赖每次导 FUSION_MULTINODE_HOST。
+            #137: master listen bind address — empty = keep 127.0.0.1; multi-machine deployments set 0.0.0.0.
+            # start.sh reads this key, so restart/supervisor hosting no longer depends on exporting
+            # FUSION_MULTINODE_HOST each time.
             "bind_host": "",
             "master_port": 11452,
             "discovery_port": 11450,
@@ -129,25 +131,30 @@ class ClusterConfig:
             "heartbeat_interval": 3.0,
             "report_interval": 15.0,
         },
-        # #63/#65: 节点角色配置 — agent 注册时带 role, master 调度据此亲和。
-        # worker(默认, 无特殊角色) / general(通用推理) / heavy(大模型/pipeline shard 亲和)。
+        # #63/#65: node role config — agent registers with a role; master scheduling uses it for affinity.
+        # worker (default, no special role) / general (general-purpose inference) / heavy (large-model/pipeline shard
+        # affinity).
         "node": {
             "role": "general",
-            #125: 固定 node_id — 留空 = 启动时随机 node_{uuid8}; 填写则跨重启稳定 (审批/审计可追踪)。
+            #125: fixed node_id — empty = random node_{uuid8} at startup; set it for stability across restarts
+            # (approvals/audits traceable).
             "node_id": "",
         },
-        # P4 HA 选举 — 默认关闭 (单 Master, 向后兼容); 多 Master 部署开启。
-        # peers = 候选 Master node_id 列表; node_id = 本 Master 在选举集群中的标识。
-        # 注意: 选举投票传输层 (集群内 /api/vote 端点) 尚未实现, 现网单 Master 无 HA。
+        # P4 HA election — off by default (single Master, backward compatible); enable for multi-Master deployments.
+        # peers = candidate Master node_id list; node_id = this Master's identity in the election cluster.
+        # Note: the election vote transport (in-cluster /api/vote endpoint) is not implemented; live single-Master has
+        # no HA.
         "ha": {
             "enabled": False,
             "node_id": "",
             "priority": 0,
             "peers": [],
-            # P1-17: leader→standby 全状态同步周期 (秒)。5s→2s 减滞后, 平衡负载。
+            # P1-17: leader→standby full-state sync interval (seconds). 5s→2s reduces lag, balances load.
             "state_sync_interval": 2.0,
-            # #63: HA 模式 — "standby"(默认, 选举单 leader 派发 standby 503) | "active-active"
-            # (双主均派发, 双向 peer 同步 + owner-wins 收敛, 无选举)。默认 standby 向后兼容。
+            # #63: HA mode — "standby" (default, elected single leader dispatches; standby returns 503) |
+            # "active-active"
+            # (both masters dispatch, bidirectional peer sync + owner-wins convergence, no election). Default standby
+            # for backward compat.
             "mode": "standby",
         },
         "parallel": {
@@ -156,30 +163,32 @@ class ClusterConfig:
             "data_parallel_timeout": 120.0,
             "caveman_compress": True,
             "communication": "auto",
-            # #65: pipeline 并行开关。默认 False — 上游 fusion-mlx /distributed/* 未实现
-            # (#621), 启用须上游落地。False 时 submit mode=pipeline 早拒 400 (明确报错,
-            # 不走下游 404)。
+            # #65: pipeline parallelism switch. Default False — upstream fusion-mlx /distributed/* is unimplemented
+            # (#621); enabling requires upstream to land. With False, submit mode=pipeline is rejected early with 400
+            # (explicit error, no downstream 404).
             "pipeline_enabled": False,
-            # #65: pipeline shard 只派发到具备这些角色的节点 (复用 #63 node.role)。
+            # #65: pipeline shards are only dispatched to nodes carrying these roles (reuses #63 node.role).
             "pipeline_shard_roles": ["heavy"],
         },
-        # P1-H 多租户调度 — 每租户最大并发运行任务数 (超额入优先级队列, 非拒绝)。
-        # 0 = 不限。高优先级任务 (priority 数值大) 排队时优先获得空闲节点。
+        # P1-H multi-tenant scheduling — max concurrent running tasks per tenant (excess enters the priority queue, not
+        # rejected).
+        # 0 = unlimited. High-priority tasks (larger priority value) claim idle nodes first while queued.
         "scheduling": {
             "tenant_max_concurrent": 4,
-            # P1-19: 优先级队列长度上限 — 满则 submit 拒入队 (503 集群队列已满)。
-            # 0 = 不限 (向后兼容旧行为); 默认 1000 防过载堆积。
+            # P1-19: priority queue length cap — when full, submit refuses to enqueue (503 cluster queue full).
+            # 0 = unlimited (backward compatible); default 1000 prevents overload pile-up.
             "max_pending_queue": 1000,
-            # #71: X-Idempotency-Key 幂等键存活秒 — 过期键复用即新建任务。默认 86400 (1 天)。
+            # #71: X-Idempotency-Key TTL seconds — an expired key re-used creates a new task. Default 86400 (1 day).
             "idempotency_ttl_seconds": 86400,
         },
-        # #69: cluster drain — 长任务阈值 (秒), timeout 超此的在途任务标记 long_task_active,
-        # --wait 据此超时 (MVP refuse-long, 不做 checkpoint 迁移)。
+        # #69: cluster drain — long-task threshold (seconds); in-flight tasks exceeding it are flagged long_task_active,
+        # and --wait times out based on it (MVP refuse-long, no checkpoint migration).
         "drain": {
             "long_task_threshold_seconds": 300,
         },
-        # P1-13: httpx 连接池限制 — Master 派发/同步 HTTP client 显式 max_connections/max_keepalive。
-        # 0 = 不限 (httpx 默认)。默认按集群规模: max_connections=100, max_keepalive=20。
+        # P1-13: httpx connection pool limits — explicit max_connections/max_keepalive for the Master dispatch/sync HTTP
+        # client.
+        # 0 = unlimited (httpx default). Defaults sized for the cluster: max_connections=100, max_keepalive=20.
         "network": {
             "http_limits": {
                 "max_connections": 100,
@@ -187,21 +196,24 @@ class ClusterConfig:
             },
         },
         "mlx": {
-            #130: fusion-mlx 实际默认端口 11434 (monorepo 固定核心端口); 11432 是 fusion-gateway。
+            #130: fusion-mlx actually defaults to port 11434 (monorepo fixed core port); 11432 is fusion-gateway.
             "fusion_mlx_port": 11434,
             "fusion_mlx_api_key": "",
             "fusion_kb_port": 11434,
             "fusion_desk_port": 9000,
             "model_hub_port": 11435,
         },
-        # P1-3 (审计 §3.7): HTTP 派发/chat 代理/warm_cache 路径 PII 可选脱敏。
-        # 默认 False — LAN 可信保留明文 (零性能损耗); 跨不可信网络段须开 + mTLS。
-        # 开启时 DataScrubber.scrub 应用于 dispatch payload prompt/messages + chat 代理 + warm_cache prompt。
+        # P1-3 (audit §3.7): optional PII scrubbing on HTTP dispatch/chat proxy/warm_cache paths.
+        # Default False — trusted LAN keeps plain text (zero performance cost); cross-untrusted-network segments require
+        # it + mTLS.
+        # When on, DataScrubber.scrub applies to dispatch payload prompt/messages + chat proxy + warm_cache prompt.
         "security": {
             "http_pii_scrub": False,
-            # v0.14.0 item 4: mTLS 节点互信配置段 (默认关, 企业生产须显式开)。
-            # 启动时 mtls.configure_from_config() 把本段写回 env (env 优先兼容旧部署)。
-            # enabled=True 但证书路径不全 → fail-closed raise (不回退明文, GAP-2 不变)。
+            # v0.14.0 item 4: mTLS node mutual-trust config section (default off; enterprise production must enable
+            # explicitly).
+            # At startup mtls.configure_from_config() writes this section back to env (env-first for backward compat
+            # with old deployments).
+            # enabled=True but incomplete cert paths → fail-closed raise (no plain-text fallback, GAP-2 unchanged).
             "mtls": {
                 "enabled": False,
                 "ca_cert": "",
@@ -216,8 +228,9 @@ class ClusterConfig:
             "token_budget": 10_000_000,
             "tool_timeout": 60.0,
         },
-        # #84 集群侧共享会话存储 — agent-studio 跨节点 resume 的 transcript/checkpoint 落盘目录。
-        # 空 = 默认 ~/.fusion/multi-node/session-store (env FUSION_MULTINODE_SESSION_STORE_DIR 覆盖)。
+        # #84 Cluster-side shared session store — on-disk directory for agent-studio cross-node resume
+        # transcripts/checkpoints.
+        # Empty = default ~/.fusion/multi-node/session-store (env FUSION_MULTINODE_SESSION_STORE_DIR overrides).
         "session_store": {
             "dir": "",
         },
@@ -225,12 +238,14 @@ class ClusterConfig:
             "retention_hours": 24.0,
             "alert_enabled": True,
             "log_level": "info",
-            # v0.14.0 item 2: 可观测 deque 持久化 (默认开 — 企业生产需跨重启保留指标/告警/日志)。
-            # save()/load() 落盘 ~/.fusion/multi-node/observability.jsonl, 限最近 N 条。
-            # _cleanup_loop 周期 save (300s) 防崩溃丢 stop 后数据。
+            # v0.14.0 item 2: observability deque persistence (default on — enterprise production needs
+            # metrics/alerts/logs to survive restarts).
+            # save()/load() persist to ~/.fusion/multi-node/observability.jsonl, capped at the most recent N entries.
+            # _cleanup_loop saves periodically (300s) to prevent a crash from losing data after stop.
             "persist": True,
-            # v0.14.0 item 3: 告警出站 webhook 配置段 (默认空串 = 关, 仅留内存 deque)。
-            # 非空则 _register_alert_webhook 注册 fire-and-forget POST (env 优先兼容旧部署)。
+            # v0.14.0 item 3: alert outbound webhook config section (default empty = off, in-memory deque only).
+            # Non-empty → _register_alert_webhook registers a fire-and-forget POST (env-first for backward compat with
+            # old deployments).
             "alerts": {
                 "webhook_url": "",
                 "webhook_timeout": 10.0,
@@ -242,20 +257,21 @@ class ClusterConfig:
         self.config_path = config_path or str(Path.home() / ".fusion" / "multi-node" / "config.json")
         self._data: dict[str, Any] = {}
         self.load()
-        #130: 启动即声明配置来源 — 排查 "改了 config 不生效/两机配置不一致" 第一步。
+        #130: declare the config source at startup — first step in diagnosing
+        # "config edits not applied / two machines disagree".
         logger.info(f"配置已加载: {self.config_path}")
 
-    # 旧端口 → 当前默认端口映射（自动迁移）
+    # Old port → current default port map (auto migration)
     _STALE_PORT_MAP = {
         9753: 11452,  # master
         9754: 11450,  # discovery
-        9755: 11458,  # agent (v0.6.5 旧)
+        9755: 11458,  # agent (pre-v0.6.5)
         9756: 11446,  # mcp
-        8000: 11432,  # fusion_mlx（旧误用值）
-        11445: 11458,  # agent (v0.8.0 前默认, 与 fusion-comfyui 撞, issue #19 迁出)
-        11432: 11434,  # fusion_mlx (#130: 11432 是 fusion-gateway 端口, fusion-mlx 实际 11434)
+        8000: 11432,  # fusion_mlx (old misused value)
+        11445: 11458,  # agent (pre-v0.8.0 default, collided with fusion-comfyui, moved out via issue #19)
+        11432: 11434,  # fusion_mlx (#130: 11432 is the fusion-gateway port, fusion-mlx is actually 11434)
     }
-    # 端口键 → 期望默认值（用于校验迁移结果）
+    # Port keys → expected defaults (used to verify migration results)
     _PORT_KEYS = {
         "cluster.master_port": 11452,
         "cluster.discovery_port": 11450,
@@ -264,14 +280,14 @@ class ClusterConfig:
         "mlx.fusion_mlx_port": 11434,
     }
 
-    # 加载配置。
+    # Load config.
     def load(self) -> None:
         path = Path(self.config_path)
         if path.exists():
             try:
                 with open(path) as f:
                     user_config = json.load(f)
-                # 合并默认配置（深拷贝，避免 set() 污染类级 DEFAULT_CONFIG）
+                # Merge over defaults (deep copy, prevents set() polluting the class-level DEFAULT_CONFIG)
                 self._data = self._merge(self.DEFAULT_CONFIG, user_config)
             except Exception as e:
                 logger.error(f"加载配置失败: {e}")
@@ -279,16 +295,19 @@ class ClusterConfig:
         else:
             self._data = copy.deepcopy(self.DEFAULT_CONFIG)
             self.save()
-        # E4: 校验落盘的已知键, 脏值回退默认 (在配置层拦, 不让脏配置活到下游启动崩溃点)
+        # E4: validate persisted known keys, revert dirty values to defaults (intercept at the config layer so dirty
+        # config
+        # never survives to a downstream startup crash point)
         if self._validate_and_repair():
             self.save()
             logger.warning("配置含非法已知键, 已回退默认并落盘 (%s)", self.config_path)
-        # 自动迁移 v0.6.5 旧端口 + 清理测试残留字段
+        # Auto-migrate pre-v0.6.5 ports + clean up test-residue fields
         if self._migrate_stale_ports():
             self.save()
             logger.warning("配置已自动迁移 v0.6.5 旧端口到当前默认（%s）", self.config_path)
 
-    # E4: 校验所有已知键, 脏值回退 DEFAULT_CONFIG 对应默认。返回是否发生修复。
+    # E4: validate all known keys, revert dirty values to the matching DEFAULT_CONFIG default. Returns whether a repair
+    # happened.
     def _validate_and_repair(self) -> bool:
         repaired = False
         for key, validator in _FIELD_VALIDATORS.items():
@@ -320,7 +339,7 @@ class ClusterConfig:
             data = data[part]
         data[parts[-1]] = value
 
-    # 检测并迁移旧端口；清理 cluster 下的测试残留字段。返回是否发生变更。
+    # Detect and migrate old ports; clean up test-residue fields under cluster. Returns whether anything changed.
     def _migrate_stale_ports(self) -> bool:
         changed = False
         cluster = self._data.get("cluster")
@@ -335,19 +354,19 @@ class ClusterConfig:
                     if val in self._STALE_PORT_MAP:
                         cur[parts[-1]] = self._STALE_PORT_MAP[val]
                         changed = True
-            # master_host 0.0.0.0 → 127.0.0.1（默认绑定本机，避免外部暴露）
+            # master_host 0.0.0.0 → 127.0.0.1 (default to binding localhost, avoid external exposure)
             host = cluster.get("master_host")
             if host == "0.0.0.0":
                 cluster["master_host"] = "127.0.0.1"
                 changed = True
-            # 清理测试残留字段（custom_field / nested 等）
+            # Clean up test-residue fields (custom_field / nested etc.)
             for stale_key in list(cluster.keys()):
                 if stale_key not in self.DEFAULT_CONFIG["cluster"] and stale_key in ("custom_field", "nested"):
                     del cluster[stale_key]
                     changed = True
         return changed
 
-    # 保存配置 — 原子写: temp + os.replace, 防崩溃中途截断。
+    # Save config — atomic write: temp + os.replace, prevents truncation on mid-write crashes.
     def save(self) -> None:
         path = Path(self.config_path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -366,7 +385,7 @@ class ClusterConfig:
             pass
         os.replace(tmp, path)
 
-    # 获取配置项。
+    # Get a config value.
     def get(self, key: str, default: Any = None) -> Any:
         parts = key.split(".")
         data = self._data
@@ -377,17 +396,18 @@ class ClusterConfig:
                 return default
         return data if data is not None else default
 
-    # E4: 已知键强制类型/范围校验; 未知键宽松放行 (兼容扩展/测试)。返回校验后值。
+    # E4: enforce type/range validation on known keys; unknown keys pass through leniently (extensions/tests). Returns
+    # the validated value.
     def _validate_field(self, key: str, value: Any) -> Any:
         validator = _FIELD_VALIDATORS.get(key)
         if validator is None:
             return value
         return validator(value)
 
-    # 设置配置项 (单键, 写后即落盘)。
+    # Set a config value (single key, persisted immediately after write).
     #
-    # 已知键经 _FIELD_VALIDATORS 校验, 脏值抛 ConfigValidationError 不落盘;
-    # 未知键宽松放行。批量更新用 set_many (单次落盘, 避免写放大)。
+    # Known keys are validated via _FIELD_VALIDATORS; dirty values raise ConfigValidationError and are not persisted.
+    # Unknown keys pass through leniently. Use set_many for batch updates (single persist, avoids write amplification).
     #
     def set(self, key: str, value: Any) -> None:
         value = self._validate_field(key, value)
@@ -400,7 +420,8 @@ class ClusterConfig:
         data[parts[-1]] = value
         self.save()
 
-    # E4: 批量设置 (校验全部键后单次落盘, 避免高频 set 的写放大 + tmp 文件竞争)。
+    # E4: batch set (validate all keys, then a single persist — avoids the write amplification and tmp-file races of
+    # frequent set calls).
     def set_many(self, items: dict[str, Any]) -> None:
         validated: dict[str, Any] = {}
         for key, value in items.items():
@@ -415,7 +436,7 @@ class ClusterConfig:
             data[parts[-1]] = value
         self.save()
 
-    # 递归合并字典（深拷贝 base，避免共享嵌套引用污染 DEFAULT_CONFIG）。
+    # Recursively merge dicts (deep-copies base, preventing shared nested references from polluting DEFAULT_CONFIG).
     def _merge(self, base: dict, override: dict) -> dict:
         result = copy.deepcopy(base)
         for key, value in override.items():
@@ -425,7 +446,7 @@ class ClusterConfig:
                 result[key] = value
         return result
 
-    # 转换为 NodeAgent 配置。
+    # Convert to NodeAgent config.
     def to_node_agent_config(self) -> AgentConfig:
         return AgentConfig(
             master_host=self.get("cluster.master_host"),
@@ -437,13 +458,13 @@ class ClusterConfig:
             heartbeat_interval=float(self.get("cluster.heartbeat_interval", 3.0)),
             report_interval=float(self.get("cluster.report_interval", 15.0)),
             node_role=self.get("node.role", "general"),
-            #125: config.json node.node_id 映射到 AgentConfig (原恒空 → 每次启动随机 id)。
+            #125: map config.json node.node_id into AgentConfig (was always empty → a random id per startup).
             node_id=self.get("node.node_id", ""),
         )
 
-    # P4 HA 选举配置 — 供 ClusterMaster.start(ha_config=...) 消费。
+    # P4 HA election config — consumed by ClusterMaster.start(ha_config=...).
     #
-    # #63: ha.mode — "standby"(选举单 leader) | "active-active"(双主均派发, 无选举)。
+    # #63: ha.mode — "standby" (elected single leader) | "active-active" (both masters dispatch, no election).
     #
     def get_ha_config(self) -> dict[str, Any]:
         return {
@@ -455,7 +476,7 @@ class ClusterConfig:
             "state_sync_interval": float(self.get("ha.state_sync_interval", 2.0)),
         }
 
-    # v0.14.0 item 4: mTLS 配置段 — 供 mtls.configure_from_config() 消费。
+    # v0.14.0 item 4: mTLS config section — consumed by mtls.configure_from_config().
     def get_mtls_config(self) -> dict[str, Any]:
         return {
             "enabled": bool(self.get("security.mtls.enabled", False)),
@@ -466,7 +487,7 @@ class ClusterConfig:
             "node_role": self.get("security.mtls.node_role", "master"),
         }
 
-    # v0.14.0 item 3: 告警 webhook 配置段 — 供 _register_alert_webhook 消费。
+    # v0.14.0 item 3: alert webhook config section — consumed by _register_alert_webhook.
     def get_alert_webhook_config(self) -> dict[str, Any]:
         return {
             "webhook_url": self.get("observability.alerts.webhook_url", ""),

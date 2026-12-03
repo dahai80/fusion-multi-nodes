@@ -1,12 +1,12 @@
-# #72 fencing token + 权威成员视图 (cluster_view/partitioned)。
+# #72 fencing token + authoritative membership view (cluster_view/partitioned).
 #
-# 验证:
-# (a) MasterElection.fencing_token 在 _become_leader 单调递增 + 持久化恢复。
-# (b) NodeAgent 拒过期 master 派发 (incoming token < last → fencing_rejected)。
-# (c) token 0 (单 master/active-active) 永不拒 (向后兼容)。
-# (d) /api/nodes partitioned 标志 — 少数派非 leader follower (leader 未知) = True。
-# (e) /api/nodes cluster_view — 单 master = True, leader = True, follower 近同步 = True。
-# (f) standby receive_synced_state 后 _last_leader_sync 更新 → cluster_view 转 True。
+# Verify:
+# (a) MasterElection.fencing_token increases monotonically in _become_leader + is restored from persistence.
+# (b) NodeAgent rejects stale master dispatch (incoming token < last -> fencing_rejected).
+# (c) Token 0 (single master/active-active) never rejects (backward compatible).
+# (d) /api/nodes partitioned flag — a minority non-leader follower with an unknown leader = True.
+# (e) /api/nodes cluster_view — single master = True, leader = True, recently synced follower = True.
+# (f) After standby receive_synced_state, _last_leader_sync updates -> cluster_view flips to True.
 
 import time
 
@@ -101,7 +101,7 @@ class TestAgentFencingReject:
         agent = NodeAgent(AgentConfig(node_id="n1", cluster_token=TEST_TOKEN))
         agent._last_fencing_token = 2
         task = {"task_id": "t2", "type": "inference", "fencing_token": 7, "model": "qwen-1b", "params": {}}
-        # 接受更高 token, 进入任务派发 (后续 backend 调用会失败, 但 fencing 不拒)
+        # Accepts the higher token and proceeds to dispatch (later backend calls may fail, but fencing does not reject)
         r = await agent.execute_task(task)
         assert r.get("fencing_rejected") is not True
         assert agent._last_fencing_token == 7
@@ -110,7 +110,7 @@ class TestAgentFencingReject:
     async def test_token_zero_never_rejects(self):
         agent = NodeAgent(AgentConfig(node_id="n1", cluster_token=TEST_TOKEN))
         agent._last_fencing_token = 99
-        # token 0 = 无选举 (单 master/active-active), 永不拒
+        # Token 0 = no election (single master/active-active), never rejects
         task = {"task_id": "t3", "type": "inference", "fencing_token": 0, "model": "qwen-1b", "params": {}}
         r = await agent.execute_task(task)
         assert r.get("fencing_rejected") is not True
@@ -148,7 +148,7 @@ class TestMembershipView:
         m = _make_master(tmp_path)
         m.setup_election(node_id="m2", priority=1, known_nodes=[{"node_id": "m1"}])
         m._is_leader = False
-        # leader 未知 (选举空窗 / 少数派) → partitioned
+        # Leader unknown (election gap / minority partition) -> partitioned
         assert m._election.leader_known is False
         view = m.membership_view()
         assert view["cluster_view"] is False
@@ -159,7 +159,7 @@ class TestMembershipView:
         m = _make_master(tmp_path)
         m.setup_election(node_id="m2", priority=1, known_nodes=[{"node_id": "m1"}])
         m._is_leader = False
-        # 模拟 leader 已知 + 刚收到状态同步
+        # Simulate leader known + state sync just received
         m._election._leader_id = "m1"
         await m.receive_synced_state({"nodes": [], "kv_cache": [], "banned_nodes": {}})
         assert m._last_leader_sync > 0
@@ -173,7 +173,7 @@ class TestMembershipView:
         m.setup_election(node_id="m2", priority=1, known_nodes=[{"node_id": "m1"}])
         m._is_leader = False
         m._election._leader_id = "m1"
-        # 模拟很久没同步 → 超窗口
+        # Simulate a long sync gap -> beyond the window
         m._last_leader_sync = time.time() - 3600
         view = m.membership_view()
         assert view["cluster_view"] is False
@@ -209,3 +209,25 @@ class TestNodesRoutePartitionedFlag:
             body = r.json()
             assert body["partitioned"] is True
             assert body["cluster_view"] is False
+
+
+class TestFencingTokenPersistence:
+    def test_token_persisted_and_reloaded(self, tmp_path):
+        agent = NodeAgent(AgentConfig(node_id="n1", cluster_token=TEST_TOKEN))
+        agent._fencing_state_path = tmp_path / "agent_state.json"
+        agent._save_fencing_token(7)
+        agent2 = NodeAgent(AgentConfig(node_id="n2", cluster_token=TEST_TOKEN))
+        agent2._fencing_state_path = tmp_path / "agent_state.json"
+        assert agent2._load_fencing_token() == 7
+
+    def test_missing_state_file_starts_at_zero(self, tmp_path):
+        agent = NodeAgent(AgentConfig(node_id="n1", cluster_token=TEST_TOKEN))
+        agent._fencing_state_path = tmp_path / "nonexistent.json"
+        assert agent._load_fencing_token() == 0
+
+    def test_corrupt_state_file_starts_at_zero(self, tmp_path):
+        p = tmp_path / "agent_state.json"
+        p.write_text("not json")
+        agent = NodeAgent(AgentConfig(node_id="n1", cluster_token=TEST_TOKEN))
+        agent._fencing_state_path = p
+        assert agent._load_fencing_token() == 0

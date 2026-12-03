@@ -1,8 +1,8 @@
-# M6-04 传输数据脱敏 — 在节点间传输前自动擦除敏感数据。
+# M6-04 transport data scrubbing — automatically erases sensitive data before inter-node transfer.
 #
-# - 正则匹配模式脱敏（手机号/身份证/邮箱/密钥等）
-# - 自定义规则
-# - JSON 深度遍历
+# - Regex pattern-based scrubbing (phone numbers/ID cards/emails/keys etc.)
+# - Custom rules
+# - Deep JSON traversal
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
-# 脱敏规则。
+# Scrub rule.
 @dataclass
 class ScrubRule:
     name: str
@@ -98,7 +98,7 @@ DEFAULT_RULES: list[ScrubRule] = [
 ]
 
 
-# 数据脱敏器 — 在传输前自动擦除敏感信息。
+# Data scrubber — automatically erases sensitive information before transfer.
 class DataScrubber:
     def __init__(
         self,
@@ -126,7 +126,7 @@ class DataScrubber:
         self._recompile()
         logger.info(f"移除脱敏规则: {name}")
 
-    # 脱敏纯文本，返回 (脱敏后文本, 命中规则列表)。
+    # Scrubs plain text, returns (scrubbed text, list of matched rules).
     def scrub_text(self, text: str) -> tuple[str, list[str]]:
         hits: list[str] = []
         result = text
@@ -138,7 +138,7 @@ class DataScrubber:
             logger.debug(f"脱敏命中: {hits}")
         return result, hits
 
-    # 深度遍历字典并脱敏所有字符串值。
+    # Deep-traverses a dict and scrubs every string value.
     def scrub_dict(self, data: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         all_hits: list[str] = []
         return self._scrub_dict_recursive(data, all_hits), all_hits
@@ -154,7 +154,7 @@ class DataScrubber:
             return [self._scrub_dict_recursive(item, hits) for item in data]
         return data
 
-    # 脱敏任意值（自动判断类型）。
+    # Scrubs any value (type detected automatically).
     def scrub_value(self, value: Any) -> tuple[Any, list[str]]:
         if isinstance(value, str):
             return self.scrub_text(value)

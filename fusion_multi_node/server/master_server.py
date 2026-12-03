@@ -1,4 +1,4 @@
-# Master FastAPI 服务层 — 集群管理 HTTP API。
+# Master FastAPI service layer — cluster management HTTP API.
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ from fusion_multi_node.security.mtls import client_kwargs as mtls_client_kwargs
 from fusion_multi_node.security.mtls import scheme as mtls_scheme
 from fusion_multi_node.security.permission import NodeRole, PermissionManager, UserRole, check_user_path_access
 
-# issue #52: 共享 Pydantic 模型从 agent_server 反向 import (cycle-safe — agent 零 import master)。
+# issue #52: shared Pydantic models imported back from agent_server (cycle-safe — agent imports zero master).
 from fusion_multi_node.server.agent_server import RuleEpochReceiveRequest, V1AuditChainResponse
 from fusion_multi_node.storage import ClusterSessionStore
 from fusion_multi_node.utils.auth import (
@@ -43,18 +43,19 @@ from fusion_multi_node.utils.auth import (
 )
 
 if TYPE_CHECKING:
-    # P2-20 (审计 §6.8): /api/v1/config/reload 热加载 — 注入 ClusterConfig 类型提示。
+    # P2-20 (audit §6.8): /api/v1/config/reload hot reload — injected ClusterConfig type hint.
     from fusion_multi_node.config import ClusterConfig
 
 logger = logging.getLogger(__name__)
 
-# P1-17 (审计 §6.7): 多节点协议版本兼容校验。
-# master 接 agent 注册时比对 protocol_version — 低于 MIN 则拒 (schema 不匹配行为未定义),
-# 并给降级指引 (须升级至 >= MIN)。空串 (旧客户端/直测) 放行 + warn (灰度期向后兼容)。
+# P1-17 (audit §6.7): multi-node protocol version compatibility check.
+# master compares protocol_version on agent registration — rejects below MIN (mismatched schema behavior undefined),
+# with upgrade guidance (must reach >= MIN). Empty string (old clients/direct tests) passes with warn (gray-rollout
+# backward compat).
 MIN_COMPAT_PROTOCOL_VERSION = "0.8.0"
 
 
-# 解析 '0.8.7' → (0, 8, 7); 非法段当 0。空串 → ()。
+# parses '0.8.7' → (0, 8, 7); invalid segments count as 0. Empty string → ().
 def _parse_version(v: str) -> tuple[int, ...]:
     parts = []
     for seg in v.split("."):
@@ -66,7 +67,7 @@ def _parse_version(v: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
-# 返回 (compatible, detail)。compatible=False 时 detail 为拒因+降级指引。
+# returns (compatible, detail). When compatible=False, detail holds the reject reason + upgrade guidance.
 def _check_protocol_compat(agent_version: str) -> tuple[bool, str]:
     if not agent_version:
         return True, "agent 未上报 protocol_version (旧客户端), 放行 (灰度兼容)"
@@ -90,7 +91,7 @@ except Exception:
     _VERSION = "0.2.0"
 
 
-# ── Pydantic 请求/响应模型 ──
+# ── Pydantic request/response models ──
 
 
 class NodeRegisterRequest(BaseModel):
@@ -106,18 +107,18 @@ class NodeRegisterRequest(BaseModel):
     device_model: str = ""
     uma_size_gb: float = 0.0
     mlx_version: str = ""
-    # P1-17 (审计 §6.7): 多节点协议版本 (fusion-multi-node __version__), master 比对兼容性。
+    # P1-17 (audit §6.7): multi-node protocol version (fusion-multi-node __version__), master checks compatibility.
     protocol_version: str = ""
     role: str = "worker"
     tags: list[str] = []
     active_tasks: int = 0
     max_tasks: int = 4
     network_rtt_ms: float = 0.0
-    # #73: 本机 fusion-sv supervisor 可用 (注册时上报)。
+    # #73: local fusion-sv supervisor available (reported at registration).
     supervisor_available: bool = False
-    # #79 节点驱动/能力清单 (agent 上报, select_nodes 按 required_capability 匹配 tags ∪ drivers)。
+    # #79 node driver/capability list (agent-reported; select_nodes matches tags ∪ drivers on required_capability).
     drivers: list[str] = []
-    # #82: 常驻节点声明 (FUSION_NODE_RESIDENT=1 的 agent 上报 true)。
+    # #82: resident node declaration (agents with FUSION_NODE_RESIDENT=1 report true).
     resident: bool = False
 
 
@@ -126,7 +127,7 @@ class HeartbeatRequest(BaseModel):
     total_memory_gb: float | None = None
     available_memory_gb: float | None = None
     active_tasks: int | None = None
-    # #73: 本机 fusion-sv supervisor 可用 (心跳上报)。
+    # #73: local fusion-sv supervisor available (reported via heartbeat).
     supervisor_available: bool | None = None
 
 
@@ -145,31 +146,38 @@ class TaskSubmitRequest(BaseModel):
     user: str = ""
     required_capability: str = ""
     preferred_node_id: str = ""
-    # #31 重试节点规避: 硬黑名单 (绝不派发到列表内节点); 优先 preferred 健康节点
-    # #70: OpenAPI 文档化 — 硬排除节点 ID 列表, select_nodes 过滤候选节点。
+    # #31 retry node avoidance: hard blacklist (never dispatch to listed nodes); prefer healthy preferred nodes
+    # #70: OpenAPI documentation — hard-excluded node ID list, select_nodes filters candidates.
     exclude_nodes: list[str] = Field(
         default_factory=list,
         description="Hard-blacklist node IDs — scheduler never dispatches this task to any listed node "
         "(takes precedence over preferred_node_id and load routing). Use for retry fault-node avoidance.",
     )
     priority: int = 0
-    # P1 派发载荷 — 透传到 agent /api/execute (task_type + params)
+    # P1 dispatch payload — forwarded to agent /api/execute (task_type + params)
     task_type: str = "inference"
     prompt: str = ""
     messages: list[dict[str, Any]] = []
     max_tokens: int = 2048
     temperature: float = 0.7
-    # #63: 任务分级 — heavy/general。heavy 亲和 heavy 角色节点; pipeline shard 须 heavy。
+    # #63: task tier — heavy/general. heavy prefers heavy-role nodes; pipeline shards require heavy.
     tier: str = "general"
-    # #79 测试批次归属 id (同一批次多任务共享, /api/test/batches 聚合状态/报告)。
+    # #79 test batch owning id (tasks of one batch share it; /api/test/batches aggregates status/report).
     batch_id: str = ""
+    # #144: pipeline shard spec — mode=pipeline requires one entry per shard with a valid
+    # layer_range [start, end]; validated at submit (400) instead of failing at dispatch.
+    model_shards: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Pipeline shard spec (mode=pipeline only): one entry per shard with "
+        "'layer_range': [start, end] (ints, 0 <= start < end) and optional 'shard_index'.",
+    )
 
 
 class TaskCancelRequest(BaseModel):
     reason: str = ""
 
 
-# #82 常驻节点会话登记体 — origin 设备起会话登记, handoff 由独立路由承接。
+# #82 resident-node session registration body — origin device registers the session; handoff has its own route.
 class SessionRegisterRequest(BaseModel):
     session_id: str
     origin_node: str = ""
@@ -178,12 +186,12 @@ class SessionRegisterRequest(BaseModel):
     meta: dict[str, Any] = {}
 
 
-# #82 会话交接体 — origin 笔记本离线, 会话宿主切到常驻节点。
+# #82 session handoff body — origin laptop offline, session host moves to the resident node.
 class SessionHandoffRequest(BaseModel):
     target_node_id: str
 
 
-# GAP-8 (Phase F2): 用户管理 CRUD 请求模型 — 仅 ADMIN 可调 (user:manage 权限)。
+# GAP-8 (Phase F2): user management CRUD request models — ADMIN only (user:manage permission).
 class UserCreateRequest(BaseModel):
     user_id: str
     role: str = "user"
@@ -199,8 +207,8 @@ class UserRoleUpdateRequest(BaseModel):
 
 
 class ChatCompletionsProxyRequest(BaseModel):
-    # F3 (#27): master /v1/chat/completions 代理体 — 透传到 agent /api/v1/chat/completions。
-    # 字段对齐 OpenAI chat 格式; extra 透传采样参数 (top_p/top_k/...)。
+    # F3 (#27): master /v1/chat/completions proxy body — forwarded to agent /api/v1/chat/completions.
+    # fields align with the OpenAI chat format; extra passes sampling params (top_p/top_k/...) through.
     model: str
     messages: list[dict[str, Any]] = []
     temperature: float = 0.7
@@ -218,7 +226,7 @@ class KVRegisterRequest(BaseModel):
 
 
 class KVSyncRequest(BaseModel):
-    # GAP-7 (#33): 跨节点 KV 张量同步请求 — master 编排源→目标传输。
+    # GAP-7 (#33): cross-node KV tensor sync request — master orchestrates source→target transfer.
     cache_id: str
     model_name: str
     source_node_id: str
@@ -233,14 +241,14 @@ class LoadUpdateRequest(BaseModel):
     metal_util: float = 0.0
     task_queue_len: int = 0
     net_rtt_ms: float = 0.0
-    # #64: GPU/Metal 显存 (统一内存下 MLX 活动字节), 供 GET /api/nodes/{id}/load 展示。
+    # #64: GPU/Metal memory (MLX active bytes under unified memory), shown by GET /api/nodes/{id}/load.
     gpu_memory_used_gb: float = 0.0
     gpu_memory_total_gb: float = 0.0
-    # #73: 本机 fusion-sv supervisor 可用 (agent 心跳上报)。
+    # #73: local fusion-sv supervisor available (reported via agent heartbeat).
     supervisor_available: bool = False
 
 
-# P1-10 (审计 §6.7): 9 raw dict 路由 → pydantic 校验 (类型+默认), 删手动 req.get 校验。
+# P1-10 (audit §6.7): 9 raw dict routes → pydantic validation (types+defaults), manual req.get checks removed.
 class IncrementalSyncRequest(BaseModel):
     model_name: str
     source_host: str
@@ -267,7 +275,7 @@ class NodeRejectRequest(BaseModel):
     reason: str = ""
 
 
-# HA 路由 — VoteRequest 已在 election.py (dataclass, 非 pydantic), vote 路由用 pydantic HAVoteRequest。
+# HA routes — VoteRequest lives in election.py (dataclass, not pydantic); the vote route uses pydantic HAVoteRequest.
 class HAVoteRequest(BaseModel):
     term: int = 0
     candidate_id: str = ""
@@ -291,8 +299,8 @@ class HAHeartbeatRequest(BaseModel):
     term: int = 0
 
 
-# F4 (#32): /api/v1 契约响应模型 — 对齐 _node_to_resp / _task_to_resp 实际输出。
-# 旧 TaskResponse/NodeResponse (v0.1 时代, 字段过时且未接 response_model) 已删, 统一用 V1*。
+# F4 (#32): /api/v1 contract response models — aligned with actual _node_to_resp / _task_to_resp output.
+# old TaskResponse/NodeResponse (v0.1 era, stale fields, no response_model) removed; use V1* uniformly.
 class V1NodeResponse(BaseModel):
     node_id: str
     hostname: str
@@ -310,10 +318,10 @@ class V1NodeResponse(BaseModel):
     max_tasks: int
     score: float
     last_heartbeat: float
-    # #76: 领导纪元 + leader_id (每节点同值, 客户端按节点比对无需另调 stats)。
+    # #76: leader epoch + leader_id (same value per node; clients compare per node without extra stats calls).
     epoch: int = 0
     leader_id: str = ""
-    # #79: 节点驱动/能力清单。
+    # #79: node driver/capability list.
     drivers: list[str] = []
 
 
@@ -321,7 +329,8 @@ class V1NodeListResponse(BaseModel):
     total: int
     online: int
     nodes: list[V1NodeResponse]
-    # #76: 集群级 epoch/leader_id/is_leader (v1 列表响应一并暴露, 客户端单调即得)。
+    # #76: cluster-level epoch/leader_id/is_leader (exposed in the v1 list response too, client gets monotonicity
+    # directly).
     epoch: int = 0
     leader_id: str = ""
     is_leader: bool = True
@@ -405,7 +414,7 @@ class V1ObservabilitySuggestionsResponse(BaseModel):
     error: str = ""
 
 
-# issue #52 跨节点 guard 契约 — master 专有模型 (共享模型见 agent_server import)。
+# issue #52 cross-node guard contract — master-only models (shared models imported from agent_server).
 class RuleEpochAdvanceRequest(BaseModel):
     reason: str = ""
 
@@ -429,7 +438,7 @@ class V1ConfirmListResponse(BaseModel):
     count: int
 
 
-# #79 测试批次编排协议 — /api/test/batches/* 请求/响应模型。
+# #79 test batch orchestration protocol — /api/test/batches/* request/response models.
 class TestJobRequest(BaseModel):
     job_id: str = ""
     command: list[str]
@@ -464,7 +473,7 @@ class TestBatchReportResponse(BaseModel):
 # ── Master Server ──
 
 
-# 集群 Master HTTP 服务。
+# Cluster Master HTTP service.
 class MasterServer:
     def __init__(
         self,
@@ -475,17 +484,19 @@ class MasterServer:
         self.master = master or ClusterMaster()
         self.app = FastAPI(title="Fusion Multi-Node Master", version=_VERSION)
         self._shared_token = shared_token or load_or_create_token()
-        # P2-20 (审计 §6.8): 持有 ClusterConfig 供 /api/v1/config/reload 热重载。
+        # P2-20 (audit §6.8): holds ClusterConfig for /api/v1/config/reload hot reload.
         self._cluster_config = config
-        # #84 集群侧共享会话存储 — master 唯一权威, 任一节点经 /api/v1/session-store/* 水化/回写。
-        # 目录优先级: config session_store.dir > env FUSION_MULTINODE_SESSION_STORE_DIR > 默认。
+        # #84 cluster-side shared session store — master is sole authority; nodes hydrate/write back via
+        # /api/v1/session-store/*.
+        # directory priority: config session_store.dir > env FUSION_MULTINODE_SESSION_STORE_DIR > default.
         _session_dir = ""
         if config is not None:
             _session_dir = str(config.get("session_store.dir", "") or "")
         self.session_store = ClusterSessionStore(_session_dir)
-        # GAP-8 (Phase F1): 用户令牌存储 — 多租户 per-user 鉴权。load_user_store() 无文件/无 env
-        # 时返回 None → 中间件回退纯 cluster_token (单租户零配置向后兼容)。FUSION_BOOTSTRAP_ADMIN
-        # env 指定首启引导 ADMIN 用户名 (无用户库时自动创建并签发首个令牌, 记日志)。
+        # GAP-8 (Phase F1): user token store — multi-tenant per-user auth. load_user_store() with no file/env
+        # returns None → middleware falls back to plain cluster_token (single-tenant zero-config backward compat).
+        # FUSION_BOOTSTRAP_ADMIN
+        # env names the bootstrap ADMIN user (auto-created with first token issued when no user store exists, logged).
         from fusion_multi_node.security.user_store import load_user_store
 
         self._user_store = load_user_store()
@@ -497,13 +508,14 @@ class MasterServer:
                     f"首启引导 ADMIN 用户已创建: {bootstrap_admin} — 首个令牌已签发 (仅此一次显示, "
                     f"请妥善保存)。后续用户管理经 /api/v1/users API。"
                 )
-        # GAP-8: 审计日志 — 记节点注册/审批/鉴权失败/权限拒绝/任务提交取消等安全动作, 追加写 JSONL。
-        # 须在 BearerAuthMiddleware 之前实例化 — 中间件经 audit_logger 参数引用。
+        # GAP-8: audit log — records node registration/approval/auth failure/permission deny/task submit/cancel
+        # actions, append-only JSONL.
+        # Must be instantiated before BearerAuthMiddleware — the middleware references it via the audit_logger argument.
         from fusion_multi_node.security.audit_log import get_audit_logger
 
         self._audit = get_audit_logger()
-        # #74: OPTIONAL fusion-identity — env FUSION_IDENTITY_URL 未设 → None (离线默认不变)。
-        # 启用时注入 jwt_verifier → BearerAuthMiddleware JWT 路径 + per-tenant 配额 + 用量上报。
+        # #74: OPTIONAL fusion-identity — env FUSION_IDENTITY_URL unset → None (offline default unchanged).
+        # when enabled, injects jwt_verifier → BearerAuthMiddleware JWT path + per-tenant quotas + usage reporting.
         from fusion_multi_node.security.identity_provider import get_identity_provider
 
         self._identity = get_identity_provider()
@@ -517,10 +529,10 @@ class MasterServer:
             user_store=self._user_store,
             jwt_verifier=jwt_verifier,
         )
-        # P2-22 (审计 §3.8): Master 无限流 → /api/nodes/register /api/join /api/ha/vote
-        # /api/tasks/submit 无节流 → DoS + 审批队列 (max_pending=100) 耗尽。加全局限流。
-        # 阈值高于 agent (集群内部流量: heartbeat 10s×N 节点 + 派发), 120 req/60s/IP。
-        # 健康检查/指标/Prometheus 采集/SSE 高频或长连, 豁免避免误杀。
+        # P2-22 (audit §3.8): Master had no rate limit → /api/nodes/register /api/join /api/ha/vote
+        # /api/tasks/submit unthrottled → DoS + approval queue (max_pending=100) exhaustion. Add a global rate limit.
+        # threshold higher than agent (cluster-internal traffic: heartbeat 10s×N nodes + dispatch), 120 req/60s/IP.
+        # health/metrics/Prometheus scraping/SSE are high-frequency or long-lived; exempt to avoid false kills.
         from fusion_multi_node.server.agent_server import InMemoryRateLimiter, RateLimitMiddleware
 
         self._rate_limiter = InMemoryRateLimiter(max_requests=120, window_seconds=60.0)
@@ -531,10 +543,12 @@ class MasterServer:
         try:
             from fusion_multi_node.security.node_approval import NodeApprovalManager
 
-            # FUSION_AUTO_APPROVE_PATTERNS: 逗号分隔的自动审批模式。
-            # CIDR 优先 (如 "172.16.0.0/12" 精确匹配私网, 避免 "172." 子串过匹配公网);
-            # 非 CIDR 回退子串/通配 (兼容旧 "192.168." / "192.168.*" 配置)。
-            # 用于可信 LAN / 容器集群免审批自动加入 (生产: 仅对可信网段开放)。
+            # FUSION_AUTO_APPROVE_PATTERNS: comma-separated auto-approval patterns.
+            # CIDR first (e.g. "172.16.0.0/12" matches the private range exactly, avoiding "172." substring
+            # over-matching public IPs);
+            # non-CIDR falls back to substring/wildcard (compat with old "192.168." / "192.168.*" configs).
+            # used for approval-free auto-join on trusted LAN / container clusters (production: only for trusted
+            # subnets).
             raw_patterns = os.environ.get("FUSION_AUTO_APPROVE_PATTERNS", "").strip()
             auto_patterns = [p.strip() for p in raw_patterns.split(",") if p.strip()]
             self._approval_manager = NodeApprovalManager(auto_approve_patterns=auto_patterns)
@@ -542,15 +556,16 @@ class MasterServer:
                 logger.info(f"节点自动审批模式已启用: {auto_patterns}")
         except Exception:
             self._approval_manager = None
-        # E1: ClusterSyncManager 一次性构造于 __init__, 接入 start()/stop() 生命周期。
-        # 不再在路由内懒初始化 (避免 GET 读请求产生写副作用 + 并发首请求竞争 + 挂上去不 start 变死实例)。
+        # E1: ClusterSyncManager constructed once in __init__, wired into the start()/stop() lifecycle.
+        # no longer lazy-initialized in routes (no write side effects on GET + no first-request race + no dead
+        # un-started instance).
         self._sync_manager = ClusterSyncManager(node_id="master")
         self._setup_routes()
 
-    # #74: fusion-identity opt-in 时拉 per-tenant 配额注入 master._tenant_quotas。
+    # #74: with fusion-identity opt-in, fetch per-tenant quotas into master._tenant_quotas.
     #
-    # 未启用 identity / 无 user → no-op (退回全局 _tenant_max_concurrent, 离线默认)。
-    # best-effort: 取配额失败仅日志, 不阻塞 submit (退回全局配额)。
+    # identity disabled / no user → no-op (falls back to global _tenant_max_concurrent, offline default).
+    # best-effort: quota fetch failure only logs, does not block submit (falls back to the global quota).
     #
     async def _resolve_tenant_quota(self, user: str) -> None:
         identity = getattr(self, "_identity", None)
@@ -564,19 +579,19 @@ class MasterServer:
         if q is not None:
             await self.master.set_tenant_quota(user, q)
 
-    # #77: per-leader token 过期写入拒绝 (opt-in, HA standby 模式)。
+    # #77: per-leader token stale-write rejection (opt-in, HA standby mode).
     #
-    # 仅当 master.leader_token_enforce() (HA + env FUSION_LEADER_TOKEN_ENFORCE=1) 时生效。
-    # 客户端发 X-Leader-Token: <token>; 与当前 master.leader_token() 不符 → 409 LeaderChanged。
-    # 缺 header → 放行 (灰度兼容, 不破坏无感知客户端; 仅显式发过期 token 才拒)。
-    # 单 Master / active-active: enforce 永关, 本方法 no-op。
+    # active only when master.leader_token_enforce() (HA + env FUSION_LEADER_TOKEN_ENFORCE=1).
+    # client sends X-Leader-Token: <token>; mismatch with current master.leader_token() → 409 LeaderChanged.
+    # missing header → pass (gray-rollout compat, unaware clients unbroken; only an explicitly stale token is rejected).
+    # single Master / active-active: enforce always off, this method is a no-op.
     #
     def _check_leader_token(self, request) -> None:
         if not self.master.leader_token_enforce():
             return
         presented = request.headers.get("x-leader-token", "").strip()
         if not presented:
-            # 缺 header — 灰度放行 (客户端尚未接入 token 刷新)
+            # missing header — gray-rollout pass (client not yet wired for token refresh)
             return
         expected = self.master.leader_token()
         if presented != expected:
@@ -608,9 +623,10 @@ class MasterServer:
         async def _check_permission(node_id: str, path: str, method: str = "GET") -> bool:
             return self._permission_manager.check_path_access(node_id, path, method)
 
-        # #84 sandbox 委派头解析 — agent-studio `sandbox: multi-node:<node>` 提交时带
-        # X-Fusion-Target-Node (硬绑定节点) + X-Fusion-Run-Id (run→task 索引)。
-        # 校验失败可见拒绝 (4xx), 绝不静默回落到负载路由 (sandbox 语义 = 指定节点跑)。
+        # #84 sandbox delegation header parsing — agent-studio `sandbox: multi-node:<node>` submits with
+        # X-Fusion-Target-Node (hard-pinned node) + X-Fusion-Run-Id (run→task index).
+        # validation failures reject visibly (4xx), never silently fall back to load routing (sandbox semantics = run
+        # on the specified node).
         async def _resolve_sandbox_headers(request, exclude_nodes, mode) -> tuple[str, str]:
             target = request.headers.get("x-fusion-target-node", "").strip()
             run_id = request.headers.get("x-fusion-run-id", "").strip()
@@ -640,17 +656,19 @@ class MasterServer:
                 raise HTTPException(status_code=409, detail=f"目标节点熔断 ban 中: {target!r}")
             return target, run_id
 
-        # GAP-8 (Phase F2): 用户令牌身份解析 + per-user RBAC。
-        # 中间件对 fmu_ 令牌注入 scope["user_id"]/["user_role"] (auth.py)。
-        # _resolve_actor 取已认证 user_id (用户令牌) 或回退 X-Node-Id (集群令牌, 内部可信)。
-        # _enforce_user_rbac 仅对用户令牌鉴权 (check_user_path_access); 集群令牌走 node-RBAC,
-        # 用户层鉴权不适用 (内部流量无用户身份)。返回 actor: 用户令牌=user_id, 集群令牌=""。
+        # GAP-8 (Phase F2): user token identity resolution + per-user RBAC.
+        # middleware injects scope["user_id"]/["user_role"] for fmu_ tokens (auth.py).
+        # _resolve_actor takes the authenticated user_id (user token) or falls back to X-Node-Id (cluster token,
+        # internally trusted).
+        # _enforce_user_rbac only checks user tokens (check_user_path_access); cluster tokens go through node-RBAC,
+        # user-level auth does not apply (internal traffic carries no user identity). Returns actor: user
+        # token=user_id, cluster token="".
         def _resolve_actor(request) -> str:
             scope = request.scope
             uid = scope.get("user_id")
             if uid:
                 return uid
-            # 集群令牌 — 无用户身份, 回退 X-Node-Id (内部调用方标识)
+            # cluster token — no user identity, fall back to X-Node-Id (internal caller identifier)
             for name, value in scope.get("headers", []):
                 if name == b"x-node-id":
                     return value.decode("utf-8", errors="replace")
@@ -666,15 +684,15 @@ class MasterServer:
             except ValueError:
                 return None
 
-        # 用户令牌鉴权关卡 — 返回已认证 actor (user_id)。
+        # user token auth gate — returns the authenticated actor (user_id).
         #
-        # 集群令牌 (无 user_id) → 返回 "" 跳过用户层鉴权 (交 node-RBAC)。
-        # 用户令牌但权限不足 → 抛 403 + 审计 permission_deny。
+        # cluster token (no user_id) → returns "" to skip user-level auth (handed to node-RBAC).
+        # user token without sufficient permission → raises 403 + audits permission_deny.
         #
         def _enforce_user_rbac(request, path: str, method: str) -> str:
             role = _user_token_role(request)
             if role is None:
-                return ""  # 集群令牌, 非用户面调用
+                return ""  # cluster token, not a user-plane call
             actor = _resolve_actor(request)
             if not check_user_path_access(role, path, method):
                 logger.warning(f"用户权限不足: user={actor} role={role.value} {method} {path}")
@@ -692,8 +710,9 @@ class MasterServer:
         @app.get("/api/health")
         @app.get("/health")
         async def health():
-            # C11 (AR 审计 #24): liveness 不再恒 ok — 检本地依赖 (磁盘/内存/task-store 可写)。
-            # 仍快 (无 HTTP 出站, 无锁), 供 start.sh/docker healthcheck 起 master。
+            # C11 (AR audit #24): liveness no longer always ok — checks local dependencies (disk/memory/task-store
+            # writable).
+            # still fast (no outbound HTTP, no locks), used by start.sh/docker healthcheck to start master.
             checks = self._liveness_checks()
             ok = all(checks.values())
             status = "ok" if ok else "degraded"
@@ -703,8 +722,9 @@ class MasterServer:
         @app.get("/api/health/deep")
         @app.get("/health/deep")
         async def health_deep():
-            # C11: readiness — liveness + 节点 quorum (≥1 ONLINE 节点)。
-            # 编排器/LB 据此 drain 半坏 master: 本机健康但无可用节点 → 不 ready。
+            # C11: readiness — liveness + node quorum (≥1 ONLINE node).
+            # orchestrator/LB uses this to drain a half-broken master: local health fine but no usable nodes → not
+            # ready.
             checks = self._liveness_checks()
             online_nodes = [n for n in self.master.nodes.values() if n.status == NodeStatus.ONLINE]
             checks["node_quorum"] = len(online_nodes) > 0
@@ -714,7 +734,7 @@ class MasterServer:
             logger.info(f"master readiness: {status} checks={checks}")
             return {"status": status, "role": "master", "checks": checks}
 
-        # ── 集群同步 API (Issue #5) ──
+        # ── Cluster sync API (Issue #5) ──
 
         @app.get("/api/models/{model_name}/manifest")
         async def get_model_manifest(model_name: str):
@@ -762,12 +782,12 @@ class MasterServer:
             node = await self.master.get_node(node_id)
             if not node:
                 raise HTTPException(status_code=404, detail=f"节点 {node_id} 不存在")
-            # P1-10: collect_load_report 同步阻塞 (psutil.cpu_percent 100ms +
-            # system_profiler 至 10s) — async handler 内须 to_thread 移出 event loop (审计 §4.1)。
+            # P1-10: collect_load_report blocks synchronously (psutil.cpu_percent 100ms +
+            # system_profiler up to 10s) — async handlers must move it off the event loop via to_thread (audit §4.1).
             report = await asyncio.to_thread(self._sync_manager.collect_load_report)
             return report.to_dict()
 
-        # M1-05 手动 IP 加入 — 走审批门，默认不自动注册
+        # M1-05 manual IP join — goes through the approval gate, no auto-registration by default
         @app.post("/api/join")
         async def manual_join(req: ManualJoinRequest, request: Request):
             _enforce_user_rbac(request, "/api/join", "POST")
@@ -776,14 +796,15 @@ class MasterServer:
             if not hasattr(self, "_join_manager"):
                 cluster_secret = getattr(self.master, "_cluster_secret", "")
                 self._join_manager = ManualJoinManager(cluster_secret=cluster_secret, auto_approve=False)
-            # P1-10: handle_join_request 取 dict — pydantic model_dump 转回 (含 capabilities 默认)。
+            # P1-10: handle_join_request takes a dict — convert back via pydantic model_dump (incl. capabilities
+            # defaults).
             result = self._join_manager.handle_join_request(req.model_dump())
             if result.get("status") != "ok":
                 raise HTTPException(status_code=400, detail=result.get("detail", "加入失败"))
             node_id = req.node_id
             if not node_id or not is_safe_path_segment(node_id):
                 raise HTTPException(status_code=400, detail="缺少或非法 node_id")
-            # 仅当显式自动审批通过才注册；否则进入待审批，等待 /api/nodes/approve
+            # register only on explicit auto-approval; otherwise enter pending approval, wait for /api/nodes/approve
             if result.get("auto_approved", False) and self._approval_manager is None:
                 node = NodeInfo(
                     node_id=node_id,
@@ -808,14 +829,15 @@ class MasterServer:
                 result["message"] = "等待管理员审批"
             return result
 
-        # ── 节点管理 ──
+        # ── Node management ──
 
         @app.post("/api/nodes/register")
         async def register_node(req: NodeRegisterRequest, request: Request):
             _enforce_user_rbac(request, "/api/nodes/register", "POST")
             if not is_safe_path_segment(req.node_id):
                 raise HTTPException(status_code=400, detail="非法 node_id")
-            # P1-17 (审计 §6.7): 协议版本兼容校验 — 低于最低兼容版本拒注册并给降级指引。
+            # P1-17 (audit §6.7): protocol version compatibility check — rejects registration below the minimum and
+            # gives upgrade guidance.
             ok, detail = _check_protocol_compat(req.protocol_version)
             if not ok:
                 logger.warning(f"节点注册拒 (协议不兼容): {req.node_id} — {detail}")
@@ -868,7 +890,8 @@ class MasterServer:
                         status_code=403,
                         detail=f"节点 {req.node_id} 未通过审批，当前状态: {approval.status.value}",
                     )
-            # 角色由 Master 决定，不信任 req.role 自声明 —— 远程注册节点恒为 WORKER
+            # role is decided by the Master, req.role self-declaration untrusted — remotely registered nodes are always
+            # WORKER
             assigned_role = NodeRole.WORKER
             node = NodeInfo(
                 node_id=req.node_id,
@@ -941,9 +964,11 @@ class MasterServer:
                 result="ok",
                 detail=f"审批通过 by {approved_by}",
             )
-            # 审批通过即注册入集群 — 否则 agent 只发心跳找不到节点, 永不上线。
-            # approval_manager._approved 缓存了 join 时上报的 hostname/ip/port + metadata
-            # (memory/max_tasks/cpu/...); 注册 NodeInfo 从 metadata 还原, 否则 0 内存 → 派发失败。
+            # approval registers the node into the cluster — otherwise the agent only sends heartbeats and never comes
+            # online.
+            # approval_manager._approved caches the hostname/ip/port + metadata reported at join time
+            # (memory/max_tasks/cpu/...); the registered NodeInfo is restored from metadata, else 0 memory → dispatch
+            # fails.
             approved_req = self._approval_manager._approved.get(node_id)
             if approved_req is not None and node_id not in self.master.nodes:
                 md = approved_req.metadata or {}
@@ -1054,7 +1079,7 @@ class MasterServer:
             )
             return {"status": "ok"}
 
-        # #63: 节点 drain — 停止派发新任务到该节点 (in-flight 继续), 用于维护/下线。
+        # #63: node drain — stop dispatching new tasks to it (in-flight continue), for maintenance/decommission.
         @app.post("/api/nodes/{node_id}/drain")
         async def drain_node(node_id: str, request: Request):
             _enforce_user_rbac(request, "/api/nodes/drain", "POST")
@@ -1101,15 +1126,17 @@ class MasterServer:
 
         @app.get("/api/nodes/{node_id}/drain-status")
         async def drain_status(node_id: str):
-            # #69: drain 状态契约 — 编排器/supervisor/CLI --wait 据此判断可否停服务。
-            # ready=true = drain 中且在途任务为 0。long_task_active=true = 有长任务阻塞。
+            # #69: drain status contract — orchestrator/supervisor/CLI --wait use this to decide whether the service
+            # can stop.
+            # ready=true = draining with 0 in-flight tasks. long_task_active=true = a long task is blocking.
             st = await self.master.drain_status(node_id)
             if st is None:
                 raise HTTPException(status_code=404, detail=f"节点 {node_id} 不存在")
             return st
 
-        # #73: supervisor 协调转发 — master → 对端 agent → 本机 fusion-sv CLI。
-        # 跨节点路径: CLI/编排器调 master 本路由, master HTTP 转发到 node agent /api/supervisor/{op}。
+        # #73: supervisor coordination forwarding — master → peer agent → local fusion-sv CLI.
+        # cross-node path: CLI/orchestrator hits this master route, master forwards over HTTP to node agent
+        # /api/supervisor/{op}.
         _SUPERVISOR_OPS = {"status", "drain", "rollout", "shutdown", "backup"}
 
         @app.post("/api/nodes/{node_id}/supervisor/{op}")
@@ -1190,7 +1217,8 @@ class MasterServer:
             online = await self.master.get_online_nodes()
             all_nodes = await self.master.snapshot_nodes()
             view = self.master.membership_view()
-            # #76: 集群级 epoch/leader_id (客户端确定性拒过期 leader); 每节点条目同值 (同一 master 视图)。
+            # #76: cluster-level epoch/leader_id (clients deterministically reject stale leaders); node entries share
+            # the value (one master view).
             epoch = self.master.leader_epoch()
             leader_id = self.master.current_leader_id()
             nodes_out = []
@@ -1203,11 +1231,13 @@ class MasterServer:
                 "total": len(all_nodes),
                 "online": len(online),
                 "nodes": nodes_out,
-                # #72: 成员视图权威性 — cluster_view=本 master 视图权威 (leader 或近窗口同步自 leader);
-                # partitioned=少数派脑裂 (非 leader 且 leader 未知, 无法达仲裁, 客户端应全局写禁用)。
+                # #72: membership view authority — cluster_view=this master's view is authoritative (leader or recently
+                # synced from leader);
+                # partitioned=minority split-brain (not leader and leader unknown, no quorum; clients should disable
+                # writes globally).
                 "cluster_view": view["cluster_view"],
                 "partitioned": view["partitioned"],
-                # #76: 领导纪元 + leader_id (单调, failover 递增; 客户端拒 epoch < 已知最大值)。
+                # #76: leader epoch + leader_id (monotonic, incremented on failover; clients reject epoch < known max).
                 "epoch": epoch,
                 "leader_id": leader_id,
                 "is_leader": self.master._is_leader,
@@ -1219,7 +1249,7 @@ class MasterServer:
             if not node:
                 raise HTTPException(status_code=404, detail=f"节点 {node_id} 不存在")
             entry = _node_to_resp(node)
-            # #76: 单节点详情亦带 epoch/leader_id (客户端逐节点比对, 免额外 stats 调用)。
+            # #76: single-node detail also carries epoch/leader_id (per-node client comparison, no extra stats call).
             entry["epoch"] = self.master.leader_epoch()
             entry["leader_id"] = self.master.current_leader_id()
             return entry
@@ -1231,12 +1261,12 @@ class MasterServer:
             await self.master.unregister_node(node_id)
             return {"status": "ok"}
 
-        # ── 任务管理 ──
+        # ── Task management ──
 
         @app.post("/api/tasks/submit")
         async def submit_task(req: TaskSubmitRequest, request: Request):
-            # GAP-8 (Phase F2): 用户令牌 → per-user RBAC + task.user=已认证 user_id (防伪造)。
-            # 集群令牌 → node-RBAC (内部可信), task.user=req.user (内部调用方自声明)。
+            # GAP-8 (Phase F2): user token → per-user RBAC + task.user=authenticated user_id (anti-forgery).
+            # cluster token → node-RBAC (internally trusted), task.user=req.user (internal caller self-declared).
             user_actor = _enforce_user_rbac(request, "/api/tasks/submit", "POST")
             if not await _check_permission("master", "/api/tasks/submit", "POST"):
                 self._audit.log(
@@ -1248,8 +1278,9 @@ class MasterServer:
                     detail="权限不足: task submit",
                 )
                 raise HTTPException(status_code=403, detail="权限不足: task submit")
-            # HA standby/选举空窗守卫: 选举已配置时, 非 leader → 拒绝提交;
-            # 非 leader 且 leader 未定 (选举空窗) → 拒绝提交 (P1-17, 避免双主脑裂窗口误派)。
+            # HA standby/election-window guard: when an election is configured, non-leader → reject submit;
+            # non-leader with no decided leader (election window) → reject submit (P1-17, avoids mis-dispatch during
+            # split-brain windows).
             if self.master._election is not None and not self.master._is_leader:
                 raise HTTPException(status_code=503, detail="standby 模式, 非 leader 拒绝任务提交")
             if (
@@ -1258,11 +1289,11 @@ class MasterServer:
                 and not self.master._election.leader_known
             ):
                 raise HTTPException(status_code=503, detail="选举过渡中, leader 未定, 拒绝任务提交")
-            # #77: per-leader token 过期写入拒绝 (opt-in, HA + env FUSION_LEADER_TOKEN_ENFORCE=1)。
+            # #77: per-leader token stale-write rejection (opt-in, HA + env FUSION_LEADER_TOKEN_ENFORCE=1).
             self._check_leader_token(request)
             mode = ParallelMode.PIPELINE if req.mode == "pipeline" else ParallelMode.DATA
-            # #65: pipeline 未启用 → 早拒 400 (上游 /distributed/* 未实现 fusion-mlx#621)。
-            # 不走下游 404 → 任务直接 FAILED; 这里 fail visibly (Rule 12)。
+            # #65: pipeline not enabled → early-reject 400 (upstream /distributed/* unimplemented, fusion-mlx#621).
+            # skips the downstream 404 path → task goes straight to FAILED; fail visibly here (Rule 12).
             if mode == ParallelMode.PIPELINE:
                 _pipeline_enabled = (
                     bool(self._cluster_config.get("parallel.pipeline_enabled", False))
@@ -1275,11 +1306,14 @@ class MasterServer:
                         detail="pipeline 模式未启用: 上游 /distributed/* 未实现 (fusion-mlx#621); "
                         "设 parallel.pipeline_enabled=true 且上游落地后启用",
                     )
-            # F2: 用户令牌 → task.user 取已认证身份 (忽略客户端 req.user, 防伪造审计 actor)。
-            # 集群令牌 → req.user (内部可信自声明, HA/CLI/agent 路径)。
+                # #144: shard spec validation — fail at submit, not at dispatch.
+                _validate_pipeline_request(req)
+            # F2: user token → task.user takes the authenticated identity (client req.user ignored, anti-forgery audit
+            # actor).
+            # cluster token → req.user (internally trusted self-declaration, HA/CLI/agent paths).
             effective_user = user_actor if user_actor else req.user
             await self._resolve_tenant_quota(effective_user)
-            # #84 sandbox 委派: X-Fusion-Target-Node 硬绑定 + X-Fusion-Run-Id 登记
+            # #84 sandbox delegation: X-Fusion-Target-Node hard pin + X-Fusion-Run-Id registration
             _pinned, _run_id = await _resolve_sandbox_headers(request, req.exclude_nodes, mode)
             _aa_prefix = self.master.aa_task_prefix()
             _aa_owner = self.master.aa_owner()
@@ -1295,7 +1329,7 @@ class MasterServer:
                 created_at=time.time(),
                 required_capability=req.required_capability,
                 preferred_node_id=req.preferred_node_id,
-                # #31 重试节点规避: 透传硬黑名单
+                # #31 retry node avoidance: pass the hard blacklist through
                 exclude_nodes=list(req.exclude_nodes),
                 priority=req.priority,
                 tier=req.tier,
@@ -1308,7 +1342,10 @@ class MasterServer:
                     "temperature": req.temperature,
                 },
                 batch_id=req.batch_id,
-                # #84: sandbox 硬绑定节点 (调度只派该节点, 不重路由)
+                # #144: shard spec reaches the scheduler — pipeline dispatch builds
+                # layer_range/shard_index per segment from it.
+                model_shards=list(req.model_shards),
+                # #84: sandbox hard-pinned node (scheduler dispatches only to it, no rerouting)
                 pinned_node_id=_pinned,
             )
             if _pinned:
@@ -1325,7 +1362,8 @@ class MasterServer:
                     f"{' pinned=' + _pinned if _pinned else ''}{' run_id=' + _run_id if _run_id else ''}"
                 ),
             )
-            # #71 幂等: X-Idempotency-Key 命中 → 复用已存在任务, 不新建 (客户端重试不产生重复任务)。
+            # #71 idempotency: X-Idempotency-Key hit → reuse the existing task, no new one (client retries create no
+            # duplicates).
             _idem_key = request.headers.get("x-idempotency-key", "").strip()
             if _idem_key:
                 existing_id = await self.master.try_idempotency(_idem_key)
@@ -1337,22 +1375,24 @@ class MasterServer:
             ok = await self.master.assign_task(task)
             if not ok:
                 raise HTTPException(status_code=503, detail="可用节点不足，任务分配失败")
-            # #71 幂等: 派发成功后登记键 → task_id (后续同键重试复用)。
+            # #71 idempotency: register key → task_id after successful dispatch (later same-key retries reuse it).
             if _idem_key:
                 await self.master.register_idempotency(_idem_key, task.task_id)
-            # #84: run-id 登记 (attach/resume 按 run_id 查任务)
+            # #84: run-id registration (attach/resume look up the task by run_id)
             if _run_id:
                 await self.master.register_run_id(_run_id, task.task_id)
-            # P1-H: 任务可能入优先级队列 (节点不足/配额满) → PENDING 状态返回 202。
+            # P1-H: task may enter the priority queue (no nodes/quota full) → return 202 with PENDING status.
             if task.status == TaskStatus.PENDING and task.task_id in {t.task_id for t in self.master._pending_queue}:
                 resp = _task_to_resp(task)
                 resp["queued"] = True
                 return JSONResponse(status_code=202, content=resp)
             return _task_to_resp(task)
 
-        # #79 测试批次编排协议 — /api/test/batches/* (供 fusion-autotest 等外部测试平台调度分布式测试)。
-        # 复用现有调度核心: 批次内每 job = ClusterTask(task_type="test", batch_id=...),
-        # assign_task 派发, 失败/超时/节点下线重派/fencing/熔断全继承 (零新增失败逻辑)。
+        # #79 test batch orchestration protocol — /api/test/batches/* (external platforms like fusion-autotest schedule
+        # distributed tests).
+        # reuses the existing scheduling core: each job in a batch = ClusterTask(task_type="test", batch_id=...),
+        # dispatched via assign_task; retry/timeout/node-offline redispatch/fencing/circuit-breaking all inherited
+        # (zero new failure logic).
         async def _build_test_batch(req: TestBatchSubmitRequest, request: Request) -> dict[str, Any]:
             user_actor = _enforce_user_rbac(request, "/api/test/batches", "POST")
             if not await _check_permission("master", "/api/tasks/submit", "POST"):
@@ -1527,8 +1567,8 @@ class MasterServer:
                     result_obj = task.result if isinstance(task.result, dict) else None
                     error = task.error or ""
                     if isinstance(result_obj, dict):
-                        # _dispatch_data 包装 result={"outputs":[{exit_code,...}], ...};
-                        # 取首个 output 的 exit_code (DATA 单节点派发)。
+                        # _dispatch_data wraps result={"outputs":[{exit_code,...}], ...};
+                        # take the exit_code of the first output (DATA single-node dispatch).
                         outputs = result_obj.get("outputs") or []
                         if outputs and isinstance(outputs[0], dict):
                             exit_code = outputs[0].get("exit_code")
@@ -1566,10 +1606,11 @@ class MasterServer:
                 "tasks": [_task_to_resp(t) for t in all_tasks],
             }
 
-        # P1-18 (审计 §5.5): 任务状态 SSE 推送 — 客户端无需轮询即知 FAILED/COMPLETED。
-        # 必须注册在 /api/tasks/{task_id} 之前, 否则 "events" 被 path param 捕获。
-        # BearerAuthMiddleware 已覆盖 /api/* (仅豁免 health/docs), SSE 鉴权同其它端点。
-        # ── #82 常驻节点会话登记/交接 — cowork 经此登记 origin 会话, 笔记本离线时交接常驻节点 ──
+        # P1-18 (audit §5.5): task status SSE push — clients learn FAILED/COMPLETED without polling.
+        # must register before /api/tasks/{task_id}, else "events" is captured by the path param.
+        # BearerAuthMiddleware already covers /api/* (only health/docs exempt); SSE auth matches other endpoints.
+        # ── #82 resident-node session register/handoff — cowork registers origin sessions here; laptop offline → hand
+        # off to resident node ──
 
         @app.post("/api/sessions")
         async def register_session(req: SessionRegisterRequest, request: Request):
@@ -1655,10 +1696,11 @@ class MasterServer:
             )
             return {"status": "ok", "session": session}
 
-        # ── #84 集群侧共享会话存储 — agent-studio 跨节点 resume 的 transcript/checkpoint 载体 ──
-        # Master 唯一权威存储; 任一节点上的消费者经 Bearer 直连 master 水化/回写。
-        # 语义对齐 fusion-agent-studio SessionStore 适配器 (list/get/put/delete/fork)。
-        # RBAC: 读 = task:list (VIEWER 可读), 写/删/fork = task:submit (USER 起)。
+        # ── #84 cluster-side shared session store — transcript/checkpoint carrier for agent-studio cross-node resume ──
+        # Master is the sole authoritative store; consumers on any node hydrate/write back over Bearer directly to
+        # master.
+        # semantics align with the fusion-agent-studio SessionStore adapter (list/get/put/delete/fork).
+        # RBAC: read = task:list (VIEWER ok), write/delete/fork = task:submit (USER up).
 
         @app.get("/api/v1/session-store")
         async def session_store_list(request: Request, limit: int = 50):
@@ -1735,7 +1777,7 @@ class MasterServer:
             )
             return {"status": "ok", "session": forked}
 
-        # #84 sandbox 委派 run 查询 — X-Fusion-Run-Id → 任务状态 (attach/resume 用)。
+        # #84 sandbox delegation run query — X-Fusion-Run-Id → task status (for attach/resume).
         @app.get("/api/v1/runs/{run_id}")
         async def run_lookup(run_id: str, request: Request):
             _enforce_user_rbac(request, "/api/v1/runs", "GET")
@@ -1778,23 +1820,25 @@ class MasterServer:
 
         @app.get("/api/tasks/{task_id}")
         async def get_task(task_id: str, request: Request):
-            # P2-8 (审计 §3.4): 纯 {task_id} 详情读 → task:list (VIEWER 可读)。
+            # P2-8 (audit §3.4): plain {task_id} detail read → task:list (VIEWER readable).
             _enforce_user_rbac(request, "/api/tasks/" + task_id, "GET")
             task = await self.master.get_task(task_id)
             if not task:
                 raise HTTPException(status_code=404, detail=f"任务 {task_id} 不存在")
             return _task_to_resp(task)
 
-        # F3 (#27): /v1/chat/completions 轻量代理 — 统一推理入口, 走 select_nodes 路由策略。
-        # 非任务流水线 (同步直返, 不进 self.tasks/持久化/优先级队列)。
-        # 流程: 用户令牌鉴权 (chat:complete; VIEWER→403) → 租户在途配额 (429 超限)
-        # → select_nodes(DATA, count=1) → 转发选中节点 agent /api/v1/chat/completions
-        # → agent FusionMLXBackend.chat → 原生 OpenAI 格式直返 / 流式透传。
-        # 集群令牌亦放行 (内部调用, 无用户配额 gate) — 走 node-RBAC (master 全权)。
+        # F3 (#27): /v1/chat/completions lightweight proxy — unified inference entry, uses the select_nodes routing
+        # strategy.
+        # not the task pipeline (synchronous return, no self.tasks/persistence/priority queue).
+        # flow: user token auth (chat:complete; VIEWER→403) → tenant in-flight quota (429 over limit)
+        # → select_nodes(DATA, count=1) → forward to the selected node agent /api/v1/chat/completions
+        # → agent FusionMLXBackend.chat → native OpenAI format returned directly / streamed through.
+        # cluster tokens also pass (internal calls, no user quota gate) — via node-RBAC (master full access).
         @app.post("/v1/chat/completions")
         async def chat_completions_proxy(req: ChatCompletionsProxyRequest, request: Request):
             user_actor = _enforce_user_rbac(request, "/v1/chat/completions", "POST")
-            # 租户在途配额: 仅用户令牌 gate (集群令牌无租户, 不限)。0=不限直接放行。
+            # tenant in-flight quota: gates user tokens only (cluster tokens have no tenant, unlimited). 0=unlimited,
+            # pass through.
             if user_actor:
                 if not await self.master.acquire_chat_slot(user_actor):
                     self._audit.log(
@@ -1807,20 +1851,23 @@ class MasterServer:
                     )
                     raise HTTPException(status_code=429, detail="租户推理并发配额已满, 稍后重试")
 
-            # 槽已占 (用户令牌)。统一 try/finally 释放: 流式在 _relay 内释放 (生成器生命周期),
-            # 非流式/异常在此处 finally 释放。stream_released 标记避免双重释放。
+            # slot held (user token). Uniform try/finally release: streaming releases inside _relay (generator
+            # lifetime),
+            # non-streaming/errors release in this finally. stream_released flag prevents double release.
             stream_released = False
             try:
-                # 节点选择: DATA 单节点, 复用现有路由策略 (负载/本地优先/熔断过滤)。
+                # node selection: DATA single node, reuses existing routing strategy (load/locality-first/ban
+                # filtering).
                 nodes = await self.master.select_nodes(ParallelMode.DATA, count=1)
                 if not nodes:
                     raise HTTPException(status_code=503, detail="无可用推理节点")
                 node = nodes[0]
-                # 出站 SSRF 守卫 — build_safe_url + is_safe_peer_host (与派发一致)。
+                # outbound SSRF guard — build_safe_url + is_safe_peer_host (same as dispatch).
                 if not is_safe_peer_host(node.ip_address):
                     raise HTTPException(status_code=503, detail=f"节点 {node.node_id} 非安全对端")
                 url = build_safe_url(mtls_scheme(), node.ip_address, node.port, "/api/v1/chat/completions")
-                # 复用派发连接池 + token (测试 monkeypatch _get_dispatch_http 即可拦截出站)。
+                # reuses the dispatch connection pool + token (tests monkeypatch _get_dispatch_http to intercept
+                # outbound).
                 client = await self.master._get_dispatch_http()
                 token = self.master._get_dispatch_token()
                 headers = {
@@ -1836,7 +1883,8 @@ class MasterServer:
                     "stream": req.stream,
                     "extra": req.extra,
                 }
-                # P1-3 (审计 §3.7): chat 代理路径可选 PII 脱敏 (config security.http_pii_scrub, 默认关)。
+                # P1-3 (audit §3.7): chat proxy path optional PII scrubbing (config security.http_pii_scrub, default
+                # off).
                 if self.master._is_http_pii_scrub_enabled():
                     scrubber = self.master._get_pii_scrubber()
                     scrubbed_msgs, hits = scrubber.scrub_value(payload["messages"])
@@ -1856,8 +1904,9 @@ class MasterServer:
                     f"chat 代理转发: user={user_actor!r} → node={node.node_id} model={req.model} stream={req.stream}"
                 )
                 if req.stream:
-                    # 流式: 透传 agent SSE 字节流到客户端。stream 生命周期绑生成器 (aiter_raw 消费时才取),
-                    # 槽在 _relay finally 释放 (生成器结束/断开均触发)。
+                    # streaming: forward agent SSE bytes to the client. stream lifetime bound to the generator (taken
+                    # only while aiter_raw consumes),
+                    # slot released in _relay finally (fires on generator end/disconnect).
                     async def _relay():
                         try:
                             async with client.stream(
@@ -1872,9 +1921,9 @@ class MasterServer:
                             if user_actor:
                                 await self.master.release_chat_slot(user_actor)
 
-                    stream_released = True  # 流式槽交 _relay 释放, 外层 finally 跳过
+                    stream_released = True  # streaming slot released by _relay, outer finally skips
                     return StreamingResponse(_relay(), media_type="text/event-stream")
-                # 非流式: 同步取 agent 响应, 原生 OpenAI 格式直返。
+                # non-streaming: fetch the agent response synchronously, return native OpenAI format directly.
                 resp = await client.post(url, json=payload, headers=headers, timeout=120.0)
                 if resp.status_code == 429:
                     raise HTTPException(status_code=429, detail="推理后端限流, 稍后重试")
@@ -1887,13 +1936,14 @@ class MasterServer:
                 logger.error(f"chat 代理失败: {e}")
                 raise HTTPException(status_code=502, detail=f"推理代理失败: {str(e)[:200]}")
             finally:
-                # 非流式/异常 (含 503/502) 释放槽; 流式槽已在 _relay finally 释放 (跳过防双重)。
+                # non-streaming/errors (incl. 503/502) release the slot; streaming slot already released in _relay
+                # finally (skip to avoid double).
                 if user_actor and not stream_released:
                     await self.master.release_chat_slot(user_actor)
 
         @app.post("/api/tasks/{task_id}/cancel")
         async def cancel_task(task_id: str, req: TaskCancelRequest, request: Request):
-            # F2: 用户令牌 per-user RBAC; VIEWER 无 task:cancel → 403。
+            # F2: user token per-user RBAC; VIEWER lacks task:cancel → 403.
             user_actor = _enforce_user_rbac(request, "/api/tasks/cancel", "POST")
             if not await _check_permission("master", "/api/tasks/cancel", "POST"):
                 self._audit.log(
@@ -1905,12 +1955,13 @@ class MasterServer:
                     detail="权限不足: task cancel",
                 )
                 raise HTTPException(status_code=403, detail="权限不足: task cancel")
-            # #77: per-leader token 过期写入拒绝 (opt-in, HA + env FUSION_LEADER_TOKEN_ENFORCE=1)。
+            # #77: per-leader token stale-write rejection (opt-in, HA + env FUSION_LEADER_TOKEN_ENFORCE=1).
             self._check_leader_token(request)
             task = await self.master.get_task(task_id)
             if not task:
                 raise HTTPException(status_code=404, detail=f"任务 {task_id} 不存在")
-            # 取消前快照受影响节点 (cancel_task 会清空 assigned_nodes), 取消后通知各节点中止运行推理
+            # snapshot affected nodes before cancel (cancel_task clears assigned_nodes), notify nodes to abort running
+            # inference after
             affected_nodes = []
             if task:
                 affected_nodes = list(task.assigned_nodes)
@@ -1930,15 +1981,16 @@ class MasterServer:
                 result="ok",
                 detail=f"task_id={task_id} reason={req.reason}",
             )
-            # R4: 传播取消到运行中节点 (真中止, 非假动作)。
-            # 去重 (子任务 assigned_nodes 可能重叠), 单 AsyncClient 复用 + asyncio.gather 并发通知。
+            # R4: propagate cancel to running nodes (real abort, not a no-op).
+            # dedupe (subtask assigned_nodes may overlap), one shared AsyncClient + asyncio.gather concurrent
+            # notification.
             unique_nodes = list(dict.fromkeys(affected_nodes))
             node_snapshots = {nid: await self.master.get_node(nid) for nid in unique_nodes}
             targets = [(nid, node) for nid, node in node_snapshots.items() if node]
 
             async def _notify(client, nid, node):
                 try:
-                    # H2 (AR #24): 出站 SSRF 守卫 — 不裸 f-string, 走 build_safe_url+is_safe_peer_host
+                    # H2 (AR #24): outbound SSRF guard — no bare f-strings, go through build_safe_url+is_safe_peer_host
                     if not is_safe_peer_host(node.ip_address):
                         logger.warning(f"取消通知跳过非安全对端: {nid} ({node.ip_address!r})")
                         return None
@@ -1970,10 +2022,10 @@ class MasterServer:
                     notified = [r for r in results if r]
             return {"status": "cancelled", "task_id": task_id, "notified_nodes": notified}
 
-        # M4-04 任务降级
+        # M4-04 task degradation
         @app.post("/api/tasks/{task_id}/degrade")
         async def degrade_task(task_id: str, request: Request):
-            # F2: 用户令牌 per-user RBAC; USER 无 task:degrade → 403, ADMIN 有。
+            # F2: user token per-user RBAC; USER lacks task:degrade → 403, ADMIN has it.
             _enforce_user_rbac(request, "/api/tasks/degrade", "POST")
             ok = await self.master.degrade_task(task_id)
             if not ok:
@@ -1982,7 +2034,7 @@ class MasterServer:
 
         @app.post("/api/tasks/{task_id}/migrate")
         async def migrate_task(task_id: str, request: Request):
-            # F2: 用户令牌 per-user RBAC; USER 无 task:migrate → 403, ADMIN 有。
+            # F2: user token per-user RBAC; USER lacks task:migrate → 403, ADMIN has it.
             user_actor = _enforce_user_rbac(request, "/api/tasks/migrate", "POST")
             if not await _check_permission("master", "/api/tasks/migrate", "POST"):
                 raise HTTPException(status_code=403, detail="权限不足: task migrate")
@@ -2000,7 +2052,7 @@ class MasterServer:
             )
             return {"status": "ok", "task_id": task_id}
 
-        # ── KV 缓存 ──
+        # ── KV cache ──
 
         @app.post("/api/kv/register")
         async def register_kv(req: KVRegisterRequest, request: Request):
@@ -2033,8 +2085,9 @@ class MasterServer:
         @app.post("/api/kv/sync")
         async def sync_kv(req: KVSyncRequest, request: Request):
             _enforce_user_rbac(request, "/api/kv/sync", "POST")
-            # GAP-7 (#33): 跨节点 KV 张量同步 — master 编排源 agent /api/kv/export → 目标 /api/kv/import。
-            # standby 守卫 (非 leader 拒绝派发型操作)。
+            # GAP-7 (#33): cross-node KV tensor sync — master orchestrates source agent /api/kv/export → target
+            # /api/kv/import.
+            # standby guard (non-leader rejects dispatch-type operations).
             if self.master._election is not None and not self.master._is_leader:
                 raise HTTPException(status_code=503, detail="standby master 不执行 KV 同步")
             ok = await self.master.sync_kv_cache(
@@ -2055,14 +2108,15 @@ class MasterServer:
             )
             return {"status": "ok" if ok else "skip", "synced": 1 if ok else 0}
 
-        # ── 集群统计 ──
+        # ── Cluster stats ──
 
         @app.get("/api/cluster/stats")
         async def cluster_stats():
             return await self.master.get_stats()
 
-        # ── #76/#77 领导凭据端点 ──
-        # 客户端 (Fusion Studio) failover 后取当前 epoch/leader_id/leader_token, 再发变更请求带 X-Leader-Token。
+        # ── #76/#77 leader credentials endpoint ──
+        # clients (Fusion Studio) fetch current epoch/leader_id/leader_token after failover, then send writes with
+        # X-Leader-Token.
         @app.get("/api/leader/credentials")
         async def leader_credentials(request: Request):
             _enforce_user_rbac(request, "/api/leader/credentials", "GET")
@@ -2074,7 +2128,7 @@ class MasterServer:
                 "enforce": self.master.leader_token_enforce(),
             }
 
-        # ── M7-06 监控 API ──
+        # ── M7-06 monitoring API ──
 
         @app.get("/api/v1/cluster/stats", response_model=V1ClusterStatsResponse)
         async def v1_cluster_stats():
@@ -2092,11 +2146,12 @@ class MasterServer:
                     "total_memory_gb": round(total_mem, 2),
                     "available_memory_gb": round(avail_mem, 2),
                     "utilization": round(1.0 - avail_mem / max(total_mem, 0.01), 4) if total_mem > 0 else 0.0,
-                    # #76: 领导纪元 + leader_id + is_leader (客户端确定性拒过期 leader 响应)。
+                    # #76: leader epoch + leader_id + is_leader (clients deterministically reject stale leader
+                    # responses).
                     "epoch": stats.get("epoch", 0),
                     "leader_id": stats.get("leader_id", ""),
                     "is_leader": stats.get("is_leader", True),
-                    # #77: per-leader token (failover 后刷新; 旧 token 提交 → 409, opt-in enforce)。
+                    # #77: per-leader token (refresh after failover; old token submit → 409, opt-in enforce).
                     "leader_token": stats.get("leader_token", ""),
                 },
                 "tasks": {
@@ -2107,9 +2162,9 @@ class MasterServer:
                 "load_summary": stats.get("load_summary", {}),
             }
 
-        # ── S2 Prometheus 监控指标端点 ──
-        # 集群级聚合: 节点数/任务状态/KV 池/内存/派发延迟分位/重试次数。
-        # 纯文本 0.0.4 exposition, 无外部依赖。Bearer 鉴权不豁免 (内部抓取携带 token)。
+        # ── S2 Prometheus metrics endpoint ──
+        # cluster-level aggregates: node count/task states/KV pool/memory/dispatch latency quantiles/retry count.
+        # plain-text 0.0.4 exposition, no external deps. Bearer auth not exempted (internal scrapers carry the token).
 
         @app.get("/api/v1/metrics")
         async def prometheus_metrics(request: Request):
@@ -2136,7 +2191,7 @@ class MasterServer:
                 "active_tasks": node.active_tasks,
                 "max_tasks": node.max_tasks,
                 "network_rtt_ms": node.network_rtt_ms,
-                # #64: 真实 MLX Metal 显存 (统一内存派生)
+                # #64: real MLX Metal memory (derived from unified memory)
                 "gpu_memory_used_gb": node.gpu_memory_used_gb,
                 "gpu_memory_total_gb": node.gpu_memory_total_gb,
                 "draining": node.draining,
@@ -2153,7 +2208,7 @@ class MasterServer:
 
         @app.get("/api/v1/tasks/{task_id}/progress", response_model=V1TaskProgressResponse)
         async def task_progress(task_id: str, request: Request):
-            # P2-8 (审计 §3.4): progress 读子路径 → task:list (VIEWER 可读)。
+            # P2-8 (audit §3.4): progress read subpath → task:list (VIEWER readable).
             _enforce_user_rbac(request, "/api/v1/tasks/" + task_id + "/progress", "GET")
             task = await self.master.get_task(task_id)
             if not task:
@@ -2182,7 +2237,7 @@ class MasterServer:
 
         @app.get("/api/v1/tasks/{task_id}/timeline")
         async def task_timeline(task_id: str, request: Request):
-            # P2-8 (审计 §3.4): timeline 读子路径 → task:list (VIEWER 可读)。
+            # P2-8 (audit §3.4): timeline read subpath → task:list (VIEWER readable).
             _enforce_user_rbac(request, "/api/v1/tasks/" + task_id + "/timeline", "GET")
             task = await self.master.get_task(task_id)
             if not task:
@@ -2232,7 +2287,7 @@ class MasterServer:
                             }
                         )
             if task.completed_at > 0:
-                # P3-29: PARTIAL 单独标事件类型 (非 failed — 有部分结果)
+                # P3-29: PARTIAL gets its own event type (not failed — has partial results)
                 if task.status == TaskStatus.COMPLETED:
                     event_type = "completed"
                 elif task.status == TaskStatus.PARTIAL:
@@ -2254,7 +2309,7 @@ class MasterServer:
                 "events": events,
             }
 
-        # M8-02 日志导出
+        # M8-02 log export
         @app.get("/api/v1/observability/logs/export")
         async def export_logs(request: Request, fmt: str = "json", since: float = 0.0, node_id: str = ""):
             _enforce_user_rbac(request, "/api/v1/observability/logs/export", "GET")
@@ -2271,7 +2326,7 @@ class MasterServer:
             except Exception as e:
                 raise HTTPException(status_code=500, detail=str(e))
 
-        # M8-03 智能优化建议
+        # M8-03 optimization suggestions
         @app.get("/api/v1/observability/suggestions", response_model=V1ObservabilitySuggestionsResponse)
         async def get_optimization_suggestions():
             obs = getattr(self.master, "_observability", None)
@@ -2283,7 +2338,7 @@ class MasterServer:
             except Exception as e:
                 return {"suggestions": [], "error": str(e)}
 
-        # M8 活跃告警查询
+        # M8 active alerts query
         @app.get("/api/v1/observability/alerts")
         async def get_active_alerts(severity: str = ""):
             obs = getattr(self.master, "_observability", None)
@@ -2308,15 +2363,16 @@ class MasterServer:
             except Exception as e:
                 return {"alerts": [], "error": str(e)}
 
-        # ── F4 (#32): /api/v1 集群控制契约 — typed response_model, 覆盖 9 操作 ──
-        # agent-studio cluster_server 可据此桥接真实 multi-node 集群 (替代内存 dev 集群)。
-        # 复用底层 master 方法 + 现有鉴权辅助 (_enforce_user_rbac / _check_permission),
-        # 仅加 response_model 类型化。旧 /api/* 路由保留向后兼容 (raw dict)。
+        # ── F4 (#32): /api/v1 cluster control contract — typed response_model, covering 9 operations ──
+        # agent-studio cluster_server can bridge a real multi-node cluster on this (replacing the in-memory dev
+        # cluster).
+        # reuses underlying master methods + existing auth helpers (_enforce_user_rbac / _check_permission),
+        # only adding response_model typing. Old /api/* routes kept for backward compat (raw dict).
         @app.get("/api/v1/nodes", response_model=V1NodeListResponse)
         async def v1_list_nodes():
             online = await self.master.get_online_nodes()
             all_nodes = await self.master.snapshot_nodes()
-            # #76: 每节点条目带 epoch/leader_id (同集群视图同值)。
+            # #76: each node entry carries epoch/leader_id (same value within one cluster view).
             epoch = self.master.leader_epoch()
             leader_id = self.master.current_leader_id()
             nodes_out = []
@@ -2346,7 +2402,7 @@ class MasterServer:
 
         @app.post("/api/v1/nodes/register", response_model=V1NodeRegisterResponse)
         async def v1_register_node(req: NodeRegisterRequest, request: Request):
-            # 复用 /api/nodes/register 同源审批 + 协议兼容校验 + ban 拦截逻辑。
+            # reuses the same approval + protocol compat check + ban interception logic as /api/nodes/register.
             _enforce_user_rbac(request, "/api/v1/nodes/register", "POST")
             if not is_safe_path_segment(req.node_id):
                 raise HTTPException(status_code=400, detail="非法 node_id")
@@ -2459,7 +2515,7 @@ class MasterServer:
                 raise HTTPException(status_code=403, detail="权限不足: task submit")
             if self.master._election is not None and not self.master._is_leader:
                 raise HTTPException(status_code=503, detail="standby 模式, 非 leader 拒绝任务提交")
-            # #77: per-leader token 过期写入拒绝 (opt-in, HA + env FUSION_LEADER_TOKEN_ENFORCE=1)。
+            # #77: per-leader token stale-write rejection (opt-in, HA + env FUSION_LEADER_TOKEN_ENFORCE=1).
             self._check_leader_token(request)
             mode = ParallelMode.PIPELINE if req.mode == "pipeline" else ParallelMode.DATA
             if mode == ParallelMode.PIPELINE:
@@ -2474,9 +2530,11 @@ class MasterServer:
                         detail="pipeline 模式未启用: 上游 /distributed/* 未实现 (fusion-mlx#621); "
                         "设 parallel.pipeline_enabled=true 且上游落地后启用",
                     )
+                # #144: shard spec validation — fail at submit, not at dispatch.
+                _validate_pipeline_request(req)
             effective_user = user_actor if user_actor else req.user
             await self._resolve_tenant_quota(effective_user)
-            # #84 sandbox 委派: X-Fusion-Target-Node 硬绑定 + X-Fusion-Run-Id 登记
+            # #84 sandbox delegation: X-Fusion-Target-Node hard pin + X-Fusion-Run-Id registration
             _pinned, _run_id = await _resolve_sandbox_headers(request, req.exclude_nodes, mode)
             _aa_prefix = self.master.aa_task_prefix()
             _aa_owner = self.master.aa_owner()
@@ -2504,7 +2562,10 @@ class MasterServer:
                     "temperature": req.temperature,
                 },
                 batch_id=req.batch_id,
-                # #84: sandbox 硬绑定节点 (调度只派该节点, 不重路由)
+                # #144: shard spec reaches the scheduler — pipeline dispatch builds
+                # layer_range/shard_index per segment from it.
+                model_shards=list(req.model_shards),
+                # #84: sandbox hard-pinned node (scheduler dispatches only to it, no rerouting)
                 pinned_node_id=_pinned,
             )
             if _pinned:
@@ -2521,7 +2582,7 @@ class MasterServer:
                     f"{' pinned=' + _pinned if _pinned else ''}{' run_id=' + _run_id if _run_id else ''}"
                 ),
             )
-            # #71 幂等: X-Idempotency-Key 命中 → 复用已存在任务, 不新建。
+            # #71 idempotency: X-Idempotency-Key hit → reuse the existing task, no new one.
             _idem_key = request.headers.get("x-idempotency-key", "").strip()
             if _idem_key:
                 existing_id = await self.master.try_idempotency(_idem_key)
@@ -2535,7 +2596,7 @@ class MasterServer:
                 raise HTTPException(status_code=503, detail="可用节点不足，任务分配失败")
             if _idem_key:
                 await self.master.register_idempotency(_idem_key, task.task_id)
-            # #84: run-id 登记 (attach/resume 按 run_id 查任务)
+            # #84: run-id registration (attach/resume look up the task by run_id)
             if _run_id:
                 await self.master.register_run_id(_run_id, task.task_id)
             resp = _task_to_resp(task)
@@ -2571,19 +2632,21 @@ class MasterServer:
                 raise HTTPException(status_code=400, detail=f"任务 {task_id} 降级失败")
             return {"status": "ok", "task_id": task_id}
 
-        # 旧 /api/v1 路由已 bless 为 typed (response_model) — 见上方 task_progress /
-        # v1_cluster_stats / get_optimization_suggestions。F4 不再新增重复路由
-        # (first-registered-wins 导致后注册被遮蔽)。
+        # old /api/v1 routes are already blessed as typed (response_model) — see task_progress /
+        # v1_cluster_stats / get_optimization_suggestions above. F4 adds no duplicate routes
+        # (first-registered-wins would shadow later registrations).
 
-        # ── GAP-8 (Phase F2): 用户管理 CRUD ──
-        # 仅 ADMIN (user:manage 权限, check_user_path_access 把关)。
-        # 集群令牌无用户身份 → _enforce_user_rbac 返回 "" 不拦; 但用户管理是用户面能力,
-        # 集群令牌 (内部 HA/CLI) 不该建用户 → 额外守卫: 无 user_store 或无 user 身份 → 403/503。
-        # 令牌明文仅签发/轮换时返回一次 (与 UserStore 语义一致)。
+        # ── GAP-8 (Phase F2): user management CRUD ──
+        # ADMIN only (user:manage permission, gated by check_user_path_access).
+        # cluster tokens carry no user identity → _enforce_user_rbac returns "" and does not block; but user management
+        # is user-plane,
+        # cluster tokens (internal HA/CLI) must not create users → extra guard: no user_store or no user identity →
+        # 403/503.
+        # token plaintext returned once at issue/rotate only (matches UserStore semantics).
 
-        # 用户管理路由前置 — 须有 user_store + 用户令牌 (ADMIN) 身份。
+        # user management route guard — requires user_store + a user token (ADMIN) identity.
         #
-        # 返回已认证 actor (ADMIN user_id)。无 user_store → 503; 非用户令牌 → 403。
+        # returns the authenticated actor (ADMIN user_id). No user_store → 503; non-user token → 403.
         #
         def _require_user_store(request: Request):
             if self._user_store is None:
@@ -2593,7 +2656,8 @@ class MasterServer:
                 )
             actor = _enforce_user_rbac(request, "/api/v1/users", "POST")
             if not actor:
-                # 集群令牌调用户管理 — 内部流量无用户身份, 拒 (用户管理须 ADMIN 用户令牌)
+                # cluster token calling user management — internal traffic has no user identity, reject (needs an ADMIN
+                # user token)
                 self._audit.log(
                     actor="",
                     action="permission_deny",
@@ -2647,7 +2711,7 @@ class MasterServer:
             rec = self._user_store.get_user(user_id)
             if rec is None:
                 raise HTTPException(status_code=404, detail=f"用户 {user_id} 不存在")
-            # 不返回 token_hash/salt (敏感), 仅元信息 + 令牌列表 (tid/label/created_at)
+            # do not return token_hash/salt (sensitive), only metadata + token list (tid/label/created_at)
             return {
                 "user_id": rec.user_id,
                 "role": rec.role.value,
@@ -2715,7 +2779,7 @@ class MasterServer:
                 result="ok",
                 detail=f"user={user_id} label={req.label!r}",
             )
-            # 明文仅此一次返回 — 不记审计 (防日志泄露令牌)
+            # plaintext returned once only — not audited (prevents token leaking into logs)
             return {"status": "ok", "user_id": user_id, "token": token, "token_shown_once": True}
 
         @app.delete("/api/v1/users/{user_id}/tokens/{tid}")
@@ -2755,12 +2819,13 @@ class MasterServer:
             )
             return {"status": "ok", "user_id": user_id, "token": token, "token_shown_once": True}
 
-        # ── P2-20 配置热加载 (审计 §6.8) ──
-        # 重读 config.json + 重应用运行时可调字段; 须重启字段 (端口/ha_config/mdns) 仅提示不生效。
+        # ── P2-20 config hot reload (audit §6.8) ──
+        # re-reads config.json + re-applies runtime-tunable fields; restart-required fields (ports/ha_config/mdns) only
+        # hint, do not apply.
         @app.post("/api/v1/config/reload")
         async def reload_config(request: Request):
-            # P1-6 (审计 §3.4): config/reload 登记 user:manage — 用户令牌仅 ADMIN 可过;
-            # 集群令牌 (内部可信) → _enforce_user_rbac 返 "" 不拦。
+            # P1-6 (audit §3.4): config/reload requires user:manage — user tokens must be ADMIN;
+            # cluster tokens (internally trusted) → _enforce_user_rbac returns "", not blocked.
             _enforce_user_rbac(request, "/api/v1/config/reload", "POST")
             cfg = self._cluster_config
             if cfg is None:
@@ -2773,7 +2838,7 @@ class MasterServer:
             except Exception as e:
                 logger.error(f"配置热加载失败: {e}")
                 raise HTTPException(status_code=500, detail=f"配置重载失败: {e}") from e
-            # 运行时可调字段重应用: 租户并发配额 + 优先级队列上限 (configure_scheduling)。
+            # re-applies runtime-tunable fields: tenant concurrency quota + priority queue cap (configure_scheduling).
             tenant_max = cfg.get("scheduling.tenant_max_concurrent", 4)
             max_pending = cfg.get("scheduling.max_pending_queue", 1000)
             idem_ttl = cfg.get("scheduling.idempotency_ttl_seconds", 86400.0)
@@ -2801,15 +2866,15 @@ class MasterServer:
                 "config_path": cfg.config_path,
             }
 
-        # ── HA 双 Master 选举 + 任务同步 ──
-        # POST /api/ha/vote — 对端 master 拉票, 透传 ClusterMaster.handle_vote_request。
-        # POST /api/ha/sync-tasks — leader 推送任务快照, standby 合并落盘。
-        # 单 Master 模式 (无选举配置) 投票拒绝, 同步忽略。
+        # ── HA dual-Master election + task sync ──
+        # POST /api/ha/vote — peer master solicits votes, forwards to ClusterMaster.handle_vote_request.
+        # POST /api/ha/sync-tasks — leader pushes the task snapshot, standby merges and persists.
+        # single Master mode (no election config) rejects votes, ignores sync.
 
         @app.post("/api/ha/vote")
         async def ha_vote(req: HAVoteRequest, request: Request):
-            # P1-6 (审计 §3.4): 集群内部路由 — 用户令牌拒 (CLUSTER_INTERNAL),
-            # 仅 cluster_token (leader/standby 互信) 可达。
+            # P1-6 (audit §3.4): cluster-internal routes — user tokens rejected (CLUSTER_INTERNAL),
+            # only cluster_token (leader/standby mutual trust) can reach them.
             _enforce_user_rbac(request, "/api/ha/vote", "POST")
             from fusion_multi_node.master.election import VoteRequest, VoteResponse
 
@@ -2835,20 +2900,20 @@ class MasterServer:
         @app.post("/api/ha/sync-tasks")
         async def ha_sync_tasks(req: HASyncTasksRequest, request: Request):
             _enforce_user_rbac(request, "/api/ha/sync-tasks", "POST")
-            # P1-10: pydantic list[dict] 已校验类型, 删手动 isinstance 守卫。
+            # P1-10: pydantic list[dict] already validated types, manual isinstance guards removed.
             merged = await self.master.receive_synced_tasks(req.tasks)
             return {"status": "ok", "merged": merged}
 
-        # GAP-1 (Phase C): leader 推送全状态 (nodes/kv/banned) 到 standby — always-on failover。
+        # GAP-1 (Phase C): leader pushes full state (nodes/kv/banned) to standby — always-on failover.
         @app.post("/api/ha/sync-state")
         async def ha_sync_state(req: HASyncStateRequest, request: Request):
             _enforce_user_rbac(request, "/api/ha/sync-state", "POST")
-            # P1-10: receive_synced_state 读 state.get("nodes"/"kv_cache"/"banned_nodes"),
-            # 需 dict → model_dump() 转发。
+            # P1-10: receive_synced_state reads state.get("nodes"/"kv_cache"/"banned_nodes"),
+            # needs a dict → forward via model_dump().
             counts = await self.master.receive_synced_state(req.model_dump())
             return {"status": "ok", "counts": counts}
 
-        # C1: Leader→Follower 心跳 — 维持 leader 权威, 防 follower 超时误判重选。
+        # C1: Leader→Follower heartbeat — keeps leader authority, prevents follower timeout misjudging a re-election.
         @app.post("/api/ha/heartbeat")
         async def ha_heartbeat(req: HAHeartbeatRequest, request: Request):
             _enforce_user_rbac(request, "/api/ha/heartbeat", "POST")
@@ -2857,11 +2922,12 @@ class MasterServer:
             await self.master.handle_heartbeat(req.leader_id, req.term)
             return {"status": "ok"}
 
-        # ── issue #52 跨节点 guard 契约原语 (3 原语 6 路由) ──
-        # 多节点仅定义 TRANSPORT + IDENTITY + KEY SCHEME; fusion-guard 实现消费方
-        # (federated 链验证 / RuleSet reconcile / confirm 聚合)。100% 本地/LAN, 无云。
+        # ── issue #52 cross-node guard contract primitives (3 primitives, 6 routes) ──
+        # multi-node only defines TRANSPORT + IDENTITY + KEY SCHEME; fusion-guard implements the consumer
+        # (federated chain verification / RuleSet reconcile / confirm aggregation). 100% local/LAN, no cloud.
 
-        # 原语 1 — 审计链段拉取: guard 聚合各节点审计链做跨节点 federated 验证。
+        # primitive 1 — audit chain segment fetch: guard aggregates per-node audit chains for cross-node federated
+        # verification.
         @app.get("/api/v1/audit/chain")
         async def audit_chain(request: Request, since_seq: int = 0):
             _enforce_user_rbac(request, "/api/v1/audit/chain", "GET")
@@ -2873,7 +2939,7 @@ class MasterServer:
                 fetched_at=datetime.now(UTC).isoformat(),
             )
 
-        # 原语 2 — 规则纪元: guard reconcile 基线。advance 仅 ADMIN; get USER/VIEWER 可读。
+        # primitive 2 — rule epoch: guard reconcile baseline. advance ADMIN only; get readable by USER/VIEWER.
         @app.get("/api/v1/rules/epoch")
         async def get_rule_epoch(request: Request):
             _enforce_user_rbac(request, "/api/v1/rules/epoch", "GET")
@@ -2900,7 +2966,7 @@ class MasterServer:
             )
             return V1RuleEpochResponse(epoch=epoch, advanced_at=datetime.now(UTC).isoformat())
 
-        # 原语 2 接收端 — standby/agent 广播接收 (集群内部, CLUSTER_INTERNAL)。
+        # primitive 2 receiver — standby/agent broadcast intake (cluster-internal, CLUSTER_INTERNAL).
         @app.post("/api/rules/epoch")
         async def receive_rule_epoch(req: RuleEpochReceiveRequest, request: Request):
             _enforce_user_rbac(request, "/api/rules/epoch", "POST")
@@ -2909,7 +2975,8 @@ class MasterServer:
                 raise HTTPException(status_code=409, detail=result.get("reason", "纪元回退"))
             return result
 
-        # 原语 3 — confirm 中继: agent/guard POST 确认到 master 聚合 (MAC 鉴集群成员身份)。
+        # primitive 3 — confirm relay: agent/guard POST confirmations to master for aggregation (MAC proves cluster
+        # membership).
         @app.post("/api/confirm")
         async def confirm_relay(req: ConfirmRelayRequest, request: Request):
             _enforce_user_rbac(request, "/api/confirm", "POST")
@@ -2926,39 +2993,40 @@ class MasterServer:
                 raise HTTPException(status_code=401, detail=result.get("reason", "MAC 校验失败"))
             return result
 
-        # 原语 3 — guard 查聚合 confirm (可按 epoch 过滤)。
+        # primitive 3 — guard queries aggregated confirms (epoch filter optional).
         @app.get("/api/v1/confirms")
         async def list_confirms(request: Request, epoch: int | None = None):
             _enforce_user_rbac(request, "/api/v1/confirms", "GET")
             confirms = await self.master.get_confirms(epoch)
             return V1ConfirmListResponse(confirms=confirms, count=len(confirms))
 
-    # C11: 本地 liveness 检查 — 磁盘可写 / 内存充足 / task-store 可写。
+    # C11: local liveness check — disk writable / enough memory / task-store writable.
     #
-    # 全本地无出站无锁, 供 /api/health (liveness) 与 /api/health/deep (readiness) 复用。
-    # 失败项进 checks 字典返回 (key→bool), 上层据此定 status。
+    # fully local, no outbound, no locks; shared by /api/health (liveness) and /api/health/deep (readiness).
+    # failures go into the returned checks dict (key→bool); callers derive status from it.
     #
     def _liveness_checks(self) -> dict[str, Any]:
         checks: dict[str, Any] = {}
         try:
             import psutil
 
-            # 磁盘: task-store 所在分区剩余 > 512MB (绝对下限, 兼容 Mac APFS 容器占比失真)
+            # disk: > 512MB free on the task-store partition (absolute floor; Mac APFS container ratios can be
+            # misleading)
             store_dir = self.master._task_store_path.parent
             if store_dir.exists():
                 usage = psutil.disk_usage(str(store_dir))
                 checks["disk_ok"] = usage.free > 512 * 1024 * 1024
             else:
-                # 目录不存在视作可创建 — 写探针会建
+                # missing directory counts as creatable — the write probe creates it
                 checks["disk_ok"] = True
-            # 内存: 可用 > 256MB (master 自身常驻 + 任务簿)
+            # memory: > 256MB available (master resident footprint + task bookkeeping)
             mem = psutil.virtual_memory()
             checks["mem_ok"] = mem.available > 256 * 1024 * 1024
         except Exception as e:
             logger.warning(f"liveness 资源采集失败: {e}")
             checks["disk_ok"] = True
             checks["mem_ok"] = True
-        # task-store 可写: 原子写探针 (写即删, 不污染 tasks.json)
+        # task-store writable: atomic write probe (write then delete, no tasks.json pollution)
         try:
             self.master._task_store_path.parent.mkdir(parents=True, exist_ok=True)
             probe = self.master._task_store_path.with_suffix(".health_probe")
@@ -2988,7 +3056,8 @@ class MasterServer:
         try:
             await self._uvicorn_server.serve()
         except OSError as e:
-            # 端口被占用 — 明确报冲突端口 (issue #25 同类: 同机服务撞端口难定位)。
+            # port in use — report the conflicting port explicitly (issue #25 family: same-host port collisions are
+            # hard to locate).
             _CONFLICT = {
                 11452: "fusion-multi-node Master (本服务)",
                 11458: "fusion-multi-node Agent",
@@ -3056,4 +3125,32 @@ def _task_to_resp(t: ClusterTask) -> dict[str, Any]:
         "sub_tasks": t.sub_tasks,
         "result": t.result,
         "batch_id": t.batch_id,
+        "model_shards": t.model_shards,
     }
+
+
+# #144: pipeline shard spec validation — mode=pipeline over HTTP used to accept a task
+# with empty model_shards, guaranteed to fail later at dispatch
+# ("pipeline_step 缺 model_id 或 layer_range"). Fail visibly at submit instead.
+def _validate_pipeline_request(req: TaskSubmitRequest) -> None:
+    if req.mode != "pipeline":
+        return
+    if not (req.model_id or req.model_name):
+        raise HTTPException(status_code=400, detail="pipeline 模式需要 model_id 或 model_name")
+    if not req.model_shards:
+        raise HTTPException(
+            status_code=400,
+            detail="pipeline 模式需要 model_shards: 每个 shard 一项, 含 layer_range [start, end] (整数, start < end)",
+        )
+    for i, shard in enumerate(req.model_shards):
+        lr = shard.get("layer_range") if isinstance(shard, dict) else None
+        if (
+            not isinstance(lr, list)
+            or len(lr) != 2
+            or not all(isinstance(x, int) and not isinstance(x, bool) for x in lr)
+            or not (0 <= lr[0] < lr[1])
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"model_shards[{i}].layer_range 非法: 须为 [start, end] 且 0 <= start < end",
+            )

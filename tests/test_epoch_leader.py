@@ -1,14 +1,14 @@
-# #76 epoch/leader_id 暴露测试。
+# #76 epoch/leader_id exposure tests.
 #
-# 验证:
-# (a) 单 Master: /api/nodes + /api/cluster/stats + /api/v1/nodes + /api/v1/cluster/stats
-# 返回 epoch=0, leader_id="", is_leader=True。
-# (b) HA standby leader: setup_election 后 epoch 来自 current_term, leader_id=已当选 leader。
-# (c) 每节点条目带 epoch/leader_id 与集群级同值。
-# (d) /api/leader/credentials 返回 epoch/leader_id/leader_token/is_leader/enforce。
-# (e) current_leader_id 单 Master 返 "" (无 HA 节点 id)。
+# Verify:
+# (a) Single master: /api/nodes + /api/cluster/stats + /api/v1/nodes + /api/v1/cluster/stats
+# return epoch=0, leader_id="", is_leader=True.
+# (b) HA elected leader: after setup_election, epoch comes from current_term and leader_id is the elected leader.
+# (c) Each node entry carries epoch/leader_id matching the cluster-level values.
+# (d) /api/leader/credentials returns epoch/leader_id/leader_token/is_leader/enforce.
+# (e) current_leader_id returns "" for a single master (no HA node id).
 #
-# 走 ASGITransport (无真 TCP), Bearer 鉴权携带 TEST_TOKEN。
+# Via ASGITransport (no real TCP), Bearer auth with TEST_TOKEN.
 
 from __future__ import annotations
 
@@ -72,7 +72,7 @@ class TestEpochSingleMaster:
         assert body["epoch"] == 0
         assert body["leader_id"] == ""
         assert body["is_leader"] is True
-        # 每节点条目同值
+        # Same values on every node entry
         for entry in body["nodes"]:
             assert entry["epoch"] == 0
             assert entry["leader_id"] == ""
@@ -138,7 +138,7 @@ class TestEpochHAMode:
             priority=10,
             known_nodes=[{"node_id": "master-2", "priority": 1}],
         )
-        # 模拟当选: leader_id 置本节点, current_term > 0
+        # Simulate election: leader_id set to this node, current_term > 0
         m._is_leader = True
         m._election._leader_id = "master-1"
         m._election.current_term = 3
@@ -155,7 +155,7 @@ class TestEpochHAMode:
             priority=1,
             known_nodes=[{"node_id": "master-1", "priority": 10}],
         )
-        # standby: 非 leader, 知晓 leader=master-1, term 同步
+        # standby: not leader, knows leader=master-1, term synced
         m._is_leader = False
         m._election._leader_id = "master-1"
         m._election.current_term = 5
@@ -177,7 +177,7 @@ class TestEpochHAMode:
         try:
             assert tok1 != tok2
             assert len(tok1) == 32 and len(tok2) == 32
-            # 同 epoch 同 leader_id → 同 token (确定性)
+            # Same epoch + same leader_id -> same token (deterministic)
             m._election.current_term = 1
             assert m.leader_token() == tok1
         finally:

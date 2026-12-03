@@ -1,7 +1,7 @@
-# #89: fusion_core.config 单点解析接入后的语义回归。
+# #89: semantic regression after wiring in fusion_core.config single-point resolution.
 #
-# 显式参数优先; env 链 FUSION_CLIENT_KEY → FUSION_MLX_API_KEY (旧名 warn) → MLX_API_KEY;
-# dev 缺 key 返 "" + warning; FUSION_PROFILE=prod 缺 key RuntimeError (fail-fast)。
+# Explicit args first; env chain FUSION_CLIENT_KEY -> FUSION_MLX_API_KEY (legacy name warns) -> MLX_API_KEY;
+# dev with no key returns "" + warning; FUSION_PROFILE=prod with no key raises RuntimeError (fail-fast).
 
 import pytest
 
@@ -13,7 +13,8 @@ _KEY_ENVS = ("FUSION_CLIENT_KEY", "FUSION_MLX_API_KEY", "MLX_API_KEY", "FUSION_P
 
 @pytest.fixture(autouse=True)
 def _clean_key_env(monkeypatch):
-    # 本机 shell 常驻 FUSION_CLIENT_KEY — 测试须显式清空, 隔离真实环境。
+    # The local shell always exports FUSION_CLIENT_KEY — tests must clear it explicitly to isolate from the real
+    # environment.
     for var in _KEY_ENVS:
         monkeypatch.delenv(var, raising=False)
 
@@ -41,7 +42,8 @@ def test_legacy_mlx_api_key_alias_with_warning(monkeypatch, caplog):
 
 
 def test_dev_missing_key_returns_empty_with_warning(caplog):
-    # _ANON_WARNED 进程级 once-only — 先清, 防随机顺序下前序用例已消费掉 warning。
+    # _ANON_WARNED is process-level once-only — clear it first so randomized ordering cannot have the warning consumed
+    # by an earlier case.
     import fusion_core.config as _fc_config
 
     _fc_config._ANON_WARNED.clear()
@@ -66,7 +68,8 @@ def test_prod_explicit_key_no_raise(monkeypatch):
 
 
 def test_service_port_multinode_env_name(monkeypatch):
-    # cli._master_http 端口解析走 service_port("multinode", ...) — env 名须是 FUSION_MULTINODE_PORT。
+    # cli._master_http port resolution goes through service_port("multinode", ...) — the env name must be
+    # FUSION_MULTINODE_PORT.
     from fusion_core.config import service_port
 
     monkeypatch.setenv("FUSION_MULTINODE_PORT", "21552")

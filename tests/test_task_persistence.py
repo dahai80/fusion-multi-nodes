@@ -1,7 +1,8 @@
-# H3 Master 任务持久化 + 启动恢复测试。
+# H3 master task persistence + startup recovery tests.
 #
-# 验证崩溃自愈: RUNNING/PENDING 任务落盘 → 新 Master 启动恢复 → RUNNING 置 PENDING 重派。
-# 终态任务不落盘。无文件时启动恢复 0 任务。
+# Verifies crash self-healing: RUNNING/PENDING tasks persisted → a new Master recovers at startup → RUNNING reset to
+# PENDING for redispatch.
+# Terminal tasks are not persisted. With no file, startup recovers 0 tasks.
 # No external API callers — internal unit tests.
 
 import asyncio
@@ -55,7 +56,7 @@ class TestPersistRestore:
         async with m._tasks_lock:
             m.tasks["t-run"] = t
             snap = m._persist_tasks_locked()
-        # P1-11: 落盘在锁释放后。
+        # P1-11: persistence happens after the lock is released.
         m._write_task_store(snap)
         assert (tmp_path / "tasks.json").exists()
 
@@ -170,7 +171,8 @@ class TestPersistRestore:
 
     @pytest.mark.asyncio
     async def test_fsync_runs_outside_tasks_lock(self, tmp_path):
-        # P1-11 (审计 §4.2): 落盘 (含 os.fsync) 须在 _tasks_lock 释放后执行, 不持锁 fsync。
+        # P1-11 (audit §4.2): persistence (including os.fsync) must run after _tasks_lock is released — no fsync while
+        # holding the lock.
         m = _master_with_store(tmp_path)
         async with m._tasks_lock:
             m.tasks["t1"] = _task("t1", TaskStatus.RUNNING)
@@ -190,8 +192,9 @@ class TestPersistRestore:
 
     @pytest.mark.asyncio
     async def test_fsync_does_not_block_event_loop(self, tmp_path):
-        # P0-4 (审计): _write_task_store 含 os.fsync 同步阻塞 — 移 asyncio.to_thread 后
-        # 落盘期间事件循环须可推进 (并行 asyncio.sleep 计时器不受慢盘拖累)。
+        # P0-4 (audit): _write_task_store contains blocking os.fsync — after moving to asyncio.to_thread,
+        # the event loop must keep progressing during persistence (a parallel asyncio.sleep timer is not dragged down
+        # by a slow disk).
         m = _master_with_store(tmp_path)
         async with m._tasks_lock:
             m.tasks["t1"] = _task("t1", TaskStatus.RUNNING)
@@ -199,7 +202,8 @@ class TestPersistRestore:
         real_write = m._write_task_store
 
         def slow_write(pending):
-            # 模拟慢盘 fsync: 同步阻塞 500ms (若在事件循环线程, 会拖垮并发协程)
+            # simulate slow-disk fsync: block synchronously for 500ms (on the event-loop thread it would starve
+            # concurrent coroutines)
             import time as _t
 
             _t.sleep(0.5)
@@ -209,21 +213,24 @@ class TestPersistRestore:
             mp.setattr(m, "_write_task_store", slow_write)
             t0 = time.monotonic()
             persist_task = asyncio.create_task(m._persist_tasks())
-            # 并行计时器: 200ms sleep — 若 fsync 阻塞事件循环, 此 sleep 会被 500ms 慢盘推迟到 ~500ms+ 才完成
+            # parallel timer: 200ms sleep — if fsync blocked the event loop, this sleep would be delayed by the 500ms
+            # slow disk to ~500ms+
             timer_task = asyncio.create_task(asyncio.sleep(0.2))
             await timer_task
             timer_elapsed = time.monotonic() - t0
             await persist_task
-        # 计时器应在 ~200ms 完成 (容忍满载调度抖动), 不被 500ms 慢盘拖到 ~500ms — 证明 fsync 移出事件循环。
+        # the timer should finish around ~200ms (tolerates loaded-scheduler jitter), not be dragged to ~500ms by the
+        # slow disk — proving fsync is off the event loop.
         assert timer_elapsed < 0.3, f"事件循环被 fsync 阻塞: 计时器 {timer_elapsed:.3f}s 应 < 0.3s"
         assert (tmp_path / "tasks.json").exists()
 
     @pytest.mark.asyncio
     async def test_persist_failure_emits_alert_and_metric(self, tmp_path):
-        # P1-15 (审计 §5.6): _write_task_store 落盘失败须发 critical 告警 + 失败指标, 不静默吞。
+        # P1-15 (audit §5.6): _write_task_store persistence failure must raise a critical alert + failure metric, never
+        # silently swallowed.
         m = _master_with_store(tmp_path)
         m._observability = ClusterObservability()
-        # 指向不可写路径触发 open() 失败 (父目录是文件 → mkdir 或 open 抛)
+        # point at an unwritable path to trigger open() failure (parent is a file → mkdir or open raises)
         bad_path = tmp_path / "blocker"
         bad_path.write_text("x")
         m._task_store_path = bad_path / "tasks.json"
@@ -235,8 +242,9 @@ class TestPersistRestore:
 
     @pytest.mark.asyncio
     async def test_retry_count_survives_persist_restore(self, tmp_path):
-        # P2-26 (审计 §5.7): _retry_count 是动态属性, asdict 不序列化 → 崩溃重启归零
-        # → 允许额外重试超 _max_retry_attempts。显式序列化+恢复须闭环。
+        # P2-26 (audit §5.7): _retry_count is a dynamic property, asdict does not serialize it → crash restart resets
+        # it to zero
+        # → allowing extra retries beyond _max_retry_attempts. Explicit serialization + recovery must close the loop.
         m = _master_with_store(tmp_path)
         t = _task("t-retry", TaskStatus.RUNNING)
         t._retry_count = 2
@@ -244,10 +252,10 @@ class TestPersistRestore:
             m.tasks["t-retry"] = t
             snap = m._persist_tasks_locked()
         m._write_task_store(snap)
-        # 落盘 JSON 含 _retry_count
+        # persisted JSON contains _retry_count
         data = json.loads((tmp_path / "tasks.json").read_text())
         assert data["tasks"][0]["_retry_count"] == 2
-        # 新 Master 恢复: 重试预算保留, 不归零
+        # new Master recovers: retry budget preserved, not reset to zero
         m2 = _master_with_store(tmp_path)
         restored = await m2._restore_tasks()
         assert restored == 1

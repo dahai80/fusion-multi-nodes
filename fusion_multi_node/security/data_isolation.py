@@ -1,9 +1,9 @@
-# M6-01 Master 数据隔离 — 阻止 Master 专有数据同步到 Worker 节点。
+# M6-01 Master data isolation — prevents Master-only data from being synced to Worker nodes.
 #
-# 受保护路径/模式:
-# - *.db, *.sqlite (SQLite 数据库)
-# - soul.md, memory.md (Agent 持久记忆)
-# - .fusion/master/ (Master 专有目录)
+# Protected paths/patterns:
+# - *.db, *.sqlite (SQLite databases)
+# - soul.md, memory.md (Agent persistent memory)
+# - .fusion/master/ (Master-only directory)
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ class DataIsolationPolicy:
                 logger.debug(f"数据隔离: {path} 匹配 Master 专有模式 {pattern}")
                 return True
 
-        # 路径判定走 realpath + commonpath, 防符号链接绕过隔离 (AR审计 P2)
+        # Path checks use realpath + commonpath to prevent symlink bypass of isolation (AR audit P2)
         real = self._safe_realpath(norm)
         for master_path in self.master_only_paths:
             norm_master = os.path.normpath(master_path)
@@ -61,12 +61,13 @@ class DataIsolationPolicy:
                         logger.debug(f"数据隔离: {path} (realpath) 位于 Master 专有路径 {master_path}")
                         return True
                 except ValueError:
-                    # 跨设备/不同卷 → commonpath 抛 ValueError, 回退 normpath 判定已上方处理
+                    # Different device/volume → commonpath raises ValueError; the normpath check above already covered
+                    # it
                     pass
 
         return False
 
-    # 安全 realpath — 路径不存在不抛异常, 返回 normpath 兜底。
+    # Safe realpath — does not raise on nonexistent paths, falls back to normpath.
     @staticmethod
     def _safe_realpath(path: str) -> str:
         try:
