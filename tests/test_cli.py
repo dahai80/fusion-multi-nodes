@@ -71,51 +71,153 @@ class TestCLIBase:
 
 
 class TestNodeCommands:
+    #126: node list/info 改走 Master HTTP API (_master_http), 不再读本地 _get_master()。
+    @staticmethod
+    def _nodes_payload():
+        return {
+            "total": 3,
+            "online": 2,
+            "nodes": [
+                {
+                    "node_id": "n0",
+                    "hostname": "mac0",
+                    "ip_address": "10.0.0.0",
+                    "port": 11458,
+                    "status": "online",
+                    "role": "worker",
+                    "total_memory_gb": 64.0,
+                    "available_memory_gb": 50.0,
+                    "cpu_cores": 10,
+                    "gpu_cores": 16,
+                    "device_model": "Mac14,2",
+                    "active_tasks": 0,
+                    "max_tasks": 4,
+                    "score": 0.5,
+                    "draining": False,
+                    "drivers": [],
+                },
+                {
+                    "node_id": "n1",
+                    "hostname": "mac1",
+                    "ip_address": "10.0.0.1",
+                    "port": 11458,
+                    "status": "online",
+                    "role": "worker",
+                    "total_memory_gb": 64.0,
+                    "available_memory_gb": 40.0,
+                    "cpu_cores": 10,
+                    "gpu_cores": 16,
+                    "device_model": "Mac14,2",
+                    "active_tasks": 1,
+                    "max_tasks": 4,
+                    "score": 0.4,
+                    "draining": False,
+                    "drivers": [],
+                },
+                {
+                    "node_id": "n2",
+                    "hostname": "mac2",
+                    "ip_address": "10.0.0.2",
+                    "port": 11458,
+                    "status": "offline",
+                    "role": "worker",
+                    "total_memory_gb": 64.0,
+                    "available_memory_gb": 30.0,
+                    "cpu_cores": 10,
+                    "gpu_cores": 16,
+                    "device_model": "Mac14,2",
+                    "active_tasks": 2,
+                    "max_tasks": 4,
+                    "score": 0.3,
+                    "draining": False,
+                    "drivers": [],
+                },
+            ],
+        }
+
     def test_node_help(self, runner):
         result = runner.invoke(cli, ["node", "--help"])
         assert result.exit_code == 0
 
     def test_node_list_empty(self, runner):
-        with patch("fusion_multi_node.cli._get_master", return_value=ClusterMaster()):
+        with patch(
+            "fusion_multi_node.cli._master_http",
+            new_callable=AsyncMock,
+            return_value={"total": 0, "online": 0, "nodes": []},
+        ):
             result = runner.invoke(cli, ["node", "list"])
             assert result.exit_code == 0
+            assert "暂无节点" in result.output
 
-    def test_node_list_with_nodes(self, runner, master_with_nodes):
-        with patch("fusion_multi_node.cli._get_master", return_value=master_with_nodes):
+    def test_node_list_with_nodes(self, runner):
+        with patch(
+            "fusion_multi_node.cli._master_http",
+            new_callable=AsyncMock,
+            return_value=self._nodes_payload(),
+        ):
             result = runner.invoke(cli, ["node", "list"])
             assert result.exit_code == 0
             assert "n0" in result.output
+            assert "总计: 3 节点" in result.output
 
-    def test_node_list_online_only(self, runner, master_with_nodes):
-        with patch("fusion_multi_node.cli._get_master", return_value=master_with_nodes):
+    def test_node_list_online_only(self, runner):
+        with patch(
+            "fusion_multi_node.cli._master_http",
+            new_callable=AsyncMock,
+            return_value=self._nodes_payload(),
+        ):
             result = runner.invoke(cli, ["node", "list", "--online"])
             assert result.exit_code == 0
+            assert "n0" in result.output
+            assert "n2" not in result.output
 
     @pytest.mark.asyncio
-    async def test_async_list_nodes_with_nodes(self, master_with_nodes):
-        with patch("fusion_multi_node.cli._get_master", return_value=master_with_nodes):
+    async def test_async_list_nodes_with_nodes(self):
+        with patch(
+            "fusion_multi_node.cli._master_http",
+            new_callable=AsyncMock,
+            return_value=self._nodes_payload(),
+        ):
             await _async_list_nodes(online_only=False)
 
     @pytest.mark.asyncio
-    async def test_async_list_nodes_online_only(self, master_with_nodes):
-        with patch("fusion_multi_node.cli._get_master", return_value=master_with_nodes):
+    async def test_async_list_nodes_online_only(self):
+        with patch(
+            "fusion_multi_node.cli._master_http",
+            new_callable=AsyncMock,
+            return_value=self._nodes_payload(),
+        ):
             await _async_list_nodes(online_only=True)
 
     @pytest.mark.asyncio
     async def test_async_list_nodes_empty(self):
-        with patch("fusion_multi_node.cli._get_master", return_value=ClusterMaster()):
+        with patch(
+            "fusion_multi_node.cli._master_http",
+            new_callable=AsyncMock,
+            return_value={"total": 0, "online": 0, "nodes": []},
+        ):
             await _async_list_nodes(online_only=False)
 
-    def test_node_info_existing(self, runner, master_with_nodes):
-        with patch("fusion_multi_node.cli._get_master", return_value=master_with_nodes):
+    def test_node_info_existing(self, runner):
+        with patch(
+            "fusion_multi_node.cli._master_http",
+            new_callable=AsyncMock,
+            return_value=self._nodes_payload(),
+        ):
             result = runner.invoke(cli, ["node", "info", "n0"])
             assert result.exit_code == 0
             assert "n0" in result.output
+            assert "Mac14,2" in result.output
 
     def test_node_info_missing(self, runner):
-        with patch("fusion_multi_node.cli._get_master", return_value=ClusterMaster()):
+        with patch(
+            "fusion_multi_node.cli._master_http",
+            new_callable=AsyncMock,
+            return_value=self._nodes_payload(),
+        ):
             result = runner.invoke(cli, ["node", "info", "missing"])
             assert result.exit_code == 0
+            assert "节点不存在" in result.output
 
     def test_node_start_help(self, runner):
         result = runner.invoke(cli, ["node", "start", "--help"])
@@ -164,11 +266,24 @@ class TestClusterCommands:
         result = runner.invoke(cli, ["cluster", "--help"])
         assert result.exit_code == 0
 
-    def test_cluster_status(self, runner, master_with_nodes):
-        with patch("fusion_multi_node.cli._get_master", return_value=master_with_nodes):
+    def test_cluster_status(self, runner):
+        #126: cluster status 改走 Master HTTP API。
+        stats_payload = {
+            "total_nodes": 3,
+            "online_nodes": 2,
+            "total_tasks": 5,
+            "active_tasks": 1,
+            "completed_tasks": 3,
+            "failed_tasks": 1,
+            "kv_cache_entries": 7,
+            "total_memory_gb": 192.0,
+            "available_memory_gb": 120.0,
+        }
+        with patch("fusion_multi_node.cli._master_http", new_callable=AsyncMock, return_value=stats_payload):
             result = runner.invoke(cli, ["cluster", "status"])
             assert result.exit_code == 0
-            assert "n0" in result.output or "3" in result.output
+            assert "总节点:     3" in result.output
+            assert "在线节点:   2" in result.output
 
     def test_cluster_stop(self, runner):
         with patch("fusion_multi_node.cli._async_cluster_stop", new_callable=AsyncMock):

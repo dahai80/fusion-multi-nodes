@@ -405,7 +405,7 @@ class ClusterSyncManager:
         # #64: 抓 MLX Metal 显存 (sync, 2s 超时, 底座未运行返 None → 0.0)。
         from fusion_multi_node.agent.mlx_memory import fetch_mlx_memory_sync
 
-        _mlx_url = os.environ.get("FUSION_MLX_URL") or "http://localhost:11432"
+        _mlx_url = os.environ.get("FUSION_MLX_URL") or "http://localhost:11434"  #130
         _api_key = client_key()
         gpu_total = 0.0
         gpu_used = 0.0

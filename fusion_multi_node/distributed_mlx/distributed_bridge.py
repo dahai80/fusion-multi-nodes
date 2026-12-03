@@ -133,7 +133,8 @@ class DistributedMLXBridge:
         model_name: str,
         shard_id: int,
         node_id: str,
-        fusion_mlx_port: int = 11432,
+        #130: fusion-mlx 实际默认 11434 (11432 是 fusion-gateway)
+        fusion_mlx_port: int = 11434,
     ) -> bool:
         shards = self._shards.get(model_name, [])
         if shard_id >= len(shards):
@@ -176,7 +177,8 @@ class DistributedMLXBridge:
         model_name: str,
         prompt: str,
         node_chain: list[str],
-        fusion_mlx_port: int = 11432,
+        #130: fusion-mlx 实际默认 11434 (11432 是 fusion-gateway)
+        fusion_mlx_port: int = 11434,
     ) -> dict[str, Any]:
         pipeline_id = f"pipe_{model_name}_{len(self._active_pipelines)}"
         self._active_pipelines[pipeline_id] = {
@@ -253,7 +255,8 @@ class DistributedMLXBridge:
         model_name: str,
         prompts: list[str],
         nodes: list[str],
-        fusion_mlx_port: int = 11432,
+        #130: fusion-mlx 实际默认 11434 (11432 是 fusion-gateway)
+        fusion_mlx_port: int = 11434,
     ) -> list[dict[str, Any]]:
         load: dict[str, int] = dict.fromkeys(nodes, 0)
         tasks: list[asyncio.Task] = []
@@ -319,7 +322,7 @@ class DistributedMLXBridge:
     #
     async def _get_model_config(self, model_name: str) -> dict[str, Any]:
         client = await self._get_http_client(10.0)
-        _mlx_base = os.environ.get("FUSION_MLX_URL") or "http://localhost:11432"
+        _mlx_base = os.environ.get("FUSION_MLX_URL") or "http://localhost:11434"  #130
         try:
             resp = await client.get(f"{_mlx_base}/v1/models/{model_name}")
         except Exception as e:

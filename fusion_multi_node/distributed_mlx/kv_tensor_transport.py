@@ -115,7 +115,7 @@ class MLXKVTransport:
 
     def __init__(
         self,
-        base_url: str = "http://localhost:11432",
+        base_url: str = "http://localhost:11434",
         api_key: str = "",
         timeout: float = 60.0,
     ):

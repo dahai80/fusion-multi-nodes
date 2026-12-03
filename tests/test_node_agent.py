@@ -529,6 +529,82 @@ class TestNodeAgentReportFault:
         assert ok is False
 
 
+class TestRegistrationRetry:
+    #128: 首次注册失败 → 后台退避重试, 成功即止; 停机取消。
+
+    @pytest.mark.asyncio
+    async def test_retry_loop_succeeds_after_failures(self):
+        agent = NodeAgent()
+        agent._running = True
+        attempts = {"n": 0}
+
+        async def flaky_register():
+            attempts["n"] += 1
+            return attempts["n"] >= 3
+
+        agent.report_hardware = flaky_register
+        await agent._registration_retry_loop(initial_delay=0.01)
+        assert attempts["n"] == 3
+
+    @pytest.mark.asyncio
+    async def test_retry_loop_exits_when_stopped(self):
+        agent = NodeAgent()
+        agent._running = False
+        attempts = {"n": 0}
+
+        async def fail_register():
+            attempts["n"] += 1
+            return False
+
+        agent.report_hardware = fail_register
+        await agent._registration_retry_loop(initial_delay=0.01)
+        assert attempts["n"] == 0
+
+    @pytest.mark.asyncio
+    async def test_start_spawns_retry_task_on_failure(self):
+        agent = NodeAgent()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 403
+        mock_ac_class = _make_mock_client(mock_resp)
+        with patch("httpx.AsyncClient", mock_ac_class):
+            await agent.start(with_server=False, auto_discover=False)
+        assert agent._running is True
+        assert agent._registration_task is not None
+        assert not agent._registration_task.done()
+        # 清理: 置停 + 取消重试任务, 防悬挂到下个测试
+        agent._running = False
+        agent._registration_task.cancel()
+        try:
+            await agent._registration_task
+        except asyncio.CancelledError:
+            pass
+
+    @pytest.mark.asyncio
+    async def test_start_no_retry_task_on_success(self):
+        agent = NodeAgent()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_ac_class = _make_mock_client(mock_resp)
+        with patch("httpx.AsyncClient", mock_ac_class):
+            await agent.start(with_server=False, auto_discover=False)
+        assert agent._registration_task is None
+        agent._running = False
+
+    @pytest.mark.asyncio
+    async def test_stop_cancels_registration_task(self):
+        agent = NodeAgent()
+        agent._running = True
+        mock_resp = MagicMock()
+        mock_resp.status_code = 403
+        mock_ac_class = _make_mock_client(mock_resp)
+        with patch("httpx.AsyncClient", mock_ac_class):
+            await agent.start(with_server=False, auto_discover=False)
+        assert agent._registration_task is not None
+        with patch("httpx.AsyncClient", mock_ac_class):
+            await agent.stop()
+        assert agent._registration_task.cancelled() or agent._registration_task.done()
+
+
 class TestNodeAgentLifecycle:
     @pytest.mark.asyncio
     async def test_start_without_server(self):
@@ -664,3 +740,33 @@ class TestAgentSandboxAssembly:
         injected = WorkerSandbox(SandboxConfig())
         agent = NodeAgent(AgentConfig(test_exec_enabled=True), sandbox=injected)
         assert agent._sandbox is injected
+
+
+class TestMLXDefaultPort:
+    #130: fusion-mlx 默认端口对齐 monorepo 固定核心端口 11434 (11432 是 fusion-gateway)。
+
+    def test_backend_default_base_url(self):
+        from fusion_multi_node.agent.node_agent import FusionMLXBackend
+
+        backend = FusionMLXBackend()
+        assert backend.base_url == "http://localhost:11434"
+
+    def test_agent_config_default_mlx_port(self):
+        cfg = AgentConfig()
+        assert cfg.fusion_mlx_port == 11434
+
+
+class TestWebExtraImportGuard:
+    #129: uvicorn 缺失 (裸 core 安装) → 可操作 RuntimeError, 非裸 ModuleNotFoundError。
+
+    @pytest.mark.asyncio
+    async def test_agent_server_start_without_uvicorn_hint(self):
+        import sys
+
+        from fusion_multi_node.server.agent_server import AgentServer
+
+        agent = NodeAgent()
+        server = AgentServer(agent=agent)
+        with patch.dict(sys.modules, {"uvicorn": None}):
+            with pytest.raises(RuntimeError, match=r"\[web\]"):
+                await server.start(host="127.0.0.1", port=0)

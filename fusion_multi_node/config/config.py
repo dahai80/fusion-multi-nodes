@@ -128,6 +128,8 @@ class ClusterConfig:
         # worker(默认, 无特殊角色) / general(通用推理) / heavy(大模型/pipeline shard 亲和)。
         "node": {
             "role": "general",
+            #125: 固定 node_id — 留空 = 启动时随机 node_{uuid8}; 填写则跨重启稳定 (审批/审计可追踪)。
+            "node_id": "",
         },
         # P4 HA 选举 — 默认关闭 (单 Master, 向后兼容); 多 Master 部署开启。
         # peers = 候选 Master node_id 列表; node_id = 本 Master 在选举集群中的标识。
@@ -180,7 +182,8 @@ class ClusterConfig:
             },
         },
         "mlx": {
-            "fusion_mlx_port": 11432,
+            #130: fusion-mlx 实际默认端口 11434 (monorepo 固定核心端口); 11432 是 fusion-gateway。
+            "fusion_mlx_port": 11434,
             "fusion_mlx_api_key": "",
             "fusion_kb_port": 11434,
             "fusion_desk_port": 9000,
@@ -234,6 +237,8 @@ class ClusterConfig:
         self.config_path = config_path or str(Path.home() / ".fusion" / "multi-node" / "config.json")
         self._data: dict[str, Any] = {}
         self.load()
+        #130: 启动即声明配置来源 — 排查 "改了 config 不生效/两机配置不一致" 第一步。
+        logger.info(f"配置已加载: {self.config_path}")
 
     # 旧端口 → 当前默认端口映射（自动迁移）
     _STALE_PORT_MAP = {
@@ -243,6 +248,7 @@ class ClusterConfig:
         9756: 11446,  # mcp
         8000: 11432,  # fusion_mlx（旧误用值）
         11445: 11458,  # agent (v0.8.0 前默认, 与 fusion-comfyui 撞, issue #19 迁出)
+        11432: 11434,  # fusion_mlx (#130: 11432 是 fusion-gateway 端口, fusion-mlx 实际 11434)
     }
     # 端口键 → 期望默认值（用于校验迁移结果）
     _PORT_KEYS = {
@@ -250,7 +256,7 @@ class ClusterConfig:
         "cluster.discovery_port": 11450,
         "cluster.agent_port": 11458,
         "cluster.mcp_port": 11446,
-        "mlx.fusion_mlx_port": 11432,
+        "mlx.fusion_mlx_port": 11434,
     }
 
     # 加载配置。
@@ -426,6 +432,8 @@ class ClusterConfig:
             heartbeat_interval=float(self.get("cluster.heartbeat_interval", 3.0)),
             report_interval=float(self.get("cluster.report_interval", 15.0)),
             node_role=self.get("node.role", "general"),
+            #125: config.json node.node_id 映射到 AgentConfig (原恒空 → 每次启动随机 id)。
+            node_id=self.get("node.node_id", ""),
         )
 
     # P4 HA 选举配置 — 供 ClusterMaster.start(ha_config=...) 消费。

@@ -74,7 +74,7 @@ class InferenceBackend:
 class FusionMLXBackend(InferenceBackend):
     def __init__(
         self,
-        base_url: str = "http://localhost:11432",
+        base_url: str = "http://localhost:11434",
         timeout: float = 120.0,
         api_key: str = "",
         pacer: PacerConfig | None = None,
@@ -264,7 +264,7 @@ class AgentConfig:
     agent_host: str = "127.0.0.1"
     agent_port: int = 11458
     fusion_desk_port: int = 9000
-    fusion_mlx_port: int = 11432
+    fusion_mlx_port: int = 11434
     # P3: fusion-mlx /distributed/* 鉴权 api_key (与集群 cluster_token 不同源)。
     # 空 = /distributed 路由 401; 生产填 fusion-mlx settings.auth.api_key, 测试用 env。
     fusion_mlx_api_key: str = ""
@@ -350,10 +350,15 @@ class NodeAgent:
         self.config.node_id = self.config.node_id or f"node_{uuid.uuid4().hex[:8]}"
         if not self.config.cluster_token:
             try:
-                from fusion_multi_node.utils.auth import load_or_create_token
+                from fusion_multi_node.utils.auth import DEFAULT_TOKEN_PATH, load_or_create_token
 
                 self.config.cluster_token = load_or_create_token()
-                logger.info("已加载集群共享密钥用于 Master 鉴权")
+                logger.info(f"已加载集群共享密钥用于 Master 鉴权 (来源: {DEFAULT_TOKEN_PATH})")
+                #130: 双机部署引导提示 — agent 与 master 必须共享同一 token, 否则注册/派发全 401。
+                logger.info(
+                    "提示: 多机部署须与 Master 共享同一密钥 — "
+                    "将 Master 的 ~/.fusion/multi-node/.cluster_token 复制到本机同路径 (或设 FUSION_CLUSTER_TOKEN)"
+                )
             except Exception as e:
                 logger.warning(f"加载集群密钥失败，Master 通信可能被 401 拒绝: {e}")
         self._running = False
@@ -367,6 +372,8 @@ class NodeAgent:
         self._last_fencing_token: int = 0
         self._heartbeat_task: asyncio.Task | None = None
         self._hardware_task: asyncio.Task | None = None
+        #128: 注册重试任务 (首次注册失败时启动, 指数退避直到成功/停机)。
+        self._registration_task: asyncio.Task | None = None
         self._http_client: httpx.AsyncClient | None = None
         # R1: 准静态硬件信息缓存 (设备型号/GPU核数/MLX版本/IP 等)。启动时采集一次,
         # 心跳/硬件循环仅用 psutil 刷动态字段 (可用内存/CPU负载), 不再每 3s fork system_profiler。
@@ -715,6 +722,12 @@ class NodeAgent:
                     "max_tasks": self.config.max_tasks,
                 },
             )
+            #130: 401 = 密钥不一致 — 给可操作修复提示, 不让用户猜。
+            if resp.status_code == 401:
+                logger.error(
+                    "注册被 401 拒绝: agent 与 Master 集群密钥不一致 — "
+                    "复制 Master 的 ~/.fusion/multi-node/.cluster_token 到本机同路径 (或设 FUSION_CLUSTER_TOKEN)"
+                )
             return resp.status_code == 200
         except Exception as e:
             logger.error(f"硬件上报失败: {e}")
@@ -1154,8 +1167,13 @@ class NodeAgent:
         if auto_discover:
             await self._discover_master()
 
-        # 首次注册
-        await self.report_hardware()
+        #128: 首次注册失败不再一次性放弃 — Master 未启动/节点待审批/密钥不一致均后台退避重试,
+        # 审批通过后下一次重试自动上线, 无需重启 agent。
+        if await self.report_hardware():
+            self._registration_task = None
+        else:
+            logger.info("首次注册未成功, 后台重试中 (退避 2s→60s; 待审批/Master 未启动均自动恢复)")
+            self._registration_task = asyncio.create_task(self._registration_retry_loop())
 
         # 心跳循环
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
@@ -1176,7 +1194,7 @@ class NodeAgent:
     # 停止节点代理 — 优雅关停: drain 在途任务后再下线。
     async def stop(self) -> None:
         self._running = False
-        for task in (self._heartbeat_task, self._hardware_task):
+        for task in (self._registration_task, self._heartbeat_task, self._hardware_task):
             if task and not task.done():
                 task.cancel()
                 try:
@@ -1205,6 +1223,19 @@ class NodeAgent:
         logger.info(f"Node Agent 已停止: {self.config.node_id}")
 
     # 心跳循环。
+    #128: 注册重试循环 — 指数退避 2/4/8/.../60s, 注册成功即退出; 停机时随 stop() 取消。
+    # initial_delay 参数供测试缩短退避 (生产默认 2.0s)。
+    async def _registration_retry_loop(self, initial_delay: float = 2.0) -> None:
+        delay = initial_delay
+        while self._running:
+            await asyncio.sleep(delay)
+            if not self._running:
+                return
+            if await self.report_hardware():
+                logger.info(f"节点注册成功 (经 {delay:.0f}s 退避重试)")
+                return
+            delay = min(delay * 2, 60.0)
+
     async def _heartbeat_loop(self) -> None:
         while self._running:
             await self.send_heartbeat()

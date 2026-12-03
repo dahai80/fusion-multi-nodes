@@ -243,8 +243,8 @@ class TestP2_2MlxTransportSSRF:
 
     def test_default_localhost_allowed(self, monkeypatch):
         monkeypatch.delenv("FUSION_MLX_URL", raising=False)
-        t = MLXKVTransport()  # 默认 http://localhost:11432 → 合法
-        assert t._base_url == "http://localhost:11432"
+        t = MLXKVTransport()  #130: 默认 http://localhost:11434 (fusion-mlx 实际端口) → 合法
+        assert t._base_url == "http://localhost:11434"
 
     def test_explicit_127_allowed(self):
         t = MLXKVTransport(base_url="http://127.0.0.1:11432")
