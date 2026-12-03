@@ -7,7 +7,7 @@ doc_type: changelog
 title: {zh: "fusion-multi-node 完整更新日志", en: "fusion-multi-node Full Changelog"}
 audience: engineer
 status: draft
-version: 0.20.16
+version: 0.20.17
 updated: 2026-12-03
 owner: "@dahai"
 source_of_truth:
@@ -20,6 +20,44 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.20.17] - 2026-12-03 — Restart-safe cluster state, pipeline over HTTP, English comments (#143-#145)
+
+### Fixed
+- **#143** — approved-node list was memory-only: a master restart demoted every
+  approved worker back to pending (endless 403/404 retry loop until manual
+  re-approve). `NodeApprovalManager` now persists approval state to
+  `~/.fusion/multi-node/approvals.json` (atomic tmp+replace, 0600, env
+  `FUSION_APPROVALS_FILE` override); approved/rejected survive restarts, pending
+  is TTL-pruned on load, save failure degrades to warning. Same audit persisted
+  three more restart-lossy pockets: drain intent (`drain_state.json`,
+  re-applied on node re-register), idempotency keys (piggybacked on the task
+  store snapshot so client retries after a master restart create no duplicate
+  task), and the agent's last fencing token (`agent_state.json` so the restart
+  window does not accept stale-master dispatch). Transient ban/fault windows
+  stay in-memory by design (300s TTL, fail-open direction).
+- **#144** — `mode=pipeline` was guaranteed-fail-by-construction over HTTP: no
+  way to attach a shard spec, and zero-candidate tasks sat PENDING silently.
+  `TaskSubmitRequest.model_shards` added and passed through both submit routes
+  into `ClusterTask` (dispatch now builds per-segment layer_range/shard_index
+  from it); the spec is validated at submit (400 on missing/invalid
+  `layer_range`, missing `model_id`/`model_name`); when the role/capability/
+  exclude/draining filters eliminate every node, the filter summary is written
+  to `task.error` (exposed by `GET /api/tasks/{id}`) and logged. Success clears
+  it. `_task_to_resp` exposes `model_shards`.
+- **#145** — `test_pipeline_e2e` asserted a hardcoded `hidden_size` 2048 and
+  failed with any `FUSION_PIPELINE_MODEL` override (e.g. Qwen3-0.6B = 1024);
+  the expected shape now reads `hidden_size` from the selected model's
+  `config.json` (2048 fallback).
+
+### Changed
+- Repo-wide comment sweep: all code comments translated to English
+  (English-only comment constraint). Runtime log/CLI/API strings stay Chinese
+  (tests assert on them); generated `fmp_proto_pb2.py` untouched. Verified
+  with tokenize: zero Chinese remaining in comment tokens across the repo.
+
+Tests: 1615 passed / 0 failed / 8 skipped (random order), ruff clean,
+docstring gate clean.
 
 ## [0.20.16] - 2026-12-03 — Ops lifecycle, LAN reachability, heartbeat & HTTP pool self-heal (#136-#139)
 
