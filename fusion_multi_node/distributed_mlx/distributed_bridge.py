@@ -1,17 +1,18 @@
-# Distributed MLX 分布式算子桥 — 封装 mlx.distributed 底层 API。
+# Distributed MLX distributed compute bridge — wraps the low-level mlx.distributed API.
 #
-# 提供统一并行接口：
-# - 流水线并行（Pipeline Parallelism）：大模型分层拆分到多节点
-# - 数据并行（Data Parallelism）：多节点完整加载同款模型
-# - 通信压缩（Caveman token compression）
-# - MoE 模型分布式路由
+# Provides a unified parallel interface:
+# - Pipeline Parallelism: split a large model's layers across multiple nodes
+# - Data Parallelism: full copy of the same model loaded on multiple nodes
+# - Communication compression (Caveman token compression)
+# - MoE model distributed routing
 #
-# 能力状态（2026-08-24 AR 审计 H1）：
-# - 数据并行（DATA）：可用。走 fusion-mlx `/v1/chat/completions`（已存在）。
-# - 流水线并行（PIPELINE）：未实现，依赖 fusion-mlx `/distributed/*` 端点，
-# 该端点当前不存在（上游 issue: dahai80/fusion-mlx#621）。现网调用必 404。
-# 本模块保留分片/步进代码骨架待上游就绪;调用方应先校验端点可用性或捕获
-# RuntimeError。激活张量传输层亦缺失（现仅转发明文 prompt,非真实激活）。
+# Capability status (2026-08-24 AR audit H1):
+# - Data parallelism (DATA): available. Goes through fusion-mlx `/v1/chat/completions` (exists).
+# - Pipeline parallelism (PIPELINE): unimplemented; depends on fusion-mlx `/distributed/*` endpoints,
+# which do not exist today (upstream issue: dahai80/fusion-mlx#621). Live calls will 404.
+# This module keeps the shard/step code skeleton until upstream lands; callers should verify
+# endpoint availability or catch RuntimeError first. Activation tensor transport is also missing
+# (currently only forwards plain-text prompt, not real activations).
 
 from __future__ import annotations
 
@@ -30,14 +31,14 @@ from fusion_multi_node.utils.auth import sanitize_node_url_part
 logger = logging.getLogger(__name__)
 
 
-# 分布式模式。
+# Distributed modes.
 class DistMode(Enum):
     PIPELINE = "pipeline"
     DATA = "data"
     TENSOR = "tensor"
 
 
-# 模型分片定义。
+# Model shard definition.
 @dataclass
 class ModelShard:
     shard_id: int
@@ -48,7 +49,7 @@ class ModelShard:
     status: str = "pending"
 
 
-# 分布式推理配置。
+# Distributed inference config.
 @dataclass
 class DistConfig:
     mode: DistMode = DistMode.PIPELINE
@@ -60,9 +61,9 @@ class DistConfig:
     timeout: float = 300.0
 
 
-# 分布式 MLX 算子桥 — 封装 mlx.distributed 通信原语。
+# Distributed MLX compute bridge — wraps mlx.distributed communication primitives.
 #
-# 当前实现为调度层，底层通过 HTTP 调用 fusion-mlx 的分布式 API。
+# Current implementation is the scheduling layer; it calls fusion-mlx's distributed API over HTTP.
 #
 class DistributedMLXBridge:
     def __init__(self):
@@ -90,7 +91,7 @@ class DistributedMLXBridge:
             oldest = next(iter(self._active_pipelines))
             del self._active_pipelines[oldest]
 
-    # 将模型切分为分片。
+    # Split a model into shards.
     async def shard_model(
         self,
         model_name: str,
@@ -99,11 +100,11 @@ class DistributedMLXBridge:
     ) -> list[ModelShard]:
         logger.info(f"模型分片: {model_name} → {num_shards} 片 (策略: {strategy})")
 
-        # 获取模型配置
+        # Fetch model config
         config = await self._get_model_config(model_name)
         total_layers = config.get("num_hidden_layers", 32)
 
-        # 计算每片层数
+        # Compute layers per shard
         layers_per_shard = max(1, total_layers // num_shards)
         shards = []
 
@@ -127,13 +128,13 @@ class DistributedMLXBridge:
         logger.info(f"分片完成: {total_layers} 层 → {num_shards} 片 ({layers_per_shard} 层/片)")
         return shards
 
-    # 在指定节点加载模型分片。
+    # Load a model shard on the given node.
     async def load_shard(
         self,
         model_name: str,
         shard_id: int,
         node_id: str,
-        #130: fusion-mlx 实际默认 11434 (11432 是 fusion-gateway)
+        #130: fusion-mlx actually defaults to 11434 (11432 is fusion-gateway)
         fusion_mlx_port: int = 11434,
     ) -> bool:
         shards = self._shards.get(model_name, [])
@@ -171,13 +172,13 @@ class DistributedMLXBridge:
             shard.status = "failed"
             return False
 
-    # 流水线并行推理。
+    # Pipeline parallel inference.
     async def pipeline_inference(
         self,
         model_name: str,
         prompt: str,
         node_chain: list[str],
-        #130: fusion-mlx 实际默认 11434 (11432 是 fusion-gateway)
+        #130: fusion-mlx actually defaults to 11434 (11432 is fusion-gateway)
         fusion_mlx_port: int = 11434,
     ) -> dict[str, Any]:
         pipeline_id = f"pipe_{model_name}_{len(self._active_pipelines)}"
@@ -218,8 +219,8 @@ class DistributedMLXBridge:
                 self._active_pipelines[pipeline_id]["status"] = "failed"
                 return {"error": "流水线步骤执行失败", "pipeline_id": pipeline_id}
 
-        # H1 PIPELINE 出 token — forward 链末段 hidden_states 经 lm_head 解码。
-        # 上游 /distributed/decode (#630) 未落地 → 404, fallback 返隐藏状态 + 标记未解码。
+        # H1 PIPELINE emits tokens — decode the final segment hidden_states via lm_head.
+        # Upstream /distributed/decode (#630) not landed → 404; fallback returns hidden states + undecoded flag.
         final_shard_id = len(node_chain) - 1
         decoded_output = current_input
         decoded = False
@@ -246,16 +247,16 @@ class DistributedMLXBridge:
             "nodes": len(node_chain),
         }
 
-    # 数据并行推理 — 负载感知分配。
+    # Data parallel inference — load-aware assignment.
     #
-    # 优先分配给活跃任务数最少的节点，而非简单轮询。
+    # Prefers the node with the fewest active tasks instead of naive round-robin.
     #
     async def data_parallel_inference(
         self,
         model_name: str,
         prompts: list[str],
         nodes: list[str],
-        #130: fusion-mlx 实际默认 11434 (11432 是 fusion-gateway)
+        #130: fusion-mlx actually defaults to 11434 (11432 is fusion-gateway)
         fusion_mlx_port: int = 11434,
     ) -> list[dict[str, Any]]:
         load: dict[str, int] = dict.fromkeys(nodes, 0)
@@ -282,7 +283,7 @@ class DistributedMLXBridge:
         logger.info(f"数据并行推理完成: {len(prompts)} 请求 → {len(nodes)} 节点, 成功={ok_count}, 分配: {load}")
         return processed
 
-    # 单节点推理。
+    # Single-node inference.
     async def _single_inference(
         self,
         node_id: str,
@@ -316,9 +317,9 @@ class DistributedMLXBridge:
             "usage": data.get("usage", {}),
         }
 
-    # 获取模型配置（通过 fusion-mlx API）。
+    # Fetch model config (via fusion-mlx API).
     #
-    # 失败直接抛错, 不静默回退默认值 — 否则按错误层数切分, 产线静默损坏。
+    # Raise on failure, no silent default fallback — a wrong layer count would silently corrupt production.
     #
     async def _get_model_config(self, model_name: str) -> dict[str, Any]:
         client = await self._get_http_client(10.0)
@@ -331,7 +332,7 @@ class DistributedMLXBridge:
             raise RuntimeError(f"获取模型配置失败({model_name}): fusion-mlx 返回 {resp.status_code}: {resp.text[:200]}")
         return resp.json()
 
-    # 跨节点同步模型权重。
+    # Sync model weights across nodes.
     async def sync_weights(
         self,
         model_name: str,

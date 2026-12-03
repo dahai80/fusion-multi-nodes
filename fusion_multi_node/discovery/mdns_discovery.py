@@ -1,9 +1,9 @@
-# mDNS/Bonjour 零配置节点发现。
+# mDNS/Bonjour zero-config node discovery.
 #
-# 基于 zeroconf 实现：
-# - Master: 注册 mDNS 服务，局域网可发现
-# - Agent: 浏览 mDNS 服务，自动发现 Master
-# - 支持共享密钥验证，防止未授权节点加入
+# Built on zeroconf:
+# - Master: registers the mDNS service, discoverable on the LAN
+# - Agent: browses mDNS services, auto-discovers the Master
+# - Supports shared-secret verification to prevent unauthorized nodes from joining
 
 from __future__ import annotations
 
@@ -24,13 +24,13 @@ DEFAULT_DISCOVERY_PORT = 11450
 
 
 def _hash_cluster_secret(secret: str, node_id: str = "") -> str:
-    # 绑定 node_id: 防止持同一共享密钥的 Worker 用他人 node_id 广播伪造 master。
+    # Bind node_id: prevents a Worker holding the same shared secret from broadcasting as master with another node's id.
     # hash = sha256(secret || ":" || node_id)[:32]
     material = f"{secret}:{node_id}".encode()
     return hashlib.sha256(material).hexdigest()[:32]
 
 
-# 发现的节点信息。
+# Discovered node info.
 @dataclass
 class DiscoveryInfo:
     name: str
@@ -44,7 +44,7 @@ class DiscoveryInfo:
         return f"{self.name}.{SERVICE_TYPE}"
 
 
-# mDNS 节点发现管理器。
+# mDNS node discovery manager.
 class MDNSDiscovery:
     def __init__(
         self,
@@ -55,23 +55,24 @@ class MDNSDiscovery:
         self.node_id = node_id or f"fusion-{platform.node().lower()}"
         self.service_type = service_type
         self._cluster_secret = cluster_secret
-        # sticky master: 一旦锁定合法 master_id, 拒绝任何不同 id 的 master 广播 (防 rogue-master 接管)
+        # sticky master: once a legitimate master_id is locked, reject any master broadcast with a different id (anti
+        # rogue-master takeover)
         self._locked_master_id: str | None = None
         self._registry: Any | None = None
         self._browser: Any | None = None
         self._zeroconf: Any | None = None
         self._discovered: dict[str, DiscoveryInfo] = {}
-        # E8: _discovered 被 zeroconf daemon 线程 (add_service/remove_service 回调) 与
-        # async 协程 (browse_async/get_discovered) 跨线程读写, 无锁会触发
-        # RuntimeError: dictionary changed size during iteration。加锁保护所有访问点。
+        # E8: _discovered is read/written across threads by the zeroconf daemon thread (add_service/remove_service
+        # callbacks) and async coroutines (browse_async/get_discovered); without a lock this triggers
+        # RuntimeError: dictionary changed size during iteration. A lock protects every access point.
         self._discovered_lock = threading.Lock()
         self._on_discover: Callable[[DiscoveryInfo], None] | None = None
         self._on_remove: Callable[[str], None] | None = None
         self._registered = False
 
-    # ── 服务注册（Master 用） ──
+    # ── Service registration (Master side) ──
 
-    # 注册 mDNS 服务，使局域网内其他节点可发现。
+    # Register the mDNS service so other LAN nodes can discover it.
     def register(
         self,
         port: int = 11452,
@@ -113,7 +114,7 @@ class MDNSDiscovery:
             logger.error(f"mDNS 注册失败: {e}")
             return False
 
-    # 注销 mDNS 服务。
+    # Unregister the mDNS service.
     def unregister(self) -> None:
         if self._zeroconf and self._registered:
             try:
@@ -128,13 +129,13 @@ class MDNSDiscovery:
                 self._registry = None
                 self._registered = False
 
-    # ── 服务浏览（Agent 用） ──
+    # ── Service browsing (Agent side) ──
 
-    # 浏览局域网内 mDNS 服务，返回发现的节点列表。
+    # Browse LAN mDNS services, return the discovered node list.
     #
-    # 注意: 此方法是同步的，会阻塞调用线程 (time.sleep)。仅限 CLI/同步上下文使用;
-    # Agent 运行时路径用 browse_async/find_master_async, 不可在事件循环线程调本方法
-    # (会冻结心跳/推理协程)。_discovered 跨线程访问经 _discovered_lock 保护。
+    # Note: this method is synchronous and blocks the calling thread (time.sleep). CLI/sync contexts only;
+    # Agent runtime paths must use browse_async/find_master_async — never call this on an event-loop thread
+    # (it would freeze heartbeat/inference coroutines). Cross-thread _discovered access is guarded by _discovered_lock.
     #
     def browse(
         self,
@@ -199,7 +200,7 @@ class MDNSDiscovery:
             logger.error(f"mDNS 浏览失败: {e}")
             return []
 
-    # 异步浏览 mDNS 服务 — 非阻塞版本。
+    # Browse mDNS services asynchronously — non-blocking version.
     async def browse_async(
         self,
         timeout: float = 5.0,
@@ -265,12 +266,12 @@ class MDNSDiscovery:
             logger.error(f"mDNS 异步浏览失败: {e}")
             return []
 
-    # 获取已发现的节点列表。
+    # Get the discovered node list.
     def get_discovered(self) -> list[DiscoveryInfo]:
         with self._discovered_lock:
             return list(self._discovered.values())
 
-    # 校验单个 master 候选: 角色 + node_id + 绑定密钥 + sticky 锁定。
+    # Verify a single master candidate: role + node_id + bound secret + sticky lock.
     def _verify_master_candidate(self, node: DiscoveryInfo) -> bool:
         if node.properties.get("role") != "master":
             return False
@@ -284,19 +285,21 @@ class MDNSDiscovery:
             if remote_hash != expected:
                 logger.warning(f"mDNS 节点 {node.name} 密钥验证失败 (node_id={node_id})，跳过")
                 return False
-        # sticky master: 已锁定 id 时, 仅接受同一 id (rogue 用不同 id 广播 master 被拒)
+        # sticky master: with an id locked, only the same id is accepted (rogue broadcasts with a different id are
+        # rejected)
         if self._locked_master_id is not None and node_id != self._locked_master_id:
             logger.warning(f"mDNS 拒绝 rogue-master: 锁定 {self._locked_master_id!r}, 收到 {node_id!r}")
             return False
         return True
 
-    # 锁定合法 master node_id — 首次确认合法 master 后调用, 后续拒绝其他 id。
+    # Lock a legitimate master node_id — called after first confirming a legitimate master; other ids are rejected
+    # afterwards.
     def lock_master_id(self, master_id: str) -> None:
         if master_id and self._locked_master_id is None:
             self._locked_master_id = master_id
             logger.info(f"mDNS sticky master 已锁定: {master_id}")
 
-    # 浏览并找到 Master 节点。
+    # Browse and find the Master node.
     def find_master(self, timeout: float = 5.0) -> DiscoveryInfo | None:
         nodes = self.browse(timeout)
         for node in nodes:
@@ -306,7 +309,7 @@ class MDNSDiscovery:
             return node
         return None
 
-    # 异步查找 Master 节点 — 非阻塞版本。
+    # Find the Master node asynchronously — non-blocking version.
     async def find_master_async(self, timeout: float = 5.0) -> DiscoveryInfo | None:
         nodes = await self.browse_async(timeout)
         for node in nodes:
@@ -316,7 +319,7 @@ class MDNSDiscovery:
             return node
         return None
 
-    # ── 辅助 ──
+    # ── Helpers ──
 
     def _get_local_ip(self) -> str:
         try:
@@ -335,7 +338,7 @@ class MDNSDiscovery:
         return {"interval": interval, "timeout": timeout}
 
 
-# 将 zeroconf ServiceInfo 转为 DiscoveryInfo。
+# Convert a zeroconf ServiceInfo to DiscoveryInfo.
 def _service_info_to_discovery(name: str, info: Any) -> DiscoveryInfo:
     addresses = info.parsed_addresses()
     host = addresses[0] if addresses else "127.0.0.1"

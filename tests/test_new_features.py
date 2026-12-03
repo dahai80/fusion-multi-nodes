@@ -1,4 +1,4 @@
-# M2-05 / M3-03 / M4-04 / M4-05 / M5-04 / M6 / M8 / M9 / M10 / M1 / M9-04 / M6-04 — 新功能测试。
+# M2-05 / M3-03 / M4-04 / M4-05 / M5-04 / M6 / M8 / M9 / M10 / M1 / M9-04 / M6-04 — new feature tests.
 
 from __future__ import annotations
 
@@ -117,7 +117,7 @@ class TestMasterElection:
 
     @pytest.mark.asyncio
     async def test_election_loop_survives_start_election_failure(self):
-        # P0-1: 选举循环逐次异常隔离 — _start_election 抛异常不杀循环。
+        # P0-1: election loop per-iteration exception isolation — _start_election raising does not kill the loop.
         import fusion_multi_node.master.election as el
         from fusion_multi_node.master.election import MasterElection
 
@@ -130,7 +130,7 @@ class TestMasterElection:
 
         orig_start = e._start_election
         e._start_election = boom
-        # 强制选举超时: _last_heartbeat 置远过去, _election_timeout 置极小。
+        # force election timeout: set _last_heartbeat far in the past and _election_timeout tiny.
         import time as _time
 
         e._last_heartbeat = _time.time() - 1000
@@ -247,7 +247,7 @@ class TestClusterTaskNewFields:
         assert master._extract_model_size("unknown") == ""
 
     def test_extract_model_size_boundary_r7(self):
-        # R7: 130b 不应命中 13b, 33b 不应命中 3b, 30b 不应命中 3b
+        # R7: 130b must not match 13b, 33b must not match 3b, 30b must not match 3b
         from fusion_multi_node.master.cluster_master import ClusterMaster
 
         master = ClusterMaster()
@@ -256,14 +256,14 @@ class TestClusterTaskNewFields:
         assert master._extract_model_size("model-30b-chat") == ""
         assert master._extract_model_size("llama-13b") == "13b"
         assert master._extract_model_size("qwen-3b") == "3b"
-        # 130b 不被误判为 vram_first, 内存估算走默认 (不按 13b 低估)
+        # 130b not misclassified as vram_first; memory estimation takes the default (not underestimated as 13b)
         from fusion_multi_node.master import ClusterTask, ParallelMode
 
         task_130 = ClusterTask(task_id="t130", name="n", mode=ParallelMode.DATA, model_name="llama-130b")
         assert master._is_vram_first(task_130) is False
         task_13 = ClusterTask(task_id="t13", name="n", mode=ParallelMode.DATA, model_name="llama-13b")
         assert master._is_vram_first(task_13) is True
-        # 130b 估算 == 默认 (未被 13b=12GB 低估)
+        # 130b estimate == default (not underestimated by 13b=12GB)
         mem_130 = master._estimate_memory(task_130)
         mem_unknown = master._estimate_memory(
             ClusterTask(task_id="tu", name="n", mode=ParallelMode.DATA, model_name="unknown-xyz")
@@ -293,7 +293,7 @@ class TestPermissionManager:
         pm.assign_role("master-1", NodeRole.MASTER)
         assert pm.has_permission("master-1", Permission.TASK_SUBMIT) is True
         assert pm.has_permission("master-1", Permission.NODE_REGISTER) is True
-        # master 派发 execute 到 agent → 须有 TASK_EXECUTE (#80 mTLS 细粒度权限)
+        # master dispatches execute to agent → must have TASK_EXECUTE (#80 mTLS fine-grained permission)
         assert pm.has_permission("master-1", Permission.TASK_EXECUTE) is True
 
     def test_worker_permissions(self):
@@ -380,8 +380,8 @@ class TestNodeApproval:
         assert mgr.is_approved("node-1") is True
 
     def test_auto_approve_cidr_precision(self):
-        # CIDR "172.16.0.0/12" 精确匹配私网 172.16-31, 不应放过公网 172.1.2.3。
-        # 旧 "172." 子串会同时匹配二者 (过匹配公网)。
+        # CIDR "172.16.0.0/12" exactly matches private 172.16-31 and must not let public 172.1.2.3 through.
+        # the old "172." substring matched both (over-matching public nets).
         from fusion_multi_node.security.node_approval import NodeApprovalManager
 
         mgr = NodeApprovalManager(auto_approve_patterns=["172.16.0.0/12"])
@@ -389,7 +389,7 @@ class TestNodeApproval:
         assert mgr.is_approved("priv") is True
         mgr.request_join("pub", "mac-pub", "172.1.2.3", 11458)
         assert mgr.is_approved("pub") is False
-        # 通配兼容 (旧 "192.168.*" 配置仍生效)。
+        # wildcard compat (old "192.168.*" configs still work).
         mgr2 = NodeApprovalManager(auto_approve_patterns=["192.168.*"])
         mgr2.request_join("wcard", "mac-w", "192.168.1.10", 11458)
         assert mgr2.is_approved("wcard") is True
@@ -524,7 +524,8 @@ class TestDataScrubber:
         assert "jwt_token" in hits
 
     def test_scrub_phone_cjk_adjacent(self):
-        # 中文字符紧贴手机号, \b 在 Unicode \w 下失效 → 用数字边界 (?<!\d)(?!\d) 才脱敏
+        # CJK chars adjacent to the phone number break \b under Unicode \w → numeric boundaries (?<!\d)(?!\d) are
+        # required for scrubbing
         from fusion_multi_node.security.data_scrubber import DataScrubber
 
         scrubber = DataScrubber()
@@ -533,7 +534,8 @@ class TestDataScrubber:
         assert "phone_cn" in hits
 
     def test_scrub_phone_not_in_longer_digits(self):
-        # 13 位数字串不应误匹配 11 位手机号 (数字边界拒绝更长串子串)
+        # a 13-digit run must not falsely match an 11-digit phone number (numeric boundaries reject substrings of
+        # longer runs)
         from fusion_multi_node.security.data_scrubber import DataScrubber
 
         scrubber = DataScrubber()
@@ -564,7 +566,7 @@ class TestDataScrubber:
         assert hits == []
 
     def test_data_isolation_symlink_bypass(self):
-        # 符号链接指向 .fusion/master 子文件, realpath+commonpath 应拦截 (AR审计 P2)
+        # symlink pointing into a .fusion/master subfile must be blocked by realpath+commonpath (AR audit P2)
         import os
         import tempfile
 
@@ -578,7 +580,7 @@ class TestDataScrubber:
             open(secret, "w").close()
             link = os.path.join(tmp, "link_to_secret.db")
             os.symlink(secret, link)
-            # 直连 + 符号链接都应判为 Master 专有
+            # both the direct path and the symlink must be judged Master-exclusive
             assert policy.is_master_only(secret) is True
             assert policy.is_master_only(link) is True
 
@@ -856,9 +858,9 @@ class TestShardReplicator:
 
 
 class TestShardQuorumE9:
-    # AR审计 E9: quorum_read/quorum_write 无 storage_volume 时降级到内存自欺
-    # (所有副本读/写同一 self._shard_data dict → consistent 恒 True / success 恒 True)。
-    # 修后: 无 storage_volume 一律拒绝, success=False, error=no_storage_volume。
+    # AR audit E9: quorum_read/quorum_write degrade to in-memory self-deception when storage_volume is missing
+    # (all replicas read/write the same self._shard_data dict → consistent always True / success always True).
+    # After fix: missing storage_volume is always rejected, success=False, error=no_storage_volume.
 
     def test_quorum_write_refuses_without_storage_volume(self):
         from fusion_multi_node.storage.shard_replication import (
@@ -907,8 +909,8 @@ class TestShardQuorumE9:
         replicator._local_node_id = "n1"
         replicator.assign_replicas("q-ok", "f", 10, [{"node_id": "n1"}, {"node_id": "n2"}])
         result = replicator.quorum_write("q-ok", b"payload", storage_volume=volume)
-        # n1 本地写入成功 (storage_volume 非 None), n2 远端无 FMP → _sync_local 走 n2
-        # 但 n2 != local → 无 fmp_interface → is_remote False → _sync_local 写 n2 副本
+        # n1 local write succeeds (storage_volume not None); n2 remote has no FMP → _sync_local goes to n2
+        # but n2 != local → no fmp_interface → is_remote False → _sync_local writes the n2 replica
         assert result["success"] is True
         assert result["quorum"] == 1
 
@@ -942,15 +944,15 @@ class TestShardQuorumE9:
         )
 
         replicator = ShardReplicator(config=ReplicationConfig(replication_factor=2))
-        # 无 storage_volume 优先于 no_replicas 校验
+        # no_storage_volume takes precedence over the no_replicas check
         result = replicator.quorum_write("q-none", b"x", storage_volume=None)
         assert result["success"] is False
         assert result["error"] == "no_storage_volume"
 
 
 class TestDistributedKVStorePartition:
-    # AR审计硬伤4: fmp_server._on_kv_get 调 get_entry(key, partition), 原签名只 1 参
-    # → inbound KV_GET 必 TypeError。增可选 partition 后须校验分区匹配。
+    # AR audit blocker 4: fmp_server._on_kv_get calls get_entry(key, partition) but the original signature took 1 arg
+    # → inbound KV_GET always TypeError. After adding the optional partition, partition matching must be verified.
 
     def test_get_entry_no_partition_returns_any(self):
         from fusion_multi_node.storage.kv_store import DistributedKVStore
@@ -986,12 +988,12 @@ class TestDistributedKVStorePartition:
 
 
 class TestShardFmpSyncHonesty:
-    # AR审计硬伤4: _sync_via_fmp 原 fire-and-forget (ensure_future 不 await) 却返
-    # success=True/checksum_verified=True → quorum 写保证虚构。修后: 仅同步 await
-    # 的 send 可称 success, fire-and-forget 路径返 success=False + "未确认" 日志。
+    # AR audit blocker 4: _sync_via_fmp was originally fire-and-forget (ensure_future, never awaited) yet returned
+    # success=True/checksum_verified=True → fabricated quorum-write guarantees. After fix: only a synchronously awaited
+    # send may claim success; the fire-and-forget path returns success=False + an "unconfirmed" log.
 
     def test_fire_and_forget_marks_unconfirmed(self):
-        # 事件循环内调用 → 走 ensure_future 分支 → success=False, bytes=0
+        # called inside an event loop → takes the ensure_future branch → success=False, bytes=0
         from fusion_multi_node.storage.shard_replication import (
             ReplicationConfig,
             ShardReplicator,
@@ -1006,7 +1008,7 @@ class TestShardFmpSyncHonesty:
         replicator.assign_replicas("shard-x", "f", 7, [{"node_id": "remote"}])
 
         async def _run():
-            # 事件循环内: ensure_future 分支
+            # inside an event loop: ensure_future branch
             return replicator.sync_to_node("shard-x", "remote")
 
         import asyncio
@@ -1017,7 +1019,7 @@ class TestShardFmpSyncHonesty:
         assert result.checksum_verified is False
 
     def test_sync_no_loop_marks_delivered(self):
-        # sync_to_node 同步顶层调用 (无 running loop) → asyncio.run 分支 → success=True
+        # sync_to_node called at top level synchronously (no running loop) → asyncio.run branch → success=True
         from fusion_multi_node.storage.shard_replication import (
             ReplicationConfig,
             ShardReplicator,
@@ -1034,11 +1036,11 @@ class TestShardFmpSyncHonesty:
         result = replicator.sync_to_node("shard-y", "remote")
         assert result.success is True
         assert result.bytes_transferred == 7
-        assert result.checksum_verified is False  # 无应用层 ACK, 永不声称校验通过
+        assert result.checksum_verified is False  # no application-layer ACK, never claims checksum verified
 
 
 class _FakeFmpInterface:
-    # _sync_via_fmp 访问 _fmp_interface._conn_mgr.send_to
+    # _sync_via_fmp accesses _fmp_interface._conn_mgr.send_to
     class _ConnMgr:
         async def send_to(self, node_id, msg):
             return True
@@ -1164,7 +1166,8 @@ class TestManualJoin:
         resp = JoinResponse(success=True, master_host="1.2.3.4", master_port=11452)
         assert resp.success is True
 
-    # P1-8 (审计 §3.3): 集群密钥常量时间比较 — 空 secret 拒非空 req_secret (防绕过)。
+    # P1-8 (audit §3.3): cluster key constant-time comparison — empty secret rejects a non-empty req_secret
+    # (anti-bypass).
     def test_manual_join_empty_req_secret_rejected(self):
         from fusion_multi_node.discovery.manual_join import ManualJoinManager
 
@@ -1173,7 +1176,7 @@ class TestManualJoin:
         assert result["status"] == "error"
         assert "密钥" in result["detail"]
 
-    # P1-9 (审计 §3.3): join URL 协议随 mTLS 开关 (mtls.scheme), 默认 http, mTLS 开则 https。
+    # P1-9 (audit §3.3): join URL scheme follows the mTLS switch (mtls.scheme); default http, https when mTLS is on.
     def test_manual_join_client_url_uses_mtls_scheme(self, monkeypatch):
         from fusion_multi_node.discovery.manual_join import ManualJoinClient
         from fusion_multi_node.security import mtls
@@ -1181,7 +1184,7 @@ class TestManualJoin:
         monkeypatch.delenv("FUSION_MTLS_ENABLED", raising=False)
         assert mtls.scheme() == "http"
         client = ManualJoinClient(node_id="n1", cluster_secret="s")
-        # monkeypatch client.post 捕 URL 验协议前缀。
+        # monkeypatch client.post to capture the URL and verify the scheme prefix.
         captured = {}
 
         class _FakeClient:
@@ -1202,7 +1205,7 @@ class TestManualJoin:
             status_code = 200
 
             def json(self):
-                # join 返 {status,node_id}; verify_master (/api/health) 返 {role:master}。
+                # join returns {status,node_id}; verify_master (/api/health) returns {role:master}.
                 return {"status": "ok", "node_id": "n1", "role": "master"}
 
         client._client = _FakeClient()
@@ -1218,19 +1221,19 @@ class TestManualJoin:
         asyncio.run(_run())
 
 
-# ── P1-3 (审计 §3.7) HTTP 派发路径 PII 可选脱敏 ──
+# ── P1-3 (audit §3.7) optional PII scrubbing on the HTTP dispatch path ──
 
 
 class TestHttpPiiScrub:
     def test_config_default_off(self):
-        # P1-3: 默认 False (LAN 明文), 校验器接纳 bool。
+        # P1-3: default False (LAN plaintext); the validator accepts bool.
         from fusion_multi_node.config import ClusterConfig
 
         cfg = ClusterConfig(config_path="/tmp/_test_pii_cfg_default.json")
         assert cfg.get("security.http_pii_scrub") is False
 
     def test_master_scrub_off_by_default(self):
-        # P1-3: 无 config 注入 → _is_http_pii_scrub_enabled 返 False (明文)。
+        # P1-3: no config injected → _is_http_pii_scrub_enabled returns False (plaintext).
         from fusion_multi_node.master import ClusterMaster
 
         master = ClusterMaster()
@@ -1240,7 +1243,7 @@ class TestHttpPiiScrub:
         assert out["prompt"] == "联系 13912345678", "默认关不应脱敏"
 
     def test_master_scrub_on_when_config_enabled(self, tmp_path):
-        # P1-3: config security.http_pii_scrub=True → dispatch payload prompt/messages 脱敏。
+        # P1-3: config security.http_pii_scrub=True → dispatch payload prompt/messages scrubbed.
         import json
 
         from fusion_multi_node.config import ClusterConfig
@@ -1263,7 +1266,7 @@ class TestHttpPiiScrub:
         assert "***OPENAIKEY***" in out["messages"][0]["content"], "messages sk- key 应脱敏"
 
     def test_warm_cache_scrub_env_gated(self, tmp_path, monkeypatch):
-        # P1-3: warm_cache (agent 侧 KVSharingManager) env FUSION_HTTP_PII_SCRUB=1 → prompt 脱敏。
+        # P1-3: warm_cache (agent-side KVSharingManager) env FUSION_HTTP_PII_SCRUB=1 → prompt scrubbed.
         import asyncio
 
         from fusion_multi_node.distributed_mlx.kv_cache_sharing import KVSharingManager
@@ -1568,7 +1571,7 @@ class TestLoadRouterIntegration:
         asyncio.run(_test())
 
 
-# ── M4-02/03 本地强制门控 + VRAM优先调度 Tests ──
+# ── M4-02/03 local-force gating + VRAM-first scheduling tests ──
 
 
 class TestLocalForceGate:
@@ -2281,8 +2284,10 @@ class TestKVCacheSyncMessage:
         assert restored.size_mb == 256.0
 
     def test_sync_kv_cache_in_master(self):
-        # GAP-7 (#33): sync_kv_cache 实现张量跨节点传输 — 源 export → 目标 import → 返 True。
-        # 注入两 agent ASGI (源持有缓存) + 路由 transport, master 编排两端 HTTP。
+        # GAP-7 (#33): sync_kv_cache implements cross-node tensor transfer — source export → target import → returns
+        # True.
+        # injects two agent ASGI apps (source holds the cache) + routing transport; master orchestrates HTTP between
+        # both ends.
         async def _test():
             from httpx import ASGITransport, AsyncBaseTransport, AsyncClient, Request, Response
 
@@ -2299,7 +2304,7 @@ class TestKVCacheSyncMessage:
             cm = ClusterMaster()
             from fusion_multi_node.master.cluster_master import KVCacheEntry
 
-            # 注册 master 级 KV 条目 (源节点 n-src)
+            # register a master-level KV entry (source node n-src)
             entry = KVCacheEntry(
                 cache_id="c1",
                 model_name="llama-3b",
@@ -2309,7 +2314,7 @@ class TestKVCacheSyncMessage:
             )
             await cm.register_kv_cache(entry)
 
-            # 注册两个在线节点 (源 + 目标)
+            # register two online nodes (source + target)
             from fusion_multi_node.master.cluster_master import NodeInfo, NodeStatus
 
             for nid, port in (("n-src", 33057), ("n-tgt", 33058)):
@@ -2323,7 +2328,7 @@ class TestKVCacheSyncMessage:
                 async with cm._nodes_lock:
                     cm.nodes[nid] = ni
 
-            # 两 agent server — 源预存缓存, 共享合成张量后端
+            # two agent servers — source pre-stores the cache, shared synthetic tensor backend
             from fusion_multi_node.distributed_mlx.kv_cache_sharing import KVSharingManager
 
             kv_src = KVSharingManager(
@@ -2396,8 +2401,9 @@ class TestKVCacheSyncMessage:
             cm._dispatch_http = AsyncClient(transport=route, timeout=30.0)
             cm._dispatch_token = "test-cluster-token"
 
-            # SSRF 守卫拦 127.0.0.1 — 测试作用域放行 (与现有 dispatch E2E 一致)
-            # build_safe_url 调 utils.auth.is_safe_peer_host, master 调 cluster_master.is_safe_peer_host — 两处同放行
+            # SSRF guard blocks 127.0.0.1 — allowed within test scope (consistent with the existing dispatch E2E)
+            # build_safe_url calls utils.auth.is_safe_peer_host; master calls cluster_master.is_safe_peer_host — both
+            # allowed the same way
             from fusion_multi_node.master import cluster_master as _cm_mod
             from fusion_multi_node.utils import auth as _auth_mod
 
@@ -2413,7 +2419,7 @@ class TestKVCacheSyncMessage:
             await route.aclose()
             await cm._dispatch_http.aclose()
             assert result is True
-            # 目标本地查回张量
+            # target looks the tensor back up locally
             got = kv_tgt.lookup_local_by_id("c1")
             assert got is not None and got.shards[0].tensor is not None
 
@@ -2494,7 +2500,7 @@ class TestDeviceModelUMA:
             ok = mdns.register(port=11452, properties=props)
             assert ok is True
             assert mdns._registered is True
-            # device_model / uma_size_gb 透传到 ServiceInfo.properties
+            # device_model / uma_size_gb passed through into ServiceInfo.properties
             call_kwargs = mock_si_cls.call_args.kwargs
             passed_props = call_kwargs.get("properties", {})
             assert passed_props.get("device_model") == "Apple M2 Ultra"
@@ -2637,8 +2643,10 @@ class TestKVSharingManagerFMP:
 
 
 class TestWorkerRegisterPermission:
-    #133: WORKER 权限集须含 NODE_REGISTER — 注册是节点生命周期重宣告 (重启/审批后重连),
-    # 非提权路径。缺它 = 每 node_id 每进程只准注册一次, agent 重启即 403 循环。
+    # 133: the WORKER permission set must include NODE_REGISTER — registration is a lifecycle re-announcement
+    # (reconnect after restart/approval),
+    # not a privilege-escalation path. Without it, each node_id may register once per process only, and an agent
+    # restart hits a 403 loop.
 
     def test_worker_has_node_register(self):
         from fusion_multi_node.security.permission import NodeRole, Permission, PermissionManager
@@ -2647,3 +2655,73 @@ class TestWorkerRegisterPermission:
         pm.assign_role("worker-re-reg", NodeRole.WORKER)
         assert pm.has_permission("worker-re-reg", Permission.NODE_REGISTER) is True
         assert pm.check_path_access("worker-re-reg", "/api/nodes/register", "POST") is True
+
+
+class TestApprovalPersistence:
+    def test_approved_survives_reload(self, tmp_path):
+        from fusion_multi_node.security.node_approval import NodeApprovalManager
+
+        p = str(tmp_path / "approvals.json")
+        m1 = NodeApprovalManager(persist_path=p)
+        m1.request_join("n1", "host1", "10.0.0.1", 11458)
+        assert m1.approve("n1") is True
+        m2 = NodeApprovalManager(persist_path=p)
+        assert m2.is_approved("n1") is True
+        assert m2.get_pending() == []
+
+    def test_reject_and_revoke_survive_reload(self, tmp_path):
+        from fusion_multi_node.security.node_approval import NodeApprovalManager
+
+        p = str(tmp_path / "approvals.json")
+        m1 = NodeApprovalManager(persist_path=p)
+        m1.request_join("n1", "host1", "10.0.0.1", 11458)
+        assert m1.reject("n1", "no") is True
+        m1.request_join("n2", "host2", "10.0.0.2", 11458)
+        assert m1.approve("n2") is True
+        assert m1.revoke_approval("n2") is True
+        m2 = NodeApprovalManager(persist_path=p)
+        assert m2.is_approved("n1") is False
+        assert m2.is_approved("n2") is False
+        # rejected node re-request keeps the rejected decision (no new pending entry)
+        req = m2.request_join("n1", "host1", "10.0.0.1", 11458)
+        assert req.status.value == "rejected"
+        assert m2.get_pending() == []
+
+    def test_pending_expired_pruned_on_load(self, tmp_path):
+        import json as _json
+
+        from fusion_multi_node.security.node_approval import NodeApprovalManager
+
+        p = str(tmp_path / "approvals.json")
+        m1 = NodeApprovalManager(persist_path=p, approval_ttl_seconds=10)
+        m1.request_join("n1", "host1", "10.0.0.1", 11458)
+        with open(p) as f:
+            data = _json.load(f)
+        data["pending"][0]["requested_at"] -= 100
+        with open(p, "w") as f:
+            _json.dump(data, f)
+        m2 = NodeApprovalManager(persist_path=p, approval_ttl_seconds=10)
+        assert m2.get_pending() == []
+        assert m2.approve("n1") is False
+
+    def test_auto_approve_persists(self, tmp_path):
+        from fusion_multi_node.security.node_approval import NodeApprovalManager
+
+        p = str(tmp_path / "approvals.json")
+        m1 = NodeApprovalManager(auto_approve_patterns=["10.0.0."], persist_path=p)
+        req = m1.request_join("n1", "host1", "10.0.0.1", 11458)
+        assert req.status.value == "approved"
+        m2 = NodeApprovalManager(persist_path=p)
+        assert m2.is_approved("n1") is True
+
+    def test_save_failure_degrades_to_warning(self, tmp_path):
+        from fusion_multi_node.security.node_approval import NodeApprovalManager
+
+        blocker = tmp_path / "file"
+        blocker.write_text("x")
+        p = str(blocker / "approvals.json")
+        m = NodeApprovalManager(persist_path=p)
+        req = m.request_join("n1", "host1", "10.0.0.1", 11458)
+        assert req.status.value == "pending"
+        assert m.approve("n1") is True
+        assert m.is_approved("n1") is True

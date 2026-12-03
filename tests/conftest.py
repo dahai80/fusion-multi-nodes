@@ -30,20 +30,22 @@ def _isolated_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest
     monkeypatch.setenv("HOME", str(home))
     # XDG fallback in case any helper consults it.
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
-    # GAP-8 (复审计 2026-08-26): 权限强制校验默认开 (FUSION_PERMISSION_ENFORCE=1 生产零信任)。
-    # 现有 http 测试用 AUTH_HEADERS (无 X-Node-Id) → 强制模式会 403。测试隔离回退兼容模式,
-    # 与旧 mTLS 关闭行为一致 (缺 header 放行)。test_mtls / test_agent_server 权限用例
-    # 自行显式设 FUSION_PERMISSION_ENFORCE=1 验证强制模式。
+    # GAP-8 (re-audit 2026-08-26): permission enforcement defaults on (FUSION_PERMISSION_ENFORCE=1, zero-trust prod).
+    # Existing http tests use AUTH_HEADERS (no X-Node-Id) → enforce mode would 403. Tests isolate in compat mode,
+    # matching the old mTLS-off behavior (missing header allowed). test_mtls / test_agent_server permission cases
+    # set FUSION_PERMISSION_ENFORCE=1 explicitly to verify enforce mode.
     monkeypatch.setenv("FUSION_PERMISSION_ENFORCE", "0")
-    # 审计日志走隔离 HOME 下的 audit.log — 不污染真实 ~/.fusion (与 token/tasks 同理)。
+    # Audit log goes to audit.log under the isolated HOME — no pollution of real ~/.fusion (same as token/tasks).
     monkeypatch.setenv("FUSION_AUDIT_LOG", str(home / ".fusion" / "multi-node" / "audit.log"))
-    # GAP-8 (Phase F1): 用户令牌存储隔离 — 隔离 HOME 下无 users.json, load_user_store() 返回 None
-    # → 中间件纯 cluster_token (单租户零配置向后兼容, 现有测试不受影响)。
-    # 测试需用户令牌时显式设 FUSION_USERS_FILE 指向 tmp。清 BOOTSTRAP_ADMIN 防误引导。
+    # GAP-8 (Phase F1): user token store isolation — no users.json under isolated HOME, load_user_store() returns None
+    # → middleware uses plain cluster_token (single-tenant zero-config backward compat, existing tests unaffected).
+    # Tests needing user tokens set FUSION_USERS_FILE to tmp explicitly. Clear BOOTSTRAP_ADMIN to avoid accidental
+    # bootstrap.
     monkeypatch.delenv("FUSION_USERS_FILE", raising=False)
     monkeypatch.delenv("FUSION_BOOTSTRAP_ADMIN", raising=False)
-    # 审计 logger 是模块级单例 (首次 get_audit_logger 缓存路径)。HOME/env 改后须 reset,
-    # 否则后续测试复用首测路径 (其 tmp 已销毁) → 写失败。每测试重建 → 写入本测试 tmp。
+    # Audit logger is a module-level singleton (first get_audit_logger caches the path). HOME/env change requires reset,
+    # otherwise later tests reuse the first test's path (its tmp already destroyed) → write failure. Rebuild per test →
+    # writes to this test's tmp.
     from fusion_multi_node.security.audit_log import reset_audit_logger
 
     reset_audit_logger()

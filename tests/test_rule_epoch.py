@@ -1,11 +1,11 @@
-# issue #52 原语 2 — 规则纪元广播测试。
+# issue #52 primitive 2 — rule epoch broadcast tests.
 #
-# 3 类:
-# - TestRuleEpochMaster — 初始 0 / advance 增 / 查询 / advance 端点 ADMIN-only /
-# get 端点 USER+VIEWER 可读 / receive 拒回退 / receive 等于幂等。
-# - TestRuleEpochBroadcast — advance 广播到 worker / agent 存 epoch /
-# 跳 unsafe peer / state_sync_loop 周期补漏 / standby 收。
-# - TestRuleEpochUserRbac — 用户令牌拒 advance / 集群令牌 ok。
+# Three classes:
+# - TestRuleEpochMaster — initial 0 / advance increments / query / advance endpoint ADMIN-only /
+# get endpoint readable by USER+VIEWER / receive rejects regression / receive of equal value idempotent.
+# - TestRuleEpochBroadcast — advance broadcasts to worker / agent stores epoch /
+# skips unsafe peer / state_sync_loop periodic catch-up / standby receives.
+# - TestRuleEpochUserRbac — user token rejected on advance / cluster token ok.
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ M_PORT = 11452
 AG_PORT = 11458
 
 
-# 按 URL 端口路由到对应 ASGI app。
+# route to the matching ASGI app by URL port.
 class PortRoutingTransport(AsyncBaseTransport):
     def __init__(self, port_to_app: dict[int, object]):
         self._port_to_app = port_to_app
@@ -154,7 +154,7 @@ class TestRuleEpochMaster:
     async def test_receive_rejects_rollback(self, tmp_path):
         m = _make_master(tmp_path)
         await m.advance_rule_epoch("bump")  # epoch=1
-        r = await m.receive_rule_epoch(0, "x")  # 回退 → 拒
+        r = await m.receive_rule_epoch(0, "x")  # regression → reject
         assert r["status"] == "rejected"
         assert await m.get_rule_epoch() == 1, "回退不改本地"
         await m.stop()
@@ -163,7 +163,7 @@ class TestRuleEpochMaster:
     async def test_receive_equal_idempotent(self, tmp_path):
         m = _make_master(tmp_path)
         await m.advance_rule_epoch("bump")  # epoch=1
-        r = await m.receive_rule_epoch(1, "x")  # 等于 → 幂等 ok
+        r = await m.receive_rule_epoch(1, "x")  # equal → idempotent ok
         assert r["status"] == "ok"
         await m.stop()
 
@@ -171,7 +171,7 @@ class TestRuleEpochMaster:
 class TestRuleEpochBroadcast:
     @pytest.mark.asyncio
     async def test_advance_broadcasts_to_worker(self, tmp_path, monkeypatch):
-        # master advance → 广播到 worker node (实际指向 agent server) → agent 存 epoch。
+        # master advance → broadcast to worker node (actually pointing at the agent server) → agent stores epoch.
         monkeypatch.setattr("fusion_multi_node.master.cluster_master.is_safe_peer_host", lambda h: True)
         monkeypatch.setattr(
             "fusion_multi_node.master.cluster_master.build_safe_url",
@@ -194,15 +194,15 @@ class TestRuleEpochBroadcast:
         monkeypatch.setattr(m, "_get_dispatch_http", _fake_http)
 
         await _register_node(m, "n1", "127.0.0.1", AG_PORT)
-        await m.advance_rule_epoch("broadcast-test")  # 广播到 n1@AG_PORT
-        await asyncio.sleep(0.1)  # best-effort 异步广播
+        await m.advance_rule_epoch("broadcast-test")  # broadcast to n1@AG_PORT
+        await asyncio.sleep(0.1)  # best-effort async broadcast
         assert agent._rule_epoch == 1, "agent 须存收到的纪元"
         await m.stop()
         await routing.aclose()
 
     @pytest.mark.asyncio
     async def test_skips_unsafe_peer(self, tmp_path, monkeypatch):
-        # unsafe peer (is_safe_peer_host=False) 不入广播目标。
+        # unsafe peer (is_safe_peer_host=False) excluded from broadcast targets.
         monkeypatch.setattr("fusion_multi_node.master.cluster_master.is_safe_peer_host", lambda h: False)
         m = _make_master(tmp_path)
         await _register_node(m, "evil", "169.254.1.1", AG_PORT)
@@ -212,7 +212,7 @@ class TestRuleEpochBroadcast:
 
     @pytest.mark.asyncio
     async def test_receive_on_standby(self, tmp_path):
-        # standby (非 leader) 接收纪元广播 → 接受超前纪元。
+        # standby (non-leader) receives epoch broadcast → accepts the ahead epoch.
         m = _make_master(tmp_path, port=11453)
         m.setup_election(
             node_id="standby-1",
@@ -262,7 +262,7 @@ class TestRuleEpochUserRbac:
 
     @pytest.mark.asyncio
     async def test_receive_epoch_endpoint_internal(self, tmp_path, monkeypatch):
-        # /api/rules/epoch 接收端 (CLUSTER_INTERNAL) — 集群令牌 ok, 用户令牌 403。
+        # /api/rules/epoch receive endpoint (CLUSTER_INTERNAL) — cluster token ok, user token 403.
         server, tok = _make_server(tmp_path, monkeypatch, users={"alice": UserRole.ADMIN})
         async with _client(server) as c:
             r_cl = await c.post("/api/rules/epoch", json={"epoch": 7, "source": "x"}, headers=AUTH_HEADERS)

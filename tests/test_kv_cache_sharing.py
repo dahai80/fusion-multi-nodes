@@ -221,7 +221,7 @@ class TestKVSharingManagerTransfer:
     @pytest.mark.asyncio
     async def test_transfer_from_remote_success(self):
         m = KVSharingManager(enable_compression=False)
-        # 推模型: 源节点回传 {entry: 序列化 KVCacheEntry}, 本节点反序列化 + store_local。
+        # Warm: the source node responds with {entry: serialized KVCacheEntry}; this node deserializes + store_local.
         entry = _make_entry(cache_id="c1")
         mock_resp = MagicMock()
         mock_resp.status_code = 200
@@ -417,7 +417,7 @@ class TestKVSharingManagerPersistence:
         assert m._dirty is False
 
     def test_default_persist_path(self):
-        # 不传 persist_path → 默认 ~/.fusion/multi-node/kv_cache.json (不实际落盘)
+        # No persist_path -> defaults to ~/.fusion/multi-node/kv_cache.json (not actually written here)
         m = KVSharingManager(enable_compression=False)
         assert m._persist_path.name == "kv_cache.json"
         assert ".fusion" in str(m._persist_path)
@@ -472,7 +472,7 @@ class TestKVCacheWarmScheduler:
         assert s._running is False
 
 
-# P1-22 (审计 §6.6): 跨节点 KV 调用异常分类 + 连续失败计数 + 阈值告警。
+# P1-22 (audit §6.6): cross-node KV call exception classification + consecutive failure counting + threshold alerting.
 class TestKVSharingManagerP122:
     @pytest.mark.asyncio
     async def test_lookup_remote_500_increments_fail_count(self):
@@ -503,12 +503,13 @@ class TestKVSharingManagerP122:
             for _ in range(3):
                 await m.lookup_remote("test-model", "hash1", ["bad-node"])
         assert m._remote_fail_counts.get("bad-node") == 3, "3 次失败应累计"
-        # 阈值达 3 — 连续失败告警日志应已 emit (验计数, 日志由 logger 接管)。
+        # Threshold of 3 — the consecutive-failure alert log should already have fired (verify the counter; logging is
+        # the logger's job).
 
     @pytest.mark.asyncio
     async def test_success_clears_fail_count(self):
         m = KVSharingManager(enable_compression=False)
-        # 先 2 次失败 (未达阈值 3)
+        # Two failures first (below threshold 3)
         fail_resp = MagicMock()
         fail_resp.status_code = 503
         fail_client = _make_mock_client(fail_resp)
@@ -516,7 +517,7 @@ class TestKVSharingManagerP122:
             await m.lookup_remote("test-model", "hash1", ["node_x"])
             await m.lookup_remote("test-model", "hash1", ["node_x"])
         assert m._remote_fail_counts.get("node_x") == 2
-        # 再成功 → 计数清零
+        # Then success -> counter resets to zero
         ok_resp = MagicMock()
         ok_resp.status_code = 200
         ok_resp.json.return_value = {"found": True, "entry": m._serialize_entry(_make_entry())}

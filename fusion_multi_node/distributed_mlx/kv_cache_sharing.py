@@ -1,10 +1,10 @@
-# Enhanced KV Cache Sharing — 跨节点 KV 缓存共享与复用。
+# Enhanced KV Cache Sharing — cross-node KV cache sharing and reuse.
 #
-# 解决分布式推理中的显存瓶颈：
-# 1. 跨节点 KV 缓存读写：节点间共享 KV 缓存，避免重复计算
-# 2. 缓存预热：预加载高频 prompt 的 KV 缓存到多节点
-# 3. 缓存淘汰策略：LRU + 分片大小加权
-# 4. 缓存压缩：使用 Caveman 压缩减少传输量
+# Addresses the memory bottleneck in distributed inference:
+# 1. Cross-node KV cache read/write: share KV caches between nodes, avoid recomputation
+# 2. Cache warmup: preload KV caches of high-frequency prompts to multiple nodes
+# 3. Eviction policy: LRU + shard-size weighting
+# 4. Cache compression: use Caveman compression to reduce transfer volume
 
 from __future__ import annotations
 
@@ -44,14 +44,14 @@ ALLOWED_SHARD_KEYS = {
     "is_compressed",
 }
 
-# GAP-7 (#33): KVShard.tensor 序列化键 — 张量负载 base64 (Caveman 压缩后)。
-# ALLOWED_SHARD_KEYS 仅含元数据, tensor 单独经 _serialize_entry/_deserialize_entry 处理
-# (base64 编码 + 压缩标记), 不进 ALLOWED_SHARD_KEYS 白名单 (避免 getattr 直传 bytes)。
+# GAP-7 (#33): KVShard.tensor serialization keys — tensor payload base64 (after Caveman compression).
+# ALLOWED_SHARD_KEYS holds metadata only; tensor is handled separately via _serialize_entry/_deserialize_entry
+# (base64 encoding + compression flag), never enters the ALLOWED_SHARD_KEYS allowlist (avoids getattr leaking bytes).
 TENSOR_KEY = "tensor"
 COMPRESS_METHOD_KEY = "tensor_compress"
 
 
-# KV 缓存分片。
+# KV cache shard.
 @dataclass
 class KVShard:
     shard_id: str
@@ -64,13 +64,13 @@ class KVShard:
     access_count: int = 0
     last_access: float = 0.0
     is_compressed: bool = False
-    # GAP-7 (#33): 张量负载 — 跨节点 KV 传输的真实张量字节。
-    # 默认 None (纯元数据分片, 向后兼容); 合成/真张量后端填入 (Caveman 压缩后裸 bytes)。
-    # 序列化时经 base64 编码进 JSON, 反序列化时 base64 解码回 bytes。
+    # GAP-7 (#33): tensor payload — real tensor bytes for cross-node KV transfer.
+    # Default None (metadata-only shard, backward compatible); filled by synthetic/real tensor backends
+    # (raw bytes after Caveman compression). base64-encoded into JSON on serialization, decoded back on read.
     tensor: bytes | None = None
 
 
-# KV 缓存条目。
+# KV cache entry.
 @dataclass
 class KVCacheEntry:
     cache_id: str
@@ -89,13 +89,13 @@ class KVCacheEntry:
         return time.time() - self.created_at > self.ttl_seconds
 
 
-# KV 缓存共享管理器 — 跨节点 KV 缓存复用。
+# KV cache sharing manager — cross-node KV cache reuse.
 #
-# 支持：
-# - 本地缓存管理（LRU 淘汰）
-# - 远程缓存查询（通过 Node Agent）
-# - 缓存预热（预加载高频 prompt）
-# - 缓存压缩（Caveman）
+# Supports:
+# - Local cache management (LRU eviction)
+# - Remote cache lookup (via Node Agent)
+# - Cache warmup (preload high-frequency prompts)
+# - Cache compression (Caveman)
 #
 class KVSharingManager:
     def __init__(
@@ -110,50 +110,53 @@ class KVSharingManager:
         self.max_local_cache_mb = max_local_cache_mb
         self.max_remote_lookup_ms = max_remote_lookup_ms
         self.enable_compression = enable_compression
-        # 跨节点 KV HTTP 调用 (lookup/transfer/warm) 需过对端 BearerAuthMiddleware。
-        # 缺 token → 全部 401 (生产 agent 默认鉴权)。由 AgentServer 透传集群共享 token。
+        # Cross-node KV HTTP calls (lookup/transfer/warm) must pass the peer's BearerAuthMiddleware.
+        # Missing token → all 401 (production agents enforce auth by default). AgentServer passes the shared cluster
+        # token.
         self._cluster_token = cluster_token
-        # GAP-7 (#33): KV 张量传输后端 — 合成默认 / MLX env-gated。ctor 注入 (测试可换 stub)。
+        # GAP-7 (#33): KV tensor transport backend — synthetic default / MLX env-gated. Injected via ctor (tests can
+        # swap stubs).
         if transport is None:
             from .kv_tensor_transport import get_kv_transport
 
             transport = get_kv_transport()
         self._transport = transport
 
-        # 本地缓存
+        # Local cache
         self._local_cache: OrderedDict[str, KVCacheEntry] = OrderedDict()
         self._local_size_bytes: int = 0
-        # H5: 无锁设计。KVSharingManager 仅被 agent_server (asyncio 单事件循环) 调用,
-        # 无 to_thread/executor 跨线程入口; 本地缓存读改写均纯同步无 await,
-        # 单线程协作调度不会在 sync 段中段切换 → OrderedDict 读改写天然原子。
+        # H5: lock-free design. KVSharingManager is only called by agent_server (single asyncio event loop),
+        # no to_thread/executor cross-thread entry; local cache read-modify-write is purely sync with no await,
+        # cooperative single-thread scheduling never switches mid-sync-section → OrderedDict RMW is naturally atomic.
         self._lookup_index: dict[tuple[str, str], str] = {}
 
-        # 远程节点 KV 缓存索引
+        # Remote node KV cache index
         self._remote_cache_index: dict[str, list[KVCacheEntry]] = {}
 
-        # 预热缓存
+        # Warmup cache
         self._warm_cache: dict[str, KVCacheEntry] = {}
 
-        # 压缩器
+        # Compressor
         self._compressor = None
         if enable_compression:
             from .caveman_compress import CavemanCompressor
 
             self._compressor = CavemanCompressor()
 
-        # 复用 HTTP 客户端
+        # Reused HTTP client
         self._http_client: httpx.AsyncClient | None = None
 
-        # P1-9: 磁盘持久化 — agent 重启可恢复/预热本地 KV 缓存 (审计 §6.3)。
-        # 全内存 OrderedDict 重启即失。save() 落盘 JSON, load() 启动恢复。
-        # 默认 ~/.fusion/multi-node/kv_cache.json (与 tasks.json/election_state.json 同域)。
+        # P1-9: disk persistence — agent restart can restore/warm local KV cache (audit §6.3).
+        # A purely in-memory OrderedDict is lost on restart. save() writes JSON, load() restores at startup.
+        # Default ~/.fusion/multi-node/kv_cache.json (same domain as tasks.json/election_state.json).
         self._persist_path: Path = (
             Path(persist_path) if persist_path else Path.home() / ".fusion" / "multi-node" / "kv_cache.json"
         )
         self._dirty: bool = False
-        # P1-22 (审计 §6.6): 跨节点 KV 调用静默吞异常 → 分类 + 连续失败计数 + 阈值告警。
-        # _remote_fail_counts[node_id] = 连续失败次数; 达 _REMOTE_FAIL_ALERT_THRESHOLD (3)
-        # 提 warning (网络分区/对端宕机运维须可见)。成功调用清零。
+        # P1-22 (audit §6.6): cross-node KV calls silently swallowed exceptions → classification +
+        # consecutive-failure counting + threshold alert. _remote_fail_counts[node_id] = consecutive failures;
+        # at _REMOTE_FAIL_ALERT_THRESHOLD (3) raise a warning (network partitions/peer outages must be ops-visible).
+        # Success resets the counter.
         self._remote_fail_counts: dict[str, int] = {}
         self._REMOTE_FAIL_ALERT_THRESHOLD = 3
 
@@ -162,7 +165,7 @@ class KVSharingManager:
             self._http_client = httpx.AsyncClient(timeout=timeout, **mtls_client_kwargs())
         return self._http_client
 
-    # 跨节点 KV HTTP 调用鉴权头 — Bearer 集群共享 token。
+    # Auth headers for cross-node KV HTTP calls — Bearer shared cluster token.
     def _auth_headers(self) -> dict[str, str]:
         if self._cluster_token:
             return {"Authorization": f"Bearer {self._cluster_token}"}
@@ -172,27 +175,29 @@ class KVSharingManager:
         if self._http_client and not self._http_client.is_closed:
             await self._http_client.aclose()
             self._http_client = None
-        # GAP-7 (#33): 关张量传输后端 (MLX 后端持有 httpx 客户端)。
+        # GAP-7 (#33): close the tensor transport backend (MLX backend holds an httpx client).
         if self._transport is not None:
             try:
                 await self._transport.close()
             except Exception as e:
                 logger.debug(f"KV 张量后端关闭失败 (忽略): {e}")
 
-    # ── P1-22 (审计 §6.6): 跨节点 KV 调用异常分类 + 连续失败计数 ──
+    # ── P1-22 (audit §6.6): cross-node KV call exception classification + consecutive failure counting ──
 
-    # 分类瞬时失败 (429/5xx/超时/连接拒) vs 逻辑失败 (4xx 业务错), 记 warning (非 debug 静默)。
+    # Classify transient failures (429/5xx/timeout/connect refused) vs logic failures (4xx business errors),
+    # log at warning (not silent debug).
     #
-    # 连续失败达阈值 → 提 alert 级 warning (网络分区/对端宕机运维须可见)。
+    # Consecutive failures reaching the threshold → alert-level warning (network partitions/peer outages must be
+    # ops-visible).
     #
     def _classify_remote_fail(self, node_id: str, status_code: int | None, exc: Exception | None, op: str) -> None:
         transient = False
         if exc is not None:
-            # 传输异常 (ConnectError/Timeout/RemoteProtocolError) = 瞬时网络
+            # Transport exceptions (ConnectError/Timeout/RemoteProtocolError) = transient network issues
             transient = isinstance(exc, (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError))
             kind = f"瞬时网络异常 ({type(exc).__name__})"
         else:
-            # HTTP 状态码分类
+            # HTTP status code classification
             transient = status_code == 429 or (status_code is not None and status_code >= 500)
             kind = f"HTTP {status_code} ({'瞬时限流/服务过载' if transient else '逻辑失败'})"
         level = logger.warning
@@ -206,13 +211,13 @@ class KVSharingManager:
         else:
             level(f"P1-22 KV 跨节点 {op} 失败 node={node_id} ({kind}): {str(exc)[:150] if exc else ''}")
 
-    # 成功调用清零连续失败计数。
+    # Reset the consecutive failure counter on a successful call.
     def _mark_remote_success(self, node_id: str) -> None:
         self._remote_fail_counts.pop(node_id, None)
 
-    # ── P1-9 磁盘持久化 ──
+    # ── P1-9 disk persistence ──
 
-    # 落盘本地 KV 缓存 (审计 §6.3)。原子写: tmp + os.replace。跳过已过期条目。
+    # Persist local KV cache (audit §6.3). Atomic write: tmp + os.replace. Skips expired entries.
     def save(self, path: str | None = None) -> bool:
         save_path = Path(path) if path else self._persist_path
         try:
@@ -228,7 +233,8 @@ class KVSharingManager:
                 "entries": entries,
             }
             tmp = save_path.with_suffix(save_path.suffix + ".tmp")
-            # P1-26 (审计 §6.4): flush+fsync 后再 replace, 防 OS 页缓存未刷盘崩溃丢落盘内容 (对齐 config.py save 范式)。
+            # P1-26 (audit §6.4): flush+fsync before replace, prevents losing persisted content if the OS page cache
+            # never flushes before a crash (mirrors the config.py save pattern).
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
                 f.flush()
@@ -241,7 +247,7 @@ class KVSharingManager:
             logger.error(f"P1-9 KV 缓存落盘失败: {e}")
             return False
 
-    # 启动恢复本地 KV 缓存 (审计 §6.3)。跳过已过期条目, 不覆盖已存在 cache_id。
+    # Restore local KV cache at startup (audit §6.3). Skips expired entries, does not overwrite existing cache_ids.
     def load(self, path: str | None = None) -> int:
         load_path = Path(path) if path else self._persist_path
         if not load_path.exists():
@@ -266,9 +272,9 @@ class KVSharingManager:
             logger.error(f"P1-9 KV 缓存恢复失败: {e}")
             return 0
 
-    # ── 本地缓存管理 ──
+    # ── Local cache management ──
 
-    # 存储本地 KV 缓存。
+    # Store a local KV cache entry.
     def store_local(self, entry: KVCacheEntry) -> bool:
         max_bytes = self.max_local_cache_mb * 1024 * 1024
         if entry.total_size_bytes > max_bytes:
@@ -276,7 +282,8 @@ class KVSharingManager:
                 f"KV 缓存条目过大: {entry.total_size_bytes / 1024:.1f}KB > 容量 {max_bytes / 1024:.1f}KB，拒绝存储"
             )
             return False
-        # P2-4 (审计 §6.3): 重复 cache_id 先回退旧条目字节 (防 import_bundle 重复导入累积重复计数)。
+        # P2-4 (audit §6.3): for a duplicate cache_id, back out the old entry's bytes first
+        # (prevents repeated import_bundle calls from accumulating double counts).
         prev = self._local_cache.get(entry.cache_id)
         if prev is not None:
             self._local_size_bytes -= prev.total_size_bytes
@@ -291,7 +298,7 @@ class KVSharingManager:
         )
         return True
 
-    # 查询本地 KV 缓存。
+    # Look up a local KV cache entry.
     def lookup_local(self, model_name: str, prompt_hash: str) -> KVCacheEntry | None:
         cache_id = self._lookup_index.get((model_name, prompt_hash))
         if not cache_id:
@@ -312,7 +319,7 @@ class KVSharingManager:
         self._local_cache.move_to_end(entry.cache_id)
         return entry
 
-    # 按 cache_id 查本地 KV 缓存 (跨节点传输用)。
+    # Look up a local KV cache entry by cache_id (used for cross-node transfer).
     def lookup_local_by_id(self, cache_id: str) -> KVCacheEntry | None:
         entry = self._local_cache.get(cache_id)
         if entry is None:
@@ -324,7 +331,7 @@ class KVSharingManager:
             return None
         return entry
 
-    # 按前缀匹配查询 KV 缓存（用于缓存复用）。
+    # Look up KV cache entries by prefix match (for cache reuse).
     def lookup_prefix(self, model_name: str, prefix: str) -> list[KVCacheEntry]:
         matches = []
         for entry in self._local_cache.values():
@@ -332,7 +339,7 @@ class KVSharingManager:
                 matches.append(entry)
         return matches
 
-    # LRU 淘汰缓存 (单线程, 无需显式锁)。
+    # LRU cache eviction (single-threaded, no explicit lock needed).
     def _evict(self, needed_bytes: int) -> None:
         max_bytes = self.max_local_cache_mb * 1024 * 1024
         if needed_bytes > max_bytes:
@@ -344,9 +351,9 @@ class KVSharingManager:
             self._dirty = True
             logger.debug(f"KV 缓存淘汰: {cache_id} ({entry.total_size_bytes / 1024:.1f}KB)")
 
-    # ── 远程缓存查询 ──
+    # ── Remote cache lookup ──
 
-    # 查询远程节点 KV 缓存。
+    # Look up a KV cache entry on remote nodes.
     async def lookup_remote(
         self,
         model_name: str,
@@ -358,7 +365,7 @@ class KVSharingManager:
         for node_id in nodes:
             try:
                 safe_node = sanitize_node_url_part(node_id)
-                # H3 (AR #24): 出站 SSRF 守卫 — 挡云元数据/链路本地等恶意 host
+                # H3 (AR #24): outbound SSRF guard — blocks cloud-metadata/link-local and other malicious hosts
                 if not is_safe_outbound_host(safe_node):
                     logger.warning(f"远程 KV 查询跳过非安全对端: {node_id!r}")
                     continue
@@ -377,19 +384,20 @@ class KVSharingManager:
                         self._mark_remote_success(node_id)
                         return entry, node_id
                 else:
-                    # P1-22: 非 200 记 warning (非 debug 静默) + 连续失败计数。
+                    # P1-22: non-200 logged at warning (not silent debug) + consecutive failure counting.
                     self._classify_remote_fail(node_id, resp.status_code, None, "lookup")
             except Exception as e:
-                # P1-22: 传输异常分类 + 计数 (debug→warning, 网络分区运维须可见)。
+                # P1-22: transport exception classification + counting (debug→warning, partitions must be ops-visible).
                 self._classify_remote_fail(node_id, None, e, "lookup")
 
         return None
 
-    # 从 source_node 拉取 KV 缓存并本地存储 (target = 本节点)。
+    # Pull a KV cache from source_node and store locally (target = this node).
     #
-    # 推模型: POST source_node /api/kv/transfer → 源节点回传序列化 entry →
-    # 本节点 store_local。源节点路由只查本地回传, 不再二次回调 (避免递归)。
-    # source_node 须为纯主机名 (路由器拼 :11458), 非 host:port。
+    # Pull model: POST source_node /api/kv/transfer → source node returns the serialized entry →
+    # this node store_local. The source node's route only looks up locally and returns; no second callback (avoids
+    # recursion).
+    # source_node must be a bare hostname (router appends :11458), not host:port.
     #
     async def transfer_from_remote(
         self,
@@ -400,7 +408,7 @@ class KVSharingManager:
         try:
             client = await self._get_http_client(30.0)
             safe_source = sanitize_node_url_part(source_node)
-            # H3 (AR #24): 出站 SSRF 守卫 — 挡云元数据/链路本地等恶意 source host
+            # H3 (AR #24): outbound SSRF guard — blocks cloud-metadata/link-local and other malicious source hosts
             if not is_safe_outbound_host(safe_source):
                 logger.warning(f"KV 传输跳过非安全源节点: {source_node!r}")
                 return False
@@ -415,7 +423,7 @@ class KVSharingManager:
                 headers=self._auth_headers(),
             )
             if resp.status_code != 200:
-                # P1-22: 非 200 分类 (429/5xx 瞬时 vs 4xx 逻辑) + 连续失败计数。
+                # P1-22: non-200 classification (429/5xx transient vs 4xx logic) + consecutive failure counting.
                 self._classify_remote_fail(source_node, resp.status_code, None, "transfer")
                 return False
             data = resp.json()
@@ -428,11 +436,12 @@ class KVSharingManager:
             logger.info(f"KV 传输成功 {source_node} → {target_node}: cache_id={cache_id}")
             return True
         except Exception as e:
-            # P1-22: 传输异常分类 + 连续失败计数 (error→warning, 不静默吞)。
+            # P1-22: transport exception classification + consecutive failure counting (error→warning, not silently
+            # swallowed).
             self._classify_remote_fail(source_node, None, e, "transfer")
             return False
 
-    # 生成 FMP 协议 KV 缓存同步消息。
+    # Build an FMP-protocol KV cache sync message.
     def sync_to_cluster(self, cache_id: str, model_name: str, source_node_id: str) -> KVCacheSyncMessage:
         entry = self._local_cache.get(cache_id)
         if not entry:
@@ -455,9 +464,9 @@ class KVSharingManager:
         )
         return sync_msg
 
-    # ── 缓存预热 ──
+    # ── Cache warmup ──
 
-    # 预加载高频 prompt 的 KV 缓存到多节点。
+    # Preload KV caches of high-frequency prompts to multiple nodes.
     async def warm_cache(
         self,
         model_name: str,
@@ -468,9 +477,9 @@ class KVSharingManager:
         client = await self._get_http_client(60.0)
 
         for prompt in prompts:
-            # P1-3 (审计 §3.7): warm_cache 跨节点推送 prompt — 可选 PII 脱敏。
-            # KVSharingManager 在 agent 侧构造, 无 master ClusterConfig; 复用 env gate
-            # FUSION_HTTP_PII_SCRUB=1 (与 master config security.http_pii_scrub 同语义), 默认关。
+            # P1-3 (audit §3.7): warm_cache pushes prompts cross-node — optional PII scrubbing.
+            # KVSharingManager is constructed on the agent side without a master ClusterConfig; reuse the env gate
+            # FUSION_HTTP_PII_SCRUB=1 (same semantics as master config security.http_pii_scrub), off by default.
             warm_prompt = prompt
             if os.environ.get("FUSION_HTTP_PII_SCRUB") == "1":
                 from fusion_multi_node.security.data_scrubber import DataScrubber
@@ -483,7 +492,7 @@ class KVSharingManager:
             for node_id in nodes:
                 try:
                     safe_node = sanitize_node_url_part(node_id)
-                    # H3 (AR #24): 出站 SSRF 守卫 — 挡云元数据/链路本地等恶意 host
+                    # H3 (AR #24): outbound SSRF guard — blocks cloud-metadata/link-local and other malicious hosts
                     if not is_safe_outbound_host(safe_node):
                         logger.warning(f"缓存预热跳过非安全对端: {node_id!r}")
                         results["failed"] += 1
@@ -509,19 +518,20 @@ class KVSharingManager:
                         )
                     else:
                         results["failed"] += 1
-                        # P1-22: 非 200 分类 (429/5xx 瞬时 vs 4xx 逻辑) + 连续失败计数。
+                        # P1-22: non-200 classification (429/5xx transient vs 4xx logic) + consecutive failure counting.
                         self._classify_remote_fail(node_id, resp.status_code, None, "warm")
                 except Exception as e:
                     results["failed"] += 1
-                    # P1-22: 传输异常分类 + 连续失败计数 (warning, 不静默吞)。
+                    # P1-22: transport exception classification + consecutive failure counting (warning, not silently
+                    # swallowed).
                     self._classify_remote_fail(node_id, None, e, "warm")
 
         logger.info(f"KV 缓存预热: {results['success']} 成功, {results['failed']} 失败")
         return results
 
-    # ── 缓存统计 ──
+    # ── Cache stats ──
 
-    # 获取 KV 缓存统计。
+    # Get KV cache statistics.
     def get_stats(self) -> dict[str, Any]:
         total_shards = sum(len(e.shards) for e in self._local_cache.values())
         return {
@@ -535,12 +545,12 @@ class KVSharingManager:
             "tensor_backend": getattr(self._transport, "name", "unknown"),
         }
 
-    # ── GAP-7 (#33) 张量级 KV 跨节点导出/导入 ──
+    # ── GAP-7 (#33) tensor-level KV cross-node export/import ──
 
-    # 源节点导出 KV 缓存 bundle (含张量) 供跨节点传输。
+    # Source node exports a KV cache bundle (with tensors) for cross-node transfer.
     #
-    # 查本地缓存 → 经 transport 后端为各分片产出张量 → 序列化含 tensor 的 bundle。
-    # 返回 None = 本地无此 cache_id。
+    # Look up the local cache → produce tensors per shard via the transport backend → serialize the bundle with tensor.
+    # Returns None = cache_id not found locally.
     #
     async def export_bundle(self, cache_id: str, model_name: str) -> dict[str, Any] | None:
         entry = self.lookup_local_by_id(cache_id)
@@ -548,7 +558,8 @@ class KVSharingManager:
             logger.warning(f"GAP-7 KV 导出: cache_id={cache_id} 本地未找到")
             return None
         node_id = self._node_id_for_export(entry)
-        # 为缺张量的分片经后端产出 (合成/MLX); 已有张量的分片直传 (避免重复生成)。
+        # Produce tensors for shards missing them via the backend (synthetic/MLX); shards that already have tensors pass
+        # through (avoid regeneration).
         old_total = entry.total_size_bytes
         for shard in entry.shards:
             if shard.tensor is None:
@@ -556,13 +567,14 @@ class KVSharingManager:
                 if tensor is not None:
                     shard.tensor = tensor
                     shard.is_compressed = self.enable_compression
-                    # 张量字节并入 size_bytes (传输计费)
+                    # Fold tensor bytes into size_bytes (transfer accounting)
                     shard.size_bytes += len(tensor)
-        # 张量并入条目总字节 (传输计费 + 目标内存预算)
+        # Fold tensors into the entry's total bytes (transfer accounting + target memory budget)
         self._recompute_entry_size(entry)
-        # P2-4 (审计 §6.3): 张量并入后同步 _local_size_bytes — 旧实现仅改 entry.total_size_bytes
-        # 不调账 _local_size_bytes (LRU 预算跟踪器), 源侧 LRU gate (store_local/evict) 按旧小值
-        # 减账 → 实际占用超 max_local_cache_mb 无淘汰。导出侧条目已在本地缓存, 增量补账。
+        # P2-4 (audit §6.3): sync _local_size_bytes after folding in tensors — the old code only updated
+        # entry.total_size_bytes without adjusting _local_size_bytes (the LRU budget tracker), so the source-side
+        # LRU gate (store_local/evict) subtracted against the stale smaller value → real usage exceeded
+        # max_local_cache_mb with no eviction. The entry is already in the local cache on export; credit the delta.
         self._sync_local_size_delta(entry, old_total)
         bundle = self._serialize_entry(entry)
         logger.info(
@@ -571,10 +583,10 @@ class KVSharingManager:
         )
         return bundle
 
-    # 目标节点导入 KV 缓存 bundle (含张量) 并本地存储。
+    # Target node imports a KV cache bundle (with tensors) and stores locally.
     #
-    # 反序列化 → 经 transport 后端消费张量 (MLX 装本地引擎 / 合成 no-op) → store_local
-    # (LRU + max_local_cache_mb 硬预算门控)。返回 False = 预算超限或解析失败。
+    # Deserialize → consume tensors via the transport backend (MLX loads into the local engine / synthetic no-op) →
+    # store_local (LRU + max_local_cache_mb hard budget gate). Returns False = budget exceeded or parse failure.
     #
     async def import_bundle(self, bundle: dict[str, Any]) -> bool:
         try:
@@ -583,7 +595,7 @@ class KVSharingManager:
             logger.error(f"GAP-7 KV 导入反序列化失败: {e}")
             return False
         node_id = self._node_id_for_export(entry)
-        # 经后端消费张量 (MLX 装本地引擎; 合成 no-op) — 不阻塞存储。
+        # Consume tensors via the backend (MLX loads into the local engine; synthetic no-op) — storage is not blocked.
         for shard in entry.shards:
             if shard.tensor is not None:
                 await self._transport.import_tensor(entry.cache_id, shard.model_name, shard.tensor, node_id)
@@ -599,20 +611,28 @@ class KVSharingManager:
         )
         return True
 
-    # ── P0-3 (审计 §4.3): KV 张量流式二进制协议 — 替代 base64+JSON 单 POST 全量物化 ──
-    # 旧 _serialize_entry (base64 进 JSON) 把整 bundle 物化进内存, 500MB 张量 → JSON 解析峰值 1.5GB。
-    # 流式协议: 头部 JSON 元数据 (无张量) + 各分片原始张量字节顺序拼接, 逐块产/消, 不物化整 bundle。
-    # 格式:
+    # ── P0-3 (audit §4.3): KV tensor streaming binary protocol — replaces the base64+JSON single-POST full
+    # materialization ──
+    # The old _serialize_entry (base64 into JSON) materialized the whole bundle in memory; a 500MB tensor → 1.5GB JSON
+    # parse peak.
+    # Streaming protocol: header JSON metadata (no tensors) + each shard's raw tensor bytes concatenated in order,
+    # produced/consumed chunk-by-chunk, never materializing the full bundle.
+    # Format:
     #   8B magic b"FMUKVT01" + 4B big-endian uint32 metadata_len + metadata JSON bytes
-    #   metadata = {"entry": <entry 字段无 shards>, "shards": [{<shard 字段无 tensor>, "tensor_len": N}]}
-    #   随后顺序各 shard 的 tensor_len 原始字节 (len=0 则无负载, 旧对端降级 JSON)。
+    #   metadata = {"entry": <entry fields without shards>,
+    #               "shards": [{<shard fields without tensor>, "tensor_len": N}]}
+    #   Followed by each shard's tensor_len raw bytes in order (len=0 means no payload;
+    #   legacy peers fall back to JSON).
     KV_STREAM_MAGIC = b"FMUKVT01"
     KV_STREAM_VERSION = 1
 
-    # 源节点流式导出 KV 缓存 (含张量) — async generator 逐块产字节, 不物化整 bundle。
+    # Source node streams a KV cache export (with tensors) — async generator yields bytes chunk-by-chunk, no full
+    # materialization.
     #
-    # 元数据头 JSON (无张量) 先 yield, 再逐分片经后端产张量后按块 yield 原始字节。
-    # 比旧 export_bundle (base64+JSON 全量物化) 峰值内存大幅下降, 真 8B 模型 (200-500MB) 可行。
+    # Yields the metadata header JSON (no tensors) first, then produces tensors per shard via the backend and yields raw
+    # bytes in chunks.
+    # Compared to the old export_bundle (base64+JSON full materialization), peak memory drops sharply; real 8B models
+    # (200-500MB) become feasible.
     #
     async def export_stream(self, cache_id: str, model_name: str):
         entry = self.lookup_local_by_id(cache_id)
@@ -620,7 +640,8 @@ class KVSharingManager:
             logger.warning(f"P0-3 KV 流式导出: cache_id={cache_id} 本地未找到")
             return
         node_id = self._node_id_for_export(entry)
-        # 先逐分片经后端产张量 (缺则合成/MLX), 收集元数据 + 张量字节 (张量小可一次产, 大则优化为分块)
+        # First produce tensors per shard via the backend (synthetic/MLX if missing), collect metadata + tensor bytes
+        # (small tensors can be produced in one shot; chunking is a future optimization)
         shard_metas = []
         tensors = []
         old_total = entry.total_size_bytes
@@ -638,7 +659,7 @@ class KVSharingManager:
             shard_metas.append(shard_d)
             tensors.append(t)
         self._recompute_entry_size(entry)
-        # P2-4 (审计 §6.3): 流式导出同样补账 _local_size_bytes (与 export_bundle 一致)。
+        # P2-4 (audit §6.3): streaming export credits _local_size_bytes the same way (consistent with export_bundle).
         self._sync_local_size_delta(entry, old_total)
         metadata = {
             "version": self.KV_STREAM_VERSION,
@@ -656,9 +677,10 @@ class KVSharingManager:
             "shards": shard_metas,
         }
         meta_bytes = json.dumps(metadata, ensure_ascii=False).encode("utf-8")
-        # 头: magic + 元数据长度 (big-endian uint32) + 元数据
+        # Header: magic + metadata length (big-endian uint32) + metadata
         yield self.KV_STREAM_MAGIC + len(meta_bytes).to_bytes(4, "big") + meta_bytes
-        # 逐分片张量字节 (大张量可分块, 此处整块 yield — 合成/中等张量足够; 真大张量优化留上游 #650)
+        # Per-shard tensor bytes (large tensors could be chunked; whole-block yield here — fine for synthetic/medium
+        # tensors; true large-tensor optimization left to upstream #650)
         for t in tensors:
             if t:
                 yield t
@@ -667,11 +689,12 @@ class KVSharingManager:
             f"size={entry.total_size_bytes}B backend={getattr(self._transport, 'name', '?')}"
         )
 
-    # 目标节点流式导入 — 消费 export_stream 产出的字节流并本地存储。
+    # Target node streaming import — consumes the byte stream from export_stream and stores locally.
     #
-    # header_and_meta: 已读入的 magic+长度+元数据 (调用方先读头部确定元数据长度)。
-    # tensor_body_aiter: 剩余张量字节 async iterator (逐块产), 按元数据 shard 顺序消费。
-    # 返回 True = 已存 (store_local 预算门控); False = 解析失败或预算超限。
+    # header_and_meta: already-read magic+length+metadata (the caller reads the header first to learn the metadata
+    # length).
+    # tensor_body_aiter: async iterator of remaining tensor bytes (yielded in chunks), consumed in metadata shard order.
+    # Returns True = stored (store_local budget gate); False = parse failure or budget exceeded.
     #
     async def import_stream(self, header_and_meta: bytes, tensor_body_aiter):
         if not header_and_meta.startswith(self.KV_STREAM_MAGIC):
@@ -685,7 +708,7 @@ class KVSharingManager:
             logger.error(f"P0-3 KV 流式导入: 元数据解析失败: {e}")
             return False
         shard_metas = metadata.get("shards", [])
-        # 按顺序逐分片从 tensor_body_aiter 读 tensor_len 字节, 流式不物化全部
+        # Read tensor_len bytes per shard in order from tensor_body_aiter, streaming without materializing everything
         shard_tensors = []
         async_gen = tensor_body_aiter.__aiter__() if hasattr(tensor_body_aiter, "__aiter__") else tensor_body_aiter
         try:
@@ -707,7 +730,7 @@ class KVSharingManager:
         except Exception as e:
             logger.error(f"P0-3 KV 流式导入: 张量流消费失败: {e}")
             return False
-        # 重建 entry + 经后端装张量 (MLX 装本地引擎 / 合成 no-op) + store_local
+        # Rebuild entry + load tensors via the backend (MLX loads into the local engine / synthetic no-op) + store_local
         shards = []
         for sm, t in zip(shard_metas, shard_tensors):
             filtered = {k: v for k, v in sm.items() if k in ALLOWED_SHARD_KEYS}
@@ -744,26 +767,27 @@ class KVSharingManager:
         )
         return True
 
-    # 取条目归属节点 id (分片 node_id 优先, 否则首分片, 否则空)。
+    # Get the entry's owning node id (shard node_id first, else the first shard, else empty).
     def _node_id_for_export(self, entry: KVCacheEntry) -> str:
         for shard in entry.shards:
             if shard.node_id:
                 return shard.node_id
         return entry.shards[0].node_id if entry.shards else ""
 
-    # 重算条目总字节 (张量并入后)。
+    # Recompute the entry's total bytes (after folding in tensors).
     def _recompute_entry_size(self, entry: KVCacheEntry) -> None:
         total = 0
         for shard in entry.shards:
-            # size_bytes 已含张量 (export_bundle 并入), 此处汇总
+            # size_bytes already includes the tensor (folded in by export_bundle); just sum here
             total += shard.size_bytes
         entry.total_size_bytes = total
 
-    # P2-4 (审计 §6.3): 导出张量后把条目增量字节补账进 _local_size_bytes。
+    # P2-4 (audit §6.3): after exporting tensors, credit the entry's byte delta into _local_size_bytes.
     #
-    # 张量并入 entry.total_size_bytes (经 _recompute_entry_size), 但 _local_size_bytes
-    # (LRU 预算跟踪器) 未同步 → store_local/evict 按旧小值减账, 实际占用超 max_local_cache_mb
-    # 无淘汰。此函数按 (新-旧) 差额补账; 条目不在本地缓存 (导出前已 pop) 则不调账。
+    # Tensors were folded into entry.total_size_bytes (via _recompute_entry_size), but _local_size_bytes
+    # (the LRU budget tracker) was not synced → store_local/evict subtracted against the stale smaller value,
+    # real usage exceeded max_local_cache_mb with no eviction. This function credits the (new-old) delta;
+    # if the entry is not in the local cache (already popped before export), no adjustment is made.
     #
     def _sync_local_size_delta(self, entry: KVCacheEntry, old_total: int) -> None:
         delta = entry.total_size_bytes - old_total
@@ -777,10 +801,10 @@ class KVSharingManager:
                 f"_local_size_bytes={self._local_size_bytes}B"
             )
 
-    # 序列化 KV 缓存条目供跨节点传输。
+    # Serialize a KV cache entry for cross-node transfer.
     #
-    # GAP-7 (#33): 张量负载随分片传输 — base64 编码 (Caveman 压缩后) 进 JSON。
-    # 无 tensor 的分片 (纯元数据) 不写 tensor 键, 向后兼容旧对端。
+    # GAP-7 (#33): tensor payloads travel with their shards — base64 encoded (after Caveman compression) into JSON.
+    # Shards without a tensor (metadata-only) omit the tensor key, backward compatible with legacy peers.
     #
     def _serialize_entry(self, entry: KVCacheEntry) -> dict:
         shards_out = []
@@ -808,7 +832,8 @@ class KVSharingManager:
         shards = []
         for s in data.get("shards", []):
             filtered = {k: v for k, v in s.items() if k in ALLOWED_SHARD_KEYS}
-            # GAP-7 (#33): 张量负载解码 — base64 → bytes。压缩标记 is_compressed 已在元数据。
+            # GAP-7 (#33): tensor payload decode — base64 → bytes. The compression flag is_compressed is already in
+            # metadata.
             tensor_b64 = s.get(TENSOR_KEY)
             if tensor_b64:
                 try:
@@ -830,7 +855,7 @@ class KVSharingManager:
         )
 
 
-# KV 缓存预热调度器 — 自动预热高频 prompt。
+# KV cache warmup scheduler — automatically warms high-frequency prompts.
 class KVCacheWarmScheduler:
     def __init__(self, manager: KVSharingManager):
         self.manager = manager
@@ -838,7 +863,7 @@ class KVCacheWarmScheduler:
         self._max_hot_prompts = 1000
         self._running = False
 
-    # 记录 prompt 使用频率。
+    # Record prompt usage frequency.
     def record_prompt(self, prompt: str) -> None:
         key = prompt[:100]
         self._hot_prompts[key] = self._hot_prompts.get(key, 0) + 1
@@ -846,7 +871,7 @@ class KVCacheWarmScheduler:
             sorted_items = sorted(self._hot_prompts.items(), key=lambda x: x[1])
             self._hot_prompts = dict(sorted_items[len(sorted_items) // 2 :])
 
-    # 获取高频 prompt 列表。
+    # Get the high-frequency prompt list.
     def get_hot_prompts(self, threshold: int = 3, max_count: int = 10) -> list[str]:
         sorted_prompts = sorted(
             self._hot_prompts.items(),
@@ -854,7 +879,7 @@ class KVCacheWarmScheduler:
         )
         return [p for p, c in sorted_prompts if c >= threshold][:max_count]
 
-    # 启动预热调度。
+    # Start the warmup scheduler.
     async def start(self, interval: int = 300, nodes: list[str] | None = None) -> None:
         self._running = True
         while self._running:

@@ -1,8 +1,8 @@
-# issue #52 原语 — cluster_key HKDF 派生 + MAC 助手单元测试。
+# issue #52 primitive — cluster_key HKDF derivation + MAC helper unit tests.
 #
-# 覆盖: 3 派生密钥 32 字节 / 域分离互异 / 确定性 / 不同 token 异 /
-# mac hex / verify 接受-拒篡改-拒空 / canonical 排序无空白中文不转义。
-# 纯内存无 server 无 IO。
+# Covers: 3 derived keys of 32 bytes / domain separation distinctness / determinism / differs per token /
+# mac hex / verify accept-reject tampered-reject empty / canonical sorting, no whitespace, no unicode escaping.
+# Pure in-memory, no server, no IO.
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ class TestMacPayload:
         mac = mac_payload(key, canonical_json({"a": 1}))
         assert isinstance(mac, str)
         assert len(mac) == 64, "SHA256 hex = 64 字符"
-        int(mac, 16)  # 合法 hex
+        int(mac, 16)  # Valid hex
 
     def test_verify_accepts_valid(self):
         key = derive_confirm_relay_key("tok")
@@ -69,7 +69,7 @@ class TestMacPayload:
         assert verify_mac(key, b"{}", None) is False
 
     def test_verify_accepts_bytes_mac(self):
-        # FMP/protobuf 路径可能传 bytes mac — 统一规整不抛 TypeError。
+        # FMP/protobuf paths may pass a bytes mac — normalize without raising TypeError.
         key = derive_audit_chain_key("tok")
         canon = canonical_json({"x": 1})
         mac = mac_payload(key, canon).encode("ascii")

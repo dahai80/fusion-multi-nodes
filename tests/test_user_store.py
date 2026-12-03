@@ -1,7 +1,7 @@
-# UserStore 单元测试 — 多租户用户令牌存储 (GAP-8 Phase F1)。
+# UserStore unit tests — multi-tenant user token store (GAP-8 Phase F1).
 #
-# 验: scrypt 哈希、令牌签发/校验/吊销/轮换、文件持久化 0600、原子写、
-# 非法 user_id 拒绝、空库回退、bootstrap_admin。
+# Verifies: scrypt hashing, token issue/validate/revoke/rotate, file persistence 0600, atomic writes,
+# invalid user_id rejection, empty-store fallback, bootstrap_admin.
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ class TestUserStoreCreate:
         raw = json.loads(p.read_text())
         assert "alice" in raw
         assert raw["alice"]["role"] == "user"
-        # 密钥只存哈希, 不存明文
+        # secret stored as hash only, never plaintext
         assert "pw" not in p.read_text()
 
     def test_create_duplicate_raises(self, tmp_path, monkeypatch):
@@ -137,7 +137,7 @@ class TestUserStorePersistence:
         store = UserStore()
         store.create_user("alice", UserRole.USER)
         tok = store.issue_token("alice")
-        # 模拟重启 — 新实例同文件
+        # simulate restart — new instance, same file
         store2 = UserStore()
         assert len(store2.list_users()) == 1
         assert store2.validate(tok) is not None
@@ -148,9 +148,9 @@ class TestUserStorePersistence:
         monkeypatch.setenv("FUSION_USERS_FILE", str(p))
         store = UserStore()
         store.create_user("alice", UserRole.USER)
-        # 无 .tmp 残留
+        # no leftover .tmp
         assert not (tmp_path / "users.json.tmp").exists()
-        # JSON 合法
+        # valid JSON
         json.loads(p.read_text())
 
     def test_corrupt_file_degrades_to_empty(self, tmp_path, monkeypatch):
@@ -164,7 +164,7 @@ class TestUserStorePersistence:
 
 class TestLoadUserStore:
     def test_returns_none_when_no_file(self, tmp_path, monkeypatch):
-        # 无 env 无默认文件 → None (单租户零配置)
+        # no env and no default file → None (single-tenant zero config)
         monkeypatch.delenv("FUSION_USERS_FILE", raising=False)
         monkeypatch.setenv("HOME", str(tmp_path))
         assert load_user_store() is None
@@ -173,11 +173,11 @@ class TestLoadUserStore:
         monkeypatch.setenv("FUSION_USERS_FILE", str(tmp_path / "users.json"))
         loaded = load_user_store()
         assert loaded is not None
-        # env 指向的文件不存在 → 空库
+        # env points to nonexistent file → empty store
         assert loaded.is_empty() is True
 
     def test_returns_store_when_default_file_exists(self, tmp_path, monkeypatch):
-        # 无 env 但默认路径存在 → 加载
+        # no env but default path exists → loads
         monkeypatch.delenv("FUSION_USERS_FILE", raising=False)
         monkeypatch.setenv("HOME", str(tmp_path))
         default = tmp_path / ".fusion" / "multi-node" / "users.json"

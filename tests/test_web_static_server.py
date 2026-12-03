@@ -1,6 +1,6 @@
-# #95: web/serve_dist.py 静态服务语义回归。
+# #95: web/serve_dist.py static serving semantic regression.
 #
-# 静态文件 + /api 反代 token 注入 + 502 上游不可达。stdlib Stub server 模拟 master。
+# Static files + /api reverse-proxy token injection + 502 on upstream down. stdlib stub server mimics master.
 
 import http.server
 import importlib.util
@@ -54,7 +54,7 @@ def stub_master(monkeypatch):
 
 @pytest.fixture()
 def web_server(monkeypatch, tmp_path):
-    # CI 不跑 bun build — 用 fixture dist, 不依赖真实 web/dist 产物。
+    # CI does not run bun build — uses a fixture dist, no dependency on the real web/dist artifact.
     dist = tmp_path / "dist"
     (dist / "assets").mkdir(parents=True)
     (dist / "index.html").write_text("<html><body>mn</body></html>")

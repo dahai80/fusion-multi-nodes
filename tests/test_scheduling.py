@@ -1,9 +1,9 @@
-# P1-H 多租户限流/配额/优先级调度测试 — 优先级队列 + 租户配额。
+# P1-H multi-tenant rate-limit/quota/priority scheduling tests — priority queue + tenant quotas.
 #
-# 验收: 租户超配额入队 (非拒绝); 高优先级任务先得空闲节点;
-# 任务完成/节点上线排空队列; 取消移除队列任务。
+# Acceptance: over-quota tenants queue (not rejected); high-priority tasks get idle nodes first;
+# task completion / node online drains the queue; cancel removes queued tasks.
 #
-# 免真模型 — 用 FakeBackend + 真实 dispatch HTTP (PortRoutingTransport)。
+# No real model — FakeBackend + real dispatch HTTP (PortRoutingTransport).
 
 from __future__ import annotations
 
@@ -89,7 +89,8 @@ class _HoldResp:
 
 
 class _HoldClient:
-    # 派发 HTTP 挂起 (长 sleep 不返) — 保持任务 RUNNING, 避免后台派发失败 finalize 清空计数。
+    # dispatch HTTP hangs (long sleep, no return) — keeps the task RUNNING, prevents a failed background dispatch from
+    # finalizing and clearing counts.
     is_closed = False
 
     async def post(self, url, json=None, headers=None, timeout=None):
@@ -100,17 +101,17 @@ class _HoldClient:
         pass
 
 
-# 租户配额 — 超额入队, 非拒绝。
+# tenant quota — over-quota queues, does not reject.
 class TestTenantQuota:
     @pytest.mark.asyncio
     async def test_over_quota_enqueues(self):
         master = ClusterMaster()
         master._dispatch_token = TEST_TOKEN
-        master.configure_scheduling(2)  # 每租户 2 并发
+        master.configure_scheduling(2)  # 2 concurrent per tenant
         await master.register_node(_node("n1", 21500))
 
-        # 同租户提交 4 个 — 前 2 个派发, 后 2 个入队 (无 backend mock 派发会失败,
-        # 但 assign_task 标 RUNNING 后返回 True, 配额按 RUNNING 计)。
+        # submit 4 from the same tenant — first 2 dispatch, last 2 queue (without a backend mock dispatch would fail,
+        # but assign_task returns True after marking RUNNING; quota counts RUNNING).
         tasks = [_make_task(f"q-{i}", user="tenant-A") for i in range(4)]
         results = []
         for t in tasks:
@@ -141,44 +142,50 @@ class TestTenantQuota:
 
     @pytest.mark.asyncio
     async def test_quota_zero_unlimited(self, monkeypatch):
-        # SSRF 守卫拦 127.0.0.1 — 测试作用域放行 (与 dispatch E2E 测试一致), 否则后台派发
-        # 累 3 fault ban 节点 → select_nodes 返空 → 全入队 (非配额语义验证目标)。
+        # SSRF guard blocks 127.0.0.1 — allowed within test scope (consistent with the dispatch E2E tests); otherwise
+        # background dispatch
+        # accumulates 3 faults and bans the node → select_nodes returns empty → everything queues (not the target of
+        # quota-semantics verification).
         from fusion_multi_node.master import cluster_master as _cm_mod
         from fusion_multi_node.utils import auth as _auth_mod
 
         monkeypatch.setattr(_cm_mod, "is_safe_peer_host", lambda host: True)
-        # build_safe_url 内部调 auth.is_safe_peer_host (本模块绑定), 须同放行否则 raise ValueError。
+        # build_safe_url internally calls auth.is_safe_peer_host (bound in this module); it must allow the same hosts
+        # or it raises ValueError.
         monkeypatch.setattr(_auth_mod, "is_safe_peer_host", lambda host: True)
         master = ClusterMaster()
         master._dispatch_token = TEST_TOKEN
-        master.configure_scheduling(0)  # 配额不限 (节点容量仍限)
+        master.configure_scheduling(0)  # unlimited quota (node capacity still applies)
         await master.register_node(_node("n1", 21502))  # max_tasks=4
-        # 派发 HTTP 挂起 (不返) — 保持任务 RUNNING, 避免后台派发失败 finalize 清空计数
-        # (assign_task 返 True 后后台 _dispatch_task 并发跑, 无 mock 会失败回填 FAILED →
-        # running_count 随调度时序波动; 挂起 client 锁定 RUNNING 计数稳定)。
+        # dispatch HTTP hangs (no return) — keeps the task RUNNING, prevents a failed background dispatch from
+        # finalizing and clearing counts
+        # (after assign_task returns True, background _dispatch_task runs concurrently; without a mock it fails and
+        # writes FAILED →
+        # running_count fluctuates with scheduling timing; the hanging client locks RUNNING counts stable).
         master._dispatch_http = _HoldClient()
 
         tasks = [_make_task(f"u-{i}", user="tenant-Z") for i in range(10)]
         for t in tasks:
             await master.assign_task(t)
 
-        # 配额不限 → 不因配额入队; 节点 max_tasks=4 → 4 RUNNING, 6 因满载入队。
+        # unlimited quota → no queueing by quota; node max_tasks=4 → 4 RUNNING, 6 queued due to saturation.
         assert master._running_count_for_user("tenant-Z") == 4, "配额不限, 节点容量限 4 并发"
         assert len(master._pending_queue) == 6, "超节点容量的 6 个入队"
 
 
-# #74 per-tenant 配额覆盖全局 — set_tenant_quota 后该租户用独立上限, 其余租户用全局。
+# #74 per-tenant quota overrides global — after set_tenant_quota the tenant uses its own limit, others use the global
+# one.
 class TestPerTenantQuota:
     @pytest.mark.asyncio
     async def test_per_tenant_overrides_global(self):
         master = ClusterMaster()
         master._dispatch_token = TEST_TOKEN
-        master.configure_scheduling(2)  # 全局 2
+        master.configure_scheduling(2)  # global 2
         await master.register_node(_node("n1", 21510))
-        # tenant-VIP 独立配额 1 (低于全局)
+        # tenant-VIP own quota 1 (below global)
         await master.set_tenant_quota("tenant-VIP", 1)
         assert master._tenant_limit_for("tenant-VIP") == 1
-        assert master._tenant_limit_for("tenant-A") == 2  # 其余用全局
+        assert master._tenant_limit_for("tenant-A") == 2  # others use global
 
         t1 = _make_task("vip-1", user="tenant-VIP")
         t2 = _make_task("vip-2", user="tenant-VIP")
@@ -196,9 +203,9 @@ class TestPerTenantQuota:
         master._dispatch_token = TEST_TOKEN
         master.configure_scheduling(1)
         await master.register_node(_node("n1", 21511))
-        await master.set_tenant_quota("tenant-VIP", 3)  # VIP 独立 3
+        await master.set_tenant_quota("tenant-VIP", 3)  # VIP own quota 3
 
-        # tenant-A 用全局 1
+        # tenant-A uses global 1
         a1 = _make_task("a-1", user="tenant-A")
         a2 = _make_task("a-2", user="tenant-A")
         await master.assign_task(a1)
@@ -213,25 +220,25 @@ class TestPerTenantQuota:
         master.configure_scheduling(2)
         await master.set_tenant_quota("tenant-VIP", 1)
         assert master._tenant_limit_for("tenant-VIP") == 1
-        await master.set_tenant_quota("tenant-VIP", 0)  # 0=不限, 清覆盖
-        assert master._tenant_limit_for("tenant-VIP") == 2  # 退回全局
+        await master.set_tenant_quota("tenant-VIP", 0)  # 0=unlimited, clears the override
+        assert master._tenant_limit_for("tenant-VIP") == 2  # falls back to global
 
 
-# 优先级队列 — 高优先级先得空闲节点。
+# priority queue — higher priority gets idle nodes first.
 class TestPriorityQueue:
     @pytest.mark.asyncio
     async def test_high_priority_dispatched_first(self):
         master = ClusterMaster()
         master._dispatch_token = TEST_TOKEN
-        master.configure_scheduling(1)  # 单并发, 制造排队
+        master.configure_scheduling(1)  # single concurrency, forces queueing
         await master.register_node(_node("n1", 21503))
 
-        # 低优先派发占满唯一并发槽 (priority=1)。
+        # a low-priority task fills the only concurrency slot (priority=1).
         low = _make_task("low-1", user="t", priority=1)
         await master.assign_task(low)
         assert master._running_count_for_user("t") == 1
 
-        # 三个排队: low(1), high(3), mid(2)。入队顺序故意乱序。
+        # three queued: low(1), high(3), mid(2). Deliberately enqueued out of order.
         low2 = _make_task("low-2", user="t", priority=1)
         high = _make_task("high-1", user="t", priority=3)
         mid = _make_task("mid-1", user="t", priority=2)
@@ -239,11 +246,11 @@ class TestPriorityQueue:
         await master.assign_task(high)
         await master.assign_task(mid)
 
-        # 队列按 priority 降序: high(3) > mid(2) > low2(1)
+        # queue sorted by priority descending: high(3) > mid(2) > low2(1)
         prios = [t.priority for t in master._pending_queue]
         assert prios == [3, 2, 1], f"队列应为降序 [3,2,1], 实际 {prios}"
 
-        # 完成占槽任务 → 排空, 队首 (high) 应变 RUNNING。
+        # complete the slot-holding task → drain; queue head (high) should become RUNNING.
         await master.complete_task(low.task_id)
         assert high.status == TaskStatus.RUNNING, f"高优先级应先派发, 实际 {high.status}"
 
@@ -253,12 +260,12 @@ class TestPriorityQueue:
         master._dispatch_token = TEST_TOKEN
         master.configure_scheduling(0)
 
-        # 无节点 → 入队。
+        # no nodes → queued.
         t = _make_task("reg-1", user="t", priority=1)
         await master.assign_task(t)
         assert t.task_id in {x.task_id for x in master._pending_queue}
 
-        # 注册节点 → 排空, 任务变 RUNNING。
+        # register a node → drain, task becomes RUNNING.
         await master.register_node(_node("n1", 21504))
         assert t.status == TaskStatus.RUNNING, f"节点上线应排空派发, 实际 {t.status}"
         assert len(master._pending_queue) == 0
@@ -294,6 +301,6 @@ class TestPriorityQueue:
         await master.assign_task(nxt)
         assert nxt.task_id in {x.task_id for x in master._pending_queue}
 
-        # 取消占槽任务 → 释放并发槽 → 排空, nxt 变 RUNNING。
+        # cancel the slot-holding task → frees the concurrency slot → drain, nxt becomes RUNNING.
         await master.cancel_task(holder.task_id)
         assert nxt.status == TaskStatus.RUNNING, f"取消后队列应排空, 实际 {nxt.status}"

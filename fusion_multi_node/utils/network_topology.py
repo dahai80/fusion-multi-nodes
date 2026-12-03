@@ -1,9 +1,9 @@
-# Network Topology — Thunderbolt RDMA 网络拓扑检测与链路优化。
+# Network Topology — Thunderbolt RDMA network topology detection and link optimization.
 #
-# 自动检测 Mac 之间的网络连接类型：
+# Automatically detects the network connection types between Macs:
 # - Thunderbolt 5 (40Gbps+) / Thunderbolt 4 (20Gbps) / Thunderbolt 3 (10Gbps)
 # - Ethernet 10GbE / 1GbE / 100Mbps
-# - 优先使用高速链路传输张量数据
+# - Prefers high-speed links for tensor data transfer
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from enum import Enum
 logger = logging.getLogger(__name__)
 
 
-# 网络链路类型。
+# Network link types.
 class LinkType(Enum):
     THUNDERBOLT_5 = "thunderbolt_5"  # 40Gbps+
     THUNDERBOLT_4 = "thunderbolt_4"  # 20Gbps
@@ -27,10 +27,10 @@ class LinkType(Enum):
     ETHERNET_100M = "ethernet_100m"  # 100Mbps
     WIFI_6E = "wifi_6e"  # WiFi 6E
     WIFI_6 = "wifi_6"  # WiFi 6
-    UNKNOWN = "unknown"  # 未知
+    UNKNOWN = "unknown"  # unknown
 
 
-# 链路信息。
+# Link info.
 @dataclass
 class LinkInfo:
     type: LinkType
@@ -42,7 +42,7 @@ class LinkInfo:
     priority: int = 0
 
 
-# 网络路径 — 两节点之间的最优链路。
+# Network path — the best link between two nodes.
 @dataclass
 class NetworkPath:
     source: str
@@ -53,24 +53,24 @@ class NetworkPath:
     avg_latency_ms: float = 0.0
 
 
-# 网络拓扑检测器 — 发现节点间链路并选择最优路径。
+# Network topology detector — discovers inter-node links and picks the best path.
 class NetworkTopologyDetector:
     def __init__(self):
         self._interfaces: dict[str, LinkInfo] = {}
         self._paths: dict[tuple[str, str], NetworkPath] = {}
         self._detected = False
 
-    # 检测本机所有网络接口。
+    # Detect all local network interfaces.
     async def detect(self) -> dict[str, LinkInfo]:
         self._interfaces.clear()
 
-        # 检测 Thunderbolt 桥接接口
+        # Detect Thunderbolt bridge interfaces
         await self._detect_thunderbolt()
-        # 检测以太网接口
+        # Detect Ethernet interfaces
         await self._detect_ethernet()
-        # 检测 WiFi 接口
+        # Detect WiFi interfaces
         await self._detect_wifi()
-        # 回环
+        # Loopback
         self._detect_loopback()
 
         self._detected = True
@@ -80,10 +80,10 @@ class NetworkTopologyDetector:
 
         return self._interfaces
 
-    # 检测 Thunderbolt 网桥接口。
+    # Detect Thunderbolt bridge interfaces.
     async def _detect_thunderbolt(self) -> None:
         try:
-            # P1-10: subprocess 同步阻塞 (至 10s) — to_thread 移出 event loop (审计 §4.5)。
+            # P1-10: subprocess sync blocking (up to 10s) — moved off the event loop via to_thread (audit §4.5).
             result = await asyncio.to_thread(
                 subprocess.run,
                 ["system_profiler", "SPThunderboltDataType"],
@@ -93,12 +93,12 @@ class NetworkTopologyDetector:
             )
             output = result.stdout
 
-            # 解析 Thunderbolt 信息
+            # Parse Thunderbolt info
             has_thunderbolt = "Thunderbolt" in output
             if not has_thunderbolt:
                 return
 
-            # 检测 Thunderbolt 网桥接口
+            # Detect Thunderbolt bridge interfaces
             iface_result = await asyncio.to_thread(
                 subprocess.run,
                 ["ifconfig", "-l"],
@@ -126,7 +126,7 @@ class NetworkTopologyDetector:
         except Exception as e:
             logger.debug(f"Thunderbolt 检测失败: {e}")
 
-    # 检测以太网接口。
+    # Detect Ethernet interfaces.
     async def _detect_ethernet(self) -> None:
         try:
             result = await asyncio.to_thread(
@@ -140,7 +140,7 @@ class NetworkTopologyDetector:
 
             for iface in interfaces:
                 if iface.startswith("en") and iface not in self._interfaces:
-                    # 检查是否为以太网（不是 WiFi）
+                    # Check whether it is Ethernet (not WiFi)
                     iface_type = await self._get_interface_type(iface)
                     if iface_type in ("Ethernet", "USB Ethernet"):
                         speed = await self._measure_interface_speed(iface)
@@ -159,10 +159,10 @@ class NetworkTopologyDetector:
         except Exception as e:
             logger.debug(f"以太网检测失败: {e}")
 
-    # 检测 WiFi 接口。
+    # Detect WiFi interfaces.
     async def _detect_wifi(self) -> None:
         try:
-            # P1-10: subprocess 同步阻塞 (至 3s) — to_thread 移出 event loop (审计 §4.5)。
+            # P1-10: subprocess sync blocking (up to 3s) — moved off the event loop via to_thread (audit §4.5).
             result = await asyncio.to_thread(
                 subprocess.run,
                 [
@@ -193,10 +193,10 @@ class NetworkTopologyDetector:
         except Exception as e:
             logger.debug(f"WiFi 检测失败: {e}")
 
-    # 回环接口。
+    # Loopback interface.
     def _detect_loopback(self) -> None:
         self._interfaces["lo0"] = LinkInfo(
-            type=LinkType.THUNDERBOLT_5,  # 视为最高速
+            type=LinkType.THUNDERBOLT_5,  # treated as the fastest
             bandwidth_mbps=40000,
             latency_ms=0.01,
             interface="lo0",
@@ -205,10 +205,10 @@ class NetworkTopologyDetector:
             priority=0,
         )
 
-    # 获取接口类型。
+    # Get the interface type.
     async def _get_interface_type(self, iface: str) -> str:
         try:
-            # P1-10: subprocess 同步阻塞 (至 5s) — to_thread 移出 event loop (审计 §4.5)。
+            # P1-10: subprocess sync blocking (up to 5s) — moved off the event loop via to_thread (audit §4.5).
             result = await asyncio.to_thread(
                 subprocess.run,
                 ["system_profiler", "SPNetworkDataType"],
@@ -216,7 +216,7 @@ class NetworkTopologyDetector:
                 text=True,
                 timeout=5,
             )
-            # 简单解析
+            # Simple parsing
             if "Thunderbolt" in result.stdout:
                 return "Thunderbolt"
             if "USB 10/100/1000 LAN" in result.stdout or "Ethernet" in result.stdout:
@@ -248,7 +248,7 @@ class NetworkTopologyDetector:
             return LinkType.WIFI_6
         return LinkType.UNKNOWN
 
-    # 获取链路优先级（越低越优先）。
+    # Get link priority (lower is higher priority).
     def _get_priority(self, link_type: LinkType) -> int:
         priorities = {
             LinkType.THUNDERBOLT_5: 0,
@@ -263,10 +263,10 @@ class NetworkTopologyDetector:
         }
         return priorities.get(link_type, 10)
 
-    # 测量接口速度（Mbps）。
+    # Measure interface speed (Mbps).
     async def _measure_interface_speed(self, iface: str) -> float:
         try:
-            # P1-10: subprocess 同步阻塞 (至 2s) — to_thread 移出 event loop (审计 §4.5)。
+            # P1-10: subprocess sync blocking (up to 2s) — moved off the event loop via to_thread (audit §4.5).
             result = await asyncio.to_thread(
                 subprocess.run,
                 ["ifconfig", iface],
@@ -277,7 +277,7 @@ class NetworkTopologyDetector:
             for line in result.stdout.split("\n"):
                 if "media:" in line:
                     if "baseT" in line:
-                        # 提取速率，如 "media: autoselect (1000baseT <full-duplex>)"
+                        # Extract the rate, e.g. "media: autoselect (1000baseT <full-duplex>)"
                         import re
 
                         m = re.search(r"(\d+)baseT", line)
@@ -287,16 +287,16 @@ class NetworkTopologyDetector:
                         return 40000.0
         except Exception:
             pass
-        return 1000.0  # 默认 1Gbps
+        return 1000.0  # default 1Gbps
 
-    # 测量接口延迟（ms）。
+    # Measure interface latency (ms).
     async def _measure_latency(self, iface: str) -> float:
-        # 回环延迟极低
+        # Loopback latency is extremely low
         if iface == "lo0":
             return 0.01
-        return 0.1  # 局域网默认 0.1ms
+        return 0.1  # LAN default 0.1ms
 
-    # 测量到对端节点的延迟。
+    # Measure latency to a peer node.
     async def measure_peer_latency(self, peer_ip: str, count: int = 3) -> float:
         latencies = []
         for _ in range(count):
@@ -313,39 +313,39 @@ class NetworkTopologyDetector:
                 pass
 
         if not latencies:
-            return 10.0  # 默认 10ms
+            return 10.0  # default 10ms
         return sum(latencies) / len(latencies)
 
-    # 获取最优链路。
+    # Get the best link.
     def get_best_link(self) -> LinkInfo | None:
         active = [lnk for lnk in self._interfaces.values() if lnk.is_active]
         if not active:
             return None
         return min(active, key=lambda lnk: lnk.priority)
 
-    # 获取主接口名称。
+    # Get the primary interface name.
     def get_primary_interface(self) -> str:
         best = self.get_best_link()
         return best.interface if best else "lo0"
 
-    # 获取主链路类型。
+    # Get the primary link type.
     def get_link_type(self) -> LinkType:
         best = self.get_best_link()
         return best.type if best else LinkType.UNKNOWN
 
-    # 获取主链路速度（Mbps）。
+    # Get the primary link speed (Mbps).
     def get_link_speed(self) -> float:
         best = self.get_best_link()
         return best.bandwidth_mbps if best else 1000.0
 
-    # 检查是否有 Thunderbolt 高速链路。
+    # Check whether a high-speed Thunderbolt link is available.
     def is_thunderbolt_available(self) -> bool:
         return any(
             lnk.type in (LinkType.THUNDERBOLT_5, LinkType.THUNDERBOLT_4, LinkType.THUNDERBOLT_3)
             for lnk in self._interfaces.values()
         )
 
-    # 根据链路类型推荐压缩策略。
+    # Recommend a compression policy based on the link type.
     def get_recommended_compression(self) -> str:
         link_type = self.get_link_type()
         if link_type in (LinkType.THUNDERBOLT_5, LinkType.THUNDERBOLT_4):

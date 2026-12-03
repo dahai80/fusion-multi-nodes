@@ -1,8 +1,8 @@
-# LoadMetrics + LoadRouter — 结构化负载采集与感知路由。
+# LoadMetrics + LoadRouter - structured load collection and load-aware routing.
 #
-# P0 核心调度模块：
-# - LoadMetrics: 五维负载指标 (uma_used_ratio, cpu_percent, metal_util, task_queue_len, net_rtt_ms)
-# - LoadRouter: 结构化负载感知路由，替代 NodeInfo.score 简单评分
+# P0 core scheduling modules:
+# - LoadMetrics: five-dimension load metrics (uma_used_ratio, cpu_percent, metal_util, task_queue_len, net_rtt_ms)
+# - LoadRouter: structured load-aware routing, replacing the simple NodeInfo.score formula
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
-# 节点负载五维指标。
+# Five-dimension node load metrics.
 @dataclass
 class LoadMetrics:
     uma_used_ratio: float = 0.0
@@ -69,7 +69,7 @@ class RoutingStrategy(Enum):
     LOW_LATENCY = "low_latency"
 
 
-# 路由权重配置。
+# Routing weight configuration.
 @dataclass
 class RoutingWeights:
     uma_weight: float = 0.3
@@ -109,7 +109,7 @@ STRATEGY_WEIGHTS: dict[RoutingStrategy, RoutingWeights] = {
 }
 
 
-# 路由决策结果。
+# Routing decision result.
 @dataclass
 class RoutingResult:
     node_id: str
@@ -119,10 +119,10 @@ class RoutingResult:
     breakdown: dict[str, float] = field(default_factory=dict)
 
 
-# 结构化负载感知路由器。
+# Structured load-aware router.
 #
-# 基于 LoadMetrics 五维指标计算节点评分，替代 NodeInfo.score 简单公式。
-# 支持多种路由策略（均衡/VRAM优先/本地优先/低延迟）。
+# Computes node scores from LoadMetrics five-dimension metrics, replacing the simple NodeInfo.score formula.
+# Supports multiple routing strategies (balanced/VRAM-first/locality-first/low-latency).
 #
 class LoadRouter:
     def __init__(
@@ -136,10 +136,12 @@ class LoadRouter:
         self.queue_capacity = queue_capacity
         self._metrics: dict[str, LoadMetrics] = {}
         self._weights = STRATEGY_WEIGHTS.get(strategy, RoutingWeights())
-        # H5: 无锁设计。LoadRouter 仅被 ClusterMaster (asyncio 单事件循环) 调用,
-        # 无 to_thread/executor 跨线程入口; 所有读写临界区均纯同步无 await,
-        # 单线程协作调度不会在 sync 段中段切换 → 字典读改写天然原子。
-        # select_best/select_n 已对 _metrics 做 dict() 快照后离线计算 (拷出后离线计算)。
+        # H5: lock-free design. LoadRouter is only called by ClusterMaster (single asyncio event loop),
+        # with no to_thread/executor cross-thread entry; all read/write critical sections are pure sync without await,
+        # and single-threaded cooperative scheduling never switches mid sync section ->
+        # dict read-modify-write is naturally atomic.
+        # select_best/select_n already snapshot _metrics via dict()
+        # and compute offline (copy out, then compute offline).
         logger.info(f"LoadRouter 初始化: 策略={strategy.value}, 权重校验={self._weights.validate()}")
 
     def set_strategy(self, strategy: RoutingStrategy) -> None:
@@ -159,7 +161,7 @@ class LoadRouter:
     def get_metrics(self, node_id: str) -> LoadMetrics | None:
         return self._metrics.get(node_id)
 
-    # 计算节点综合评分 (0~1, 越高越优先)。
+    # Compute the node's composite score (0~1, higher is better).
     def compute_score(self, metrics: LoadMetrics, weights: RoutingWeights | None = None) -> float:
         w = weights or self._weights
 
@@ -178,7 +180,7 @@ class LoadRouter:
         )
         return max(0.0, min(1.0, score))
 
-    # 返回各维度评分明细。
+    # Return per-dimension score breakdown.
     def score_breakdown(self, metrics: LoadMetrics, weights: RoutingWeights | None = None) -> dict[str, float]:
         w = weights or self._weights
         uma_score = max(0.0, 1.0 - metrics.uma_used_ratio)
@@ -195,9 +197,9 @@ class LoadRouter:
             "total": self.compute_score(metrics, w),
         }
 
-    # 从候选节点中选择最优节点。
+    # Select the best node from candidates.
     #
-    # #63: task_tier=="heavy" 时 heavy 角色节点 +0.15 软亲和 (镜像 preferred +0.10)。
+    # Issue #63: with task_tier=="heavy", heavy-role nodes get +0.15 soft affinity (mirrors preferred +0.10).
     #
     def select_best(
         self,
@@ -228,7 +230,7 @@ class LoadRouter:
 
             score = self.compute_score(m, current_weights)
             preferred_bonus = 0.1 if nid == preferred_node_id else 0.0
-            # #63: heavy 任务亲和 heavy 角色节点 (软加分, 非硬过滤)
+            # Issue #63: heavy tasks prefer heavy-role nodes (soft bonus, not a hard filter)
             tier_bonus = 0.15 if (task_tier == "heavy" and node_roles and node_roles.get(nid) == "heavy") else 0.0
             final_score = min(1.0, score + preferred_bonus + tier_bonus)
             breakdown = self.score_breakdown(m, current_weights)
@@ -259,9 +261,9 @@ class LoadRouter:
         )
         return best
 
-    # 选择 top-N 个最优节点。
+    # Select top-N best nodes.
     #
-    # #63: task_tier=="heavy" 时 heavy 角色节点 +0.15 软亲和。
+    # Issue #63: with task_tier=="heavy", heavy-role nodes get +0.15 soft affinity.
     #
     def select_n(
         self,
@@ -311,7 +313,7 @@ class LoadRouter:
         candidates.sort(key=lambda r: r.score, reverse=True)
         return candidates[:count]
 
-    # 获取集群负载摘要。
+    # Get cluster load summary.
     def get_cluster_load_summary(self) -> dict[str, Any]:
         if not self._metrics:
             return {"node_count": 0, "avg_score": 0.0}

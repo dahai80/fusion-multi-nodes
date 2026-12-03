@@ -1,10 +1,10 @@
-# F4 (#32): /api/v1 集群控制契约单测 — typed response_model 覆盖 9 操作。
+# F4 (#32): /api/v1 cluster-control contract unit tests — typed response_model covering 9 operations.
 #
-# 校验:
-# - 响应 schema 与 V1* Pydantic 模型对齐 (字段存在/类型)。
-# - 9 操作 (list_nodes/register/remove/submit/migrate/degrade/progress/
-# cluster_stats/observability_suggestions) 全覆盖。
-# - v1 与旧 /api/* 同源行为一致 (注册/列表)。
+# Verifies:
+# - response schema aligns with the V1* Pydantic models (field presence/types).
+# - 9 operations (list_nodes/register/remove/submit/migrate/degrade/progress/
+# cluster_stats/observability_suggestions) fully covered.
+# - v1 and legacy /api/* behave identically (register/list).
 
 from __future__ import annotations
 
@@ -89,7 +89,7 @@ _TASK_FIELDS = {
 }
 
 
-# 操作 1-3: list_nodes / register / remove。
+# Operations 1-3: list_nodes / register / remove.
 class TestV1ContractNodes:
     @pytest.mark.asyncio
     async def test_list_nodes_schema(self, client):
@@ -138,7 +138,7 @@ class TestV1ContractNodes:
         assert resp.json()["status"] == "ok"
 
 
-# 操作 4-7: submit / migrate / degrade / progress。
+# Operations 4-7: submit / migrate / degrade / progress.
 class TestV1ContractTasks:
     @pytest.mark.asyncio
     async def test_submit_task_schema(self, client):
@@ -155,8 +155,8 @@ class TestV1ContractTasks:
 
     @pytest.mark.asyncio
     async def test_submit_task_queued_202(self, client):
-        # 无节点 → assign_task False → 503; 配额满/优先级 → PENDING queued → 202。
-        # 这里仅校验 200 路径 queued 字段存在 (类型化契约)。
+        # no nodes → assign_task False → 503; quota full/priority → PENDING queued → 202.
+        # here we only verify the 200 path exposes the queued field (typed contract).
         await client.post("/api/v1/nodes/register", json=_register_payload("nt2"), headers=AUTH_HEADERS)
         resp = await client.post(
             "/api/v1/tasks/submit",
@@ -168,7 +168,7 @@ class TestV1ContractTasks:
 
     @pytest.mark.asyncio
     async def test_submit_no_nodes_queued_202(self, client):
-        # 无节点 → assign_task 入优先级队列 (queued) → 202 (非 503, 调度器正常排队)。
+        # no nodes → assign_task enters the priority queue (queued) → 202 (not 503; the scheduler queues normally).
         resp = await client.post(
             "/api/v1/tasks/submit",
             json={"name": "t3", "mode": "data", "model_name": "m", "prompt": "hi"},
@@ -224,7 +224,8 @@ class TestV1ContractTasks:
 
     @pytest.mark.asyncio
     async def test_degrade_schema(self, client):
-        # 降级须模型在 MODEL_DEGRADATION_CHAIN (70b→32b→...→1b), 否则无更小模型 → 400。
+        # degradation requires the model to be in MODEL_DEGRADATION_CHAIN (70b→32b→...→1b); otherwise no smaller model
+        # → 400.
         await client.post("/api/v1/nodes/register", json=_register_payload("nd1"), headers=AUTH_HEADERS)
         submit = await client.post(
             "/api/v1/tasks/submit",
@@ -237,7 +238,7 @@ class TestV1ContractTasks:
         assert resp.json()["status"] == "ok"
 
 
-# 操作 8-9: cluster_stats / observability_suggestions。
+# Operations 8-9: cluster_stats / observability_suggestions.
 class TestV1ContractStatsAndOps:
     @pytest.mark.asyncio
     async def test_cluster_stats_schema(self, client):

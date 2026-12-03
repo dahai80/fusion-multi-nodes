@@ -1,10 +1,10 @@
-# FMP TCP 长连接管理。
+# FMP TCP persistent connection management.
 #
-# 节点间维持 TCP 长连接:
-# - 自动重连（3s 内完成）
-# - 心跳保活
-# - 连接池管理
-# - 与 CircuitBreaker 集成
+# Persistent TCP connections between nodes:
+# - Auto reconnect (within 3s)
+# - Heartbeat keepalive
+# - Connection pool management
+# - CircuitBreaker integration
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ HEARTBEAT_PAYLOAD = {"type": "heartbeat", "ts": 0}
 _tls_manager: Any | None = None
 
 
-# 全局共享 TLSCertManager 实例，避免每次连接重建。
+# Globally shared TLSCertManager instance to avoid rebuilding per connection.
 def _get_shared_tls_manager():
     global _tls_manager
     if _tls_manager is None:
@@ -42,7 +42,7 @@ def _get_shared_tls_manager():
     return _tls_manager
 
 
-# 连接信息。
+# Connection info.
 @dataclass
 class ConnectionInfo:
     node_id: str
@@ -59,7 +59,7 @@ class ConnectionInfo:
         return time.time() - self.connected_at
 
 
-# 单条 FMP TCP 连接。
+# A single FMP TCP connection.
 class FMPConnection:
     def __init__(
         self,
@@ -89,7 +89,7 @@ class FMPConnection:
     def is_connected(self) -> bool:
         return self.info.is_alive and self._writer is not None and not self._writer.is_closing()
 
-    # 建立 TCP 连接（use_tls=True 时启用 TLS）。
+    # Establish TCP connection (TLS enabled when use_tls=True).
     async def connect(self) -> bool:
         try:
             ssl_ctx = None
@@ -119,7 +119,7 @@ class FMPConnection:
             logger.error(f"FMP 连接失败: {self.info.host}:{self.info.port} - {e}")
             return False
 
-    # 带重试的连接。
+    # Connect with retries.
     async def connect_with_retry(self, max_retries: int = 5) -> bool:
         for i in range(max_retries):
             if await self.connect():
@@ -128,7 +128,7 @@ class FMPConnection:
             await asyncio.sleep(self._reconnect_interval)
         return False
 
-    # 断开连接。
+    # Disconnect.
     async def disconnect(self) -> None:
         await self.stop_heartbeat()
         self._running = False
@@ -150,7 +150,7 @@ class FMPConnection:
         self._writer = None
         logger.info(f"FMP 连接断开: {self.info.host}:{self.info.port}")
 
-    # 发送 FMP 消息。
+    # Send an FMP message.
     async def send(self, msg: FMPMessage) -> bool:
         if not self.is_connected:
             logger.warning(f"FMP 发送失败: 连接未建立 ({self.info.node_id})")
@@ -176,7 +176,7 @@ class FMPConnection:
                 self.info.is_alive = False
                 return False
 
-    # 读取循环。
+    # Read loop.
     async def _read_loop(self) -> None:
         while self._running and self._reader:
             try:
@@ -223,7 +223,7 @@ class FMPConnection:
                 return
             self._reconnect_task = asyncio.create_task(self._auto_reconnect())
 
-    # 自动重连。
+    # Auto reconnect.
     async def _auto_reconnect(self) -> None:
         while self._running:
             logger.info(f"FMP 自动重连: {self.info.host}:{self.info.port}")
@@ -231,14 +231,14 @@ class FMPConnection:
                 return
             await asyncio.sleep(self._reconnect_interval)
 
-    # M2-03 启动心跳发送。
+    # M2-03 Start heartbeat sending.
     def start_heartbeat(self, interval: float = 0.0) -> None:
         self._heartbeat_interval = interval or self._heartbeat_interval
         self.stop_heartbeat()
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         logger.debug(f"FMP 心跳启动: {self.info.node_id} interval={self._heartbeat_interval}s")
 
-    # 停止心跳发送。
+    # Stop heartbeat sending.
     async def stop_heartbeat(self) -> None:
         if self._heartbeat_task and not self._heartbeat_task.done():
             self._heartbeat_task.cancel()
@@ -248,7 +248,7 @@ class FMPConnection:
                 pass
         self._heartbeat_task = None
 
-    # M2-03 心跳循环。
+    # M2-03 Heartbeat loop.
     async def _heartbeat_loop(self) -> None:
         while self._running and self.is_connected:
             try:
@@ -269,7 +269,7 @@ class FMPConnection:
             await asyncio.sleep(self._heartbeat_interval)
 
 
-# FMP 连接池管理器。
+# FMP connection pool manager.
 class FMPConnectionManager:
     def __init__(
         self,
@@ -283,7 +283,7 @@ class FMPConnectionManager:
         self._connections: dict[str, FMPConnection] = {}
         self._lock = asyncio.Lock()
 
-    # 添加并连接到远程节点。
+    # Add and connect to a remote node.
     async def add_connection(self, node_id: str, host: str, port: int) -> FMPConnection:
         async with self._lock:
             if node_id in self._connections:
@@ -303,7 +303,7 @@ class FMPConnectionManager:
         await conn.connect_with_retry()
         return conn
 
-    # 移除连接。
+    # Remove connection.
     async def remove_connection(self, node_id: str) -> None:
         async with self._lock:
             conn = self._connections.pop(node_id, None)
@@ -317,7 +317,7 @@ class FMPConnectionManager:
         async with self._lock:
             return self._connections.get(node_id)
 
-    # 向指定节点发送消息。
+    # Send a message to the specified node.
     async def send_to(self, node_id: str, msg: FMPMessage) -> bool:
         async with self._lock:
             conn = self._connections.get(node_id)
@@ -326,7 +326,7 @@ class FMPConnectionManager:
             return False
         return await conn.send(msg)
 
-    # 广播消息到所有连接。
+    # Broadcast a message to all connections.
     async def broadcast(self, msg: FMPMessage) -> dict[str, bool]:
         async with self._lock:
             targets = {nid: conn for nid, conn in self._connections.items() if conn.is_connected}
@@ -335,7 +335,7 @@ class FMPConnectionManager:
             results[node_id] = await conn.send(msg)
         return results
 
-    # 关闭所有连接。
+    # Close all connections.
     async def close_all(self) -> None:
         async with self._lock:
             conns = list(self._connections.values())
@@ -359,9 +359,9 @@ class FMPConnectionManager:
         }
 
 
-# M2-05 统一 FMP 接口 — 封装连接管理、消息构建、加密、心跳。
+# M2-05 Unified FMP interface — wraps connection management, message building, encryption, heartbeat.
 #
-# 对外提供简洁 API，隐藏三层协议细节。
+# Exposes a concise API that hides three-layer protocol details.
 #
 class FMPInterface:
     def __init__(

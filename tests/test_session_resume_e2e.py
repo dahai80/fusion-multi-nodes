@@ -1,12 +1,12 @@
-# #84 E2E — agent-studio 跨节点会话 resume 的集群侧链路 (验收场景)。
+# #84 E2E — cluster-side chain for agent-studio cross-node session resume (acceptance scenario).
 #
-# 真实链: MasterServer 真 FastAPI (session-store 路由 + sandbox 委派头) →
-# ClusterMaster 真调度 → PortRoutingTransport → 两 AgentServer 真 FastAPI (FakeBackend
-# 离线推理, 会话存储为纯数据不依赖模型)。覆盖 issue #84 验收:
-# - 会话在"节点 A"侧 checkpoint 到集群存储 → "节点 B"侧水化 (transcript 一致);
-# - `sandbox: multi-node:<node>` 委派 (X-Fusion-Target-Node) 只在指定节点执行;
-# - 执行状态按 run_id 可查 (X-Fusion-Run-Id → /api/v1/runs/{run_id});
-# - B 侧回写后 A 侧可读到更新 (双向共享存储)。
+# Real chain: MasterServer real FastAPI (session-store routes + sandbox delegation headers) →
+# ClusterMaster real scheduling → PortRoutingTransport → two AgentServer real FastAPI instances (FakeBackend
+# offline inference, session store is pure data, no model dependency). Covers issue #84 acceptance:
+# - session checkpointed on "node A" into cluster storage → hydrated on "node B" (identical transcript);
+# - `sandbox: multi-node:<node>` delegation (X-Fusion-Target-Node) executes only on the designated node;
+# - execution state queryable by run_id (X-Fusion-Run-Id → /api/v1/runs/{run_id});
+# - after B writes back, A reads the update (bidirectional shared storage).
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ class FakeBackend(InferenceBackend):
         return True
 
 
-# 按 URL 端口路由到对应 agent ASGI app (复用数据并行 E2E 约定)。
+# route to the matching agent ASGI app by URL port (reuses the data-parallelism E2E convention).
 class PortRoutingTransport(AsyncBaseTransport):
     def __init__(self, port_to_app: dict[int, object]):
         self._port_to_app = port_to_app
@@ -161,7 +161,7 @@ class TestSessionResumeE2E:
             assert (await _register_node(c, "agent-a", AGENT_PORT_A)).status_code == 200
             assert (await _register_node(c, "agent-b", AGENT_PORT_B)).status_code == 200
 
-            # 1. "节点 A" 侧 (laptop-a) checkpoint 会话 transcript 到集群存储
+            # 1. "node A" side (laptop-a) checkpoints the session transcript into cluster storage
             session_a = {
                 "id": "sess-e2e",
                 "title": "cross-node resume",
@@ -174,12 +174,12 @@ class TestSessionResumeE2E:
             put = await c.put("/api/v1/session-store/sess-e2e", json=session_a, headers=AUTH_HEADERS)
             assert put.status_code == 200
 
-            # 2. "节点 B" 侧水化 — transcript 与 A 侧一致
+            # 2. "node B" side hydrates — transcript identical to A
             hydrated = await c.get("/api/v1/session-store/sess-e2e", headers=AUTH_HEADERS)
             assert hydrated.status_code == 200
             assert hydrated.json()["session"]["messages"] == session_a["messages"]
 
-            # 3. sandbox 委派: 指定 agent-b 执行 (X-Fusion-Target-Node) + run-id 登记
+            # 3. sandbox delegation: designate agent-b to execute (X-Fusion-Target-Node) + run-id registration
             submit = await c.post(
                 "/api/tasks/submit",
                 json={
@@ -199,7 +199,7 @@ class TestSessionResumeE2E:
             task_id = submit.json()["task_id"]
             assert submit.json()["assigned_nodes"] == ["agent-b"]
 
-            # 4. 任务只在 agent-b 执行 (硬绑定, 不落 agent-a)
+            # 4. task executes only on agent-b (hard pin, never lands on agent-a)
             await _drain(master)
             task = master.tasks[task_id]
             assert task.status == TaskStatus.COMPLETED
@@ -207,13 +207,13 @@ class TestSessionResumeE2E:
             assert cluster["backend_b"].call_count == 1
             assert cluster["backend_a"].call_count == 0
 
-            # 5. run 状态按 run_id 可查 (attach/resume 链路)
+            # 5. run state queryable by run_id (attach/resume chain)
             run = await c.get("/api/v1/runs/run-e2e-1", headers=AUTH_HEADERS)
             assert run.status_code == 200
             assert run.json()["task"]["task_id"] == task_id
             assert run.json()["task"]["status"] == "completed"
 
-            # 6. B 侧执行后回写增量消息, A 侧可读 (双向共享)
+            # 6. B writes back incremental messages after execution, readable by A (bidirectional sharing)
             session_b = dict(hydrated.json()["session"])
             session_b["messages"].append({"role": "assistant", "content": "reply-1"})
             put_b = await c.put("/api/v1/session-store/sess-e2e", json=session_b, headers=AUTH_HEADERS)
@@ -221,7 +221,7 @@ class TestSessionResumeE2E:
             reread = await c.get("/api/v1/session-store/sess-e2e", headers=AUTH_HEADERS)
             assert len(reread.json()["session"]["messages"]) == 3
 
-    # pinned 节点下线 → 提交 409, 绝不静默回落到其它节点 (sandbox 语义)。
+    # pinned node offline → submit 409, never silently falls back to another node (sandbox semantics).
     async def test_delegation_to_unavailable_node_fails_visibly(self, cluster):
         master_app = cluster["master_server"].app
         transport = ASGITransport(app=master_app)

@@ -1,6 +1,6 @@
-# 容器集群运维小工具 — 审批/查询/重置节点。压测前用。
+# Container cluster ops helper — approve/query/unban nodes. Run before stress tests.
 #
-# 用法:
+# Usage:
 # python scripts/cluster_ops.py approve-all --master 127.0.0.1:11452 --token <T>
 # python scripts/cluster_ops.py status --master 127.0.0.1:11452 --token <T>
 # python scripts/cluster_ops.py unban-all --master 127.0.0.1:11452 --token <T>

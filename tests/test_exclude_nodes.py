@@ -1,7 +1,7 @@
-# #70 回归: exclude_nodes 透传到 select_nodes — 提交端点级验证。
+# #70 regression: exclude_nodes passed through to select_nodes — endpoint-level verification.
 #
-# exclude_nodes 端到端已实现 (TaskSubmitRequest.exclude_nodes -> ClusterTask -> select_nodes 过滤)。
-# 本测试钉住提交端点契约: 排除的节点不出现在 assigned_nodes。
+# exclude_nodes end-to-end is implemented (TaskSubmitRequest.exclude_nodes -> ClusterTask -> select_nodes filtering).
+# This test pins the submit endpoint contract: excluded nodes never appear in assigned_nodes.
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -86,7 +86,7 @@ class TestExcludeNodesSubmit:
             },
             headers=AUTH_HEADERS,
         )
-        # 所有节点排除 → 无可用节点 → 入队 202 (P1-H) 或 503 (队列满)。
+        # All nodes excluded -> no available node -> queued 202 (P1-H) or 503 (queue full).
         assert resp.status_code in (202, 503), resp.text
         if resp.status_code == 202:
             data = resp.json()

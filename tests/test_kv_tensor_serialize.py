@@ -1,10 +1,10 @@
-# GAP-7 (#33) S1 单元测试 — KVShard 张量字段 + 序列化 round-trip + 传输后端。
+# GAP-7 (#33) S1 unit tests — KVShard tensor field + serialization round-trip + transport backends.
 #
-# 覆盖:
-# - KVShard.tensor 字段 round-trip (serialize → deserialize 字节完整)
-# - 无张量分片向后兼容 (旧元数据 bundle 无 tensor 键 → tensor=None)
-# - SyntheticKVTransport 确定性 (同种子同张量) + import no-op 返 True
-# - get_kv_transport 工厂 env 选后端
+# Covers:
+# - KVShard.tensor field round-trip (serialize -> deserialize, bytes intact)
+# - Backward compat for tensor-less shards (legacy metadata bundle without a tensor key -> tensor=None)
+# - SyntheticKVTransport determinism (same seed, same tensor) + import no-op returns True
+# - get_kv_transport factory selects the backend via env
 
 from __future__ import annotations
 
@@ -52,9 +52,9 @@ def _make_entry_with_tensor(tensor: bytes | None) -> KVCacheEntry:
 
 class TestKVShardTensorSerialize:
     def test_tensor_round_trip(self):
-        # 张量字节经 serialize (base64) → deserialize 回原始 bytes, 完整保留。
+        # Tensor bytes go through serialize (base64) -> deserialize back to the original bytes, fully preserved.
         mgr = KVSharingManager(cluster_token="tok", transport=SyntheticKVTransport())
-        original = b"\x00\x01\x02\xff" * 128  # 512B 含高位字节
+        original = b"\x00\x01\x02\xff" * 128  # 512B including high bytes
         entry = _make_entry_with_tensor(original)
         serialized = mgr._serialize_entry(entry)
         restored = mgr._deserialize_entry(serialized)
@@ -62,7 +62,7 @@ class TestKVShardTensorSerialize:
         assert restored.shards[0].is_compressed is True
 
     def test_no_tensor_backward_compat(self):
-        # 旧 bundle 无 tensor 键 → deserialize 得 tensor=None (向后兼容)。
+        # Legacy bundle without a tensor key -> deserialize yields tensor=None (backward compatible).
         mgr = KVSharingManager(cluster_token="tok", transport=SyntheticKVTransport())
         old_bundle = {
             "cache_id": "c-old",
@@ -89,7 +89,7 @@ class TestKVShardTensorSerialize:
         assert restored.shards[0].tensor is None
 
     def test_serialize_without_tensor_omits_key(self):
-        # 无张量分片 serialize 不写 tensor 键 (避免旧对端读未知键)。
+        # Tensor-less shards do not write the tensor key on serialize (avoids legacy peers reading an unknown key).
         mgr = KVSharingManager(cluster_token="tok", transport=SyntheticKVTransport())
         entry = _make_entry_with_tensor(None)
         serialized = mgr._serialize_entry(entry)
@@ -98,7 +98,7 @@ class TestKVShardTensorSerialize:
 
 class TestSyntheticKVTransport:
     def test_export_deterministic(self):
-        # 同 cache_id+model+node 恒产生同字节。
+        # Same cache_id+model+node always produces the same bytes.
         t = SyntheticKVTransport(tensor_size=512)
 
         async def _run():
@@ -111,7 +111,7 @@ class TestSyntheticKVTransport:
         assert len(a) == 512
 
     def test_export_different_seed_differs(self):
-        # 不同 node_id → 不同种子 → 不同张量。
+        # Different node_id -> different seed -> different tensor.
         t = SyntheticKVTransport(tensor_size=256)
 
         async def _run():
@@ -148,7 +148,7 @@ class TestGetKVTransport:
 
 class TestExportImportBundle:
     def test_export_bundle_attaches_tensor(self):
-        # export_bundle: 无张量分片经后端产出张量并并入 bundle。
+        # export_bundle: tensor-less shards get tensors produced by the backend and merged into the bundle.
         mgr = KVSharingManager(
             cluster_token="tok",
             transport=SyntheticKVTransport(tensor_size=256),
@@ -164,7 +164,7 @@ class TestExportImportBundle:
         assert bundle["shards"][0]["tensor_compress"] == "caveman"
 
     def test_import_bundle_stores_with_tensor(self):
-        # import_bundle: bundle 含张量 → 反序列化 → store_local → 查回张量完整。
+        # import_bundle: bundle contains tensors -> deserialize -> store_local -> lookup returns them intact.
         mgr_src = KVSharingManager(
             cluster_token="tok",
             transport=SyntheticKVTransport(tensor_size=256),
@@ -188,19 +188,20 @@ class TestExportImportBundle:
         assert restored.shards[0].tensor is not None
         assert len(restored.shards[0].tensor) == 256
 
-    # P2-4 (审计 §6.3): export_bundle 张量并入后 _local_size_bytes 同步补账 —
-    # 旧实现仅改 entry.total_size_bytes 不调账 → LRU gate 按旧小值减账, 实际占用超 max_local_cache_mb。
+    # P2-4 (audit §6.3): after export_bundle merges tensors, _local_size_bytes must be reconciled in sync —
+    # the old implementation only updated entry.total_size_bytes without reconciling -> the LRU gate debited by the old
+    # smaller value while real usage exceeded max_local_cache_mb.
     def test_p2_4_export_bundle_syncs_local_size_bytes(self):
         import time
 
-        # 用 total_size_bytes = shard size_bytes 和 (512), 导出张量 512B 并入后 → 1024。
+        # With total_size_bytes = sum of shard size_bytes (512), after exporting a 512B tensor -> 1024.
         entry = KVCacheEntry(
             cache_id="c-p2",
             model_name="llama-1b",
             prompt_hash="h-p2",
             prompt_prefix="Hi",
             total_tokens=32,
-            total_size_bytes=512,  # = shard size_bytes 和
+            total_size_bytes=512,  # = sum of shard size_bytes
             created_at=time.time(),
             ttl_seconds=3600.0,
             shards=[
@@ -227,12 +228,12 @@ class TestExportImportBundle:
             return await mgr.export_bundle("c-p2", "llama-1b")
 
         asyncio.run(_run())
-        # 张量 512B 并入: shard.size_bytes 512→1024, total_size_bytes 512→1024,
-        # _local_size_bytes 须同步到 1024 (旧实现停在 512 = 漏账 512)。
+        # Merging a 512B tensor: shard.size_bytes 512->1024, total_size_bytes 512->1024,
+        # _local_size_bytes must sync to 1024 (the old implementation stayed at 512 = 512 missing).
         assert mgr._local_size_bytes == 1024, f"P2-4 漏账: _local_size_bytes={mgr._local_size_bytes} 期望 1024"
         assert entry.total_size_bytes == 1024
 
-    # P2-4: export_stream 流式导出同样补账 _local_size_bytes (与 export_bundle 一致)。
+    # P2-4: export_stream streaming export reconciles _local_size_bytes the same way (consistent with export_bundle).
     def test_p2_4_export_stream_syncs_local_size_bytes(self):
         import time
 
@@ -272,21 +273,23 @@ class TestExportImportBundle:
             return chunks
 
         asyncio.run(_run())
-        # 256B 张量并入: shard.size_bytes 512→768, total_size_bytes 512→768,
-        # _local_size_bytes 须同步到 768 (旧实现停在 512 = 漏账 256)。
+        # Merging a 256B tensor: shard.size_bytes 512->768, total_size_bytes 512->768,
+        # _local_size_bytes must sync to 768 (the old implementation stayed at 512 = 256 missing).
         assert mgr._local_size_bytes == 768, f"P2-4 流式漏账: _local_size_bytes={mgr._local_size_bytes} 期望 768"
 
-    # P2-4: 重复 cache_id store_local 先回退旧条目字节, 不累积重复计数。
+    # P2-4: storing the same cache_id again first rolls back the old entry's bytes, avoiding duplicate accumulation.
     def test_p2_4_store_local_dedup_no_double_count(self):
         mgr = KVSharingManager(cluster_token="tok", max_local_cache_mb=4096.0)
         mgr.store_local(_make_entry_with_tensor(None))  # total_size_bytes=1024
         assert mgr._local_size_bytes == 1024
-        # 同 cache_id 再存 (如 import_bundle 重复导入) — 旧 1024 回退 + 新 1024 加, 净 1024。
+        # Storing the same cache_id again (e.g. a duplicate import_bundle) — old 1024 rolled back + new 1024 added, net
+        # 1024.
         mgr.store_local(_make_entry_with_tensor(None))
         assert mgr._local_size_bytes == 1024, f"重复存储累积重复计数: {mgr._local_size_bytes}"
 
 
-# P1-20 (审计 §6.5): MLXKVTransport.import_tensor 区分降级 (404→True) vs 真失败 (其他→False)。
+# P1-20 (audit §6.5): MLXKVTransport.import_tensor distinguishes degradation (404->True) from real failure
+# (others->False).
 class TestMLXKVTransportP1:
     def _make_mlx(self, resp_status, body=None, exc=None):
         t = MLXKVTransport(base_url="http://localhost:11432")
@@ -322,7 +325,7 @@ class TestMLXKVTransportP1:
         return t
 
     def test_import_404_degrades_true(self):
-        # 404 = 上游未落地, 降级 store_local 兜底 → True (不阻塞传输)。
+        # 404 = upstream not yet implemented; degrade to the store_local fallback -> True (transfer not blocked).
         t = self._make_mlx(404)
 
         async def _run():
@@ -331,7 +334,7 @@ class TestMLXKVTransportP1:
         assert asyncio.run(_run()) is True, "404 降级应返 True"
 
     def test_import_5xx_returns_false(self):
-        # P1-20: 5xx = 真装载失败, 不再 mask return True → False。
+        # P1-20: 5xx = real import failure; no longer masked by return True -> False.
         t = self._make_mlx(503)
 
         async def _run():
@@ -340,7 +343,7 @@ class TestMLXKVTransportP1:
         assert asyncio.run(_run()) is False, "5xx 真失败应返 False (不掩盖)"
 
     def test_import_conn_error_returns_false(self):
-        # P1-20: 连接拒 = 真装载失败, 不降级兜底 → False。
+        # P1-20: connection refused = real import failure; no fallback degradation -> False.
         import httpx
 
         t = self._make_mlx(None, exc=httpx.ConnectError("connection refused"))
@@ -351,7 +354,7 @@ class TestMLXKVTransportP1:
         assert asyncio.run(_run()) is False, "连接异常真失败应返 False"
 
     def test_import_timeout_returns_false(self):
-        # P1-20: 超时 = 真装载失败 → False。
+        # P1-20: timeout = real import failure -> False.
         import httpx
 
         t = self._make_mlx(None, exc=httpx.TimeoutException("timed out"))

@@ -1,22 +1,23 @@
-# 集群 mTLS — 私有 CA + 节点叶证书, 集群内 HTTP 双向认证。
+# Cluster mTLS — private CA + node leaf certs, mutual TLS auth for in-cluster HTTP.
 #
-# env 开关 (默认关, 不破坏现有 http + ASGITransport 测试):
-# FUSION_MTLS_ENABLED=1            开启 mTLS (server 要求客户端证书, client 带证书)
-# FUSION_MTLS_CA_CERT=<path>       集群 CA 证书 PEM (节点共享同一 CA)
-# FUSION_MTLS_NODE_CERT=<path>     本节点叶证书 PEM
-# FUSION_MTLS_NODE_KEY=<path>      本节点叶私钥 PEM
-# FUSION_MTLS_NODE_ID=<id>         本节点 id (写入证书 CN)
-# FUSION_MTLS_NODE_ROLE=<role>     本节点角色 master|worker (写入证书 O)
+# Env switches (default off, so existing http + ASGITransport tests keep working):
+# FUSION_MTLS_ENABLED=1            enable mTLS (server requires client certs, client presents a cert)
+# FUSION_MTLS_CA_CERT=<path>       cluster CA cert PEM (all nodes share the same CA)
+# FUSION_MTLS_NODE_CERT=<path>     this node's leaf cert PEM
+# FUSION_MTLS_NODE_KEY=<path>      this node's leaf private key PEM
+# FUSION_MTLS_NODE_ID=<id>         this node's id (written into the cert CN)
+# FUSION_MTLS_NODE_ROLE=<role>     this node's role master|worker (written into the cert O)
 #
-# 设计:
-# - 私有 CA 自签 (provision_cluster 一次性生成 ca.crt/ca.key)。
-# - 每节点叶证书由 CA 签发, CN=node_id, O=role。
-# - server ssl_context: 加载本节点叶证书, verify_mode=CERT_REQUIRED, 信任 CA →
-# 无证书客户端 TLS 握手失败 (uvicorn 层拒绝, 到不了 ASGI)。
-# - client ssl_context: 加载本节点叶证书, 校验对端证书链到 CA。
-# - 角色绑定: uvicorn 不把对端证书暴露进 ASGI scope (仅 client host:port),
-# 故运行时角色校验经 X-Node-Id header + PermissionManager 注册角色, 非证书 O 直读。
-# 传输层仍只放行 CA 签名节点 (非集群节点连不上)。
+# Design:
+# - Private CA self-signed (provision_cluster generates ca.crt/ca.key once).
+# - Each node's leaf cert is issued by the CA, CN=node_id, O=role.
+# - server ssl_context: loads this node's leaf cert, verify_mode=CERT_REQUIRED, trusts the CA →
+# TLS handshake fails for clients without a cert (rejected at the uvicorn layer, never reaches ASGI).
+# - client ssl_context: loads this node's leaf cert, validates the peer chain up to the CA.
+# - Role binding: uvicorn does not expose the peer cert in the ASGI scope (only client host:port),
+# so runtime role validation goes through the X-Node-Id header + PermissionManager registered roles, not a direct cert
+# O read.
+# The transport layer still only admits CA-signed nodes (non-cluster nodes cannot connect).
 
 from __future__ import annotations
 
@@ -31,31 +32,35 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 _DEFAULT_DIR = Path.home() / ".fusion" / "multi-node" / "tls"
-# v0.14.0 item 4: 不再 import 时一次性缓存 — lazy 读 env, 供 configure_from_config 运行时翻默认。
-# 旧 _ENABLED import-time 缓存导致 config 段 enabled=True 不生效 (silent security gap, Rule 12)。
+# v0.14.0 item 4: no more import-time one-shot cache — read env lazily so configure_from_config can flip the default at
+# runtime.
+# The old import-time _ENABLED cache made config enabled=True a no-op (silent security gap, Rule 12).
 _TRUTHY = ("1", "true", "yes")
 
 
-# mTLS 是否开启 — lazy 读 env FUSION_MTLS_ENABLED (config 桥经 configure_from_config 写 env)。
+# Whether mTLS is enabled — reads env FUSION_MTLS_ENABLED lazily (the config bridge writes env via
+# configure_from_config).
 def is_enabled() -> bool:
     return os.environ.get("FUSION_MTLS_ENABLED", "").lower() in _TRUTHY
 
 
-# v0.14.0 item 4: config 段 → env 桥。CLI/服务器启动时 (config 加载后, uvicorn 前) 调。
+# v0.14.0 item 4: config section → env bridge. Called at CLI/server startup (after config load, before uvicorn).
 #
-# 把 security.mtls 配置段写回 env (env 优先: 已设的非空 env 不覆盖, 兼容旧 env-only 部署)。
-# 写入后 is_enabled() 即时反映 (lazy, 无 import-time 缓存问题)。fail-closed 不变: enabled=True
-# 但证书路径不全 → server_ssl_kwargs/client_kwargs raise (不回退明文)。
+# Writes the security.mtls config section back to env (env wins: already-set non-empty env is not
+# overwritten, keeping legacy env-only deployments intact).
+# After writing, is_enabled() reflects it immediately (lazy, no import-time cache issue). fail-closed unchanged:
+# enabled=True
+# but incomplete cert paths → server_ssl_kwargs/client_kwargs raise (no plaintext fallback).
 #
 def configure_from_config(cfg: Any) -> None:
     mtls = cfg.get_mtls_config() if hasattr(cfg, "get_mtls_config") else {}
     if not mtls:
         return
     if mtls.get("enabled"):
-        # 仅当 env 未设时写 (env 优先, 不覆盖显式 env 部署)。
+        # Write only when env is unset (env wins, never overrides explicit env deployments).
         if not os.environ.get("FUSION_MTLS_ENABLED"):
             os.environ["FUSION_MTLS_ENABLED"] = "1"
-    # 证书路径: config 非空且 env 未设时写回 (env 优先)。
+    # Cert paths: write back when config is non-empty and env is unset (env wins).
     for cfg_key, env_name in (
         ("ca_cert", "FUSION_MTLS_CA_CERT"),
         ("node_cert", "FUSION_MTLS_NODE_CERT"),
@@ -74,10 +79,11 @@ def _env_path(name: str) -> str | None:
     return v if v else None
 
 
-# mTLS 开启时三证书路径是否齐全 (CA + 本节点 cert + key)。
+# Whether all three cert paths are present when mTLS is enabled (CA + this node's cert + key).
 #
-# GAP-2 修复 (复审计 2026-08-26): 旧实现证书不全时静默回退明文 (fail-open),
-# 默认部署零节点身份校验。现改 fail-closed — 开启但证书不全直接 raise, 不回退明文。
+# GAP-2 fix (re-audit 2026-08-26): the old implementation silently fell back to plaintext when certs were
+# incomplete (fail-open), leaving default deployments with zero node identity verification. Now fail-closed —
+# enabled but incomplete certs raise immediately, no plaintext fallback.
 #
 def certs_available() -> bool:
     if not is_enabled():
@@ -88,7 +94,7 @@ def certs_available() -> bool:
     return bool(ca and cert and key)
 
 
-# mTLS 开启时取证书路径, 不全则 raise (fail-closed, 不回退明文)。
+# Returns cert paths when mTLS is enabled; raises if incomplete (fail-closed, no plaintext fallback).
 def _require_certs() -> tuple[str, str, str]:
     ca = _env_path("FUSION_MTLS_CA_CERT")
     cert = _env_path("FUSION_MTLS_NODE_CERT")
@@ -134,18 +140,20 @@ def client_ssl_context() -> ssl.SSLContext | None:
     ctx.set_ciphers("ECDHE+AESGCM:ECDHE+CHACHA20")
     ctx.load_cert_chain(cert, key)
     ctx.load_verify_locations(ca)
-    # P2-1 (审计 §3.4): 叶证书现带 SAN (provision_node 传 ip 后 DNSName+IPAddress),
-    # 故开 hostname 校验 — 防 MITM 改连非集群节点 (旧 check_hostname=False 放弃对端身份校验)。
+    # P2-1 (audit §3.4): leaf certs now carry SANs (provision_node adds DNSName+IPAddress when ip is given),
+    # so hostname verification is enabled — prevents MITM redirecting to non-cluster nodes (the old
+    # check_hostname=False gave up peer identity verification).
     ctx.check_hostname = True
     ctx.verify_mode = ssl.CERT_REQUIRED
     logger.info(f"mTLS client 上下文就绪: 带本节点证书, 校验对端 CA={ca} (hostname 校验开)")
     return ctx
 
 
-# httpx.AsyncClient mTLS 参数 — 关时返回空 dict (调用方 **展开, 不改默认行为)。
+# httpx.AsyncClient mTLS kwargs — empty dict when off (callers **unpack it, default behavior unchanged).
 #
-# httpx verify 接受 ssl.SSLContext: 既校验对端证书链, 又用本 ctx 内 loaded cert_chain
-# 作客户端证书。故 verify=ctx 一参数同时满足双向认证。开启但证书不全 → raise (fail-closed)。
+# httpx verify accepts an ssl.SSLContext: it both validates the peer chain and uses the ctx's loaded
+# cert_chain as the client certificate. So a single verify=ctx argument covers mutual auth.
+# Enabled but incomplete certs → raise (fail-closed).
 #
 def client_kwargs() -> dict:
     ctx = client_ssl_context()
@@ -154,11 +162,11 @@ def client_kwargs() -> dict:
     return {"verify": ctx}
 
 
-# uvicorn.Config mTLS 参数 — 关时返回空 dict。
+# uvicorn.Config mTLS kwargs — empty dict when off.
 #
-# uvicorn.Config 不接受 ssl_context 对象, 取个体化 ssl_* 参数:
-# ssl_certfile/ssl_keyfile (本节点叶证书), ssl_ca_certs (集群 CA),
-# ssl_cert_reqs=CERT_REQUIRED (要求客户端证书)。开启但证书不全 → raise (fail-closed)。
+# uvicorn.Config does not accept an ssl_context object, so pass individual ssl_* params:
+# ssl_certfile/ssl_keyfile (this node's leaf cert), ssl_ca_certs (cluster CA),
+# ssl_cert_reqs=CERT_REQUIRED (require client certs). Enabled but incomplete certs → raise (fail-closed).
 #
 def server_ssl_kwargs() -> dict:
     if not is_enabled():
@@ -173,15 +181,15 @@ def server_ssl_kwargs() -> dict:
     }
 
 
-# 集群内 URL 协议 — mTLS 开时 https, 否则 http。
+# In-cluster URL scheme — https when mTLS is on, otherwise http.
 def scheme() -> str:
     return "https" if is_enabled() else "http"
 
 
-# ── 证书供给 (provision_cluster / provision_node) ──
+# ── Certificate provisioning (provision_cluster / provision_node) ──
 
 
-# 生成集群私有 CA (ca.crt + ca.key)。一次性, 各节点共享 ca.crt。
+# Generates the cluster private CA (ca.crt + ca.key). One-time; all nodes share ca.crt.
 def provision_cluster(ca_dir: str | None = None) -> tuple[str, str]:
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
@@ -229,11 +237,12 @@ def provision_cluster(ca_dir: str | None = None) -> tuple[str, str]:
     return str(ca_crt), str(ca_key)
 
 
-# 用集群 CA 签发节点叶证书 (CN=node_id, O=role)。返回 (cert_path, key_path)。
+# Issues a node leaf cert from the cluster CA (CN=node_id, O=role). Returns (cert_path, key_path).
 #
-# P2-1 (审计 §3.4): ip 非空时叶证书加 SubjectAlternativeName — DNSName(node_id) +
-# IPAddress(ip), 使 client_ssl_context 可开 check_hostname=True (校验对端身份, 防 MITM)。
-# 旧叶证书无 SAN → check_hostname 被迫关 → 对端身份零校验。CA (provision_cluster) 无需 SAN。
+# P2-1 (audit §3.4): when ip is non-empty the leaf cert gets a SubjectAlternativeName — DNSName(node_id) +
+# IPAddress(ip) — so client_ssl_context can enable check_hostname=True (verify peer identity, prevent MITM).
+# Old leaf certs had no SAN → check_hostname had to stay off → zero peer identity verification.
+# The CA (provision_cluster) needs no SAN.
 #
 def provision_node(
     node_id: str,
@@ -266,7 +275,7 @@ def provision_node(
             x509.NameAttribute(NameOID.ORGANIZATION_NAME, role),
         ]
     )
-    # P2-1: SAN 扩展 — DNSName(node_id) + IPAddress(ip) (ip 可解析时), critical=False。
+    # P2-1: SAN extension — DNSName(node_id) + IPAddress(ip) (when ip parses), critical=False.
     san_list = [x509.DNSName(node_id)]
     if ip:
         try:

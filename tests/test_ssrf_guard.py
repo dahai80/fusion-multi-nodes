@@ -1,9 +1,9 @@
-# P0-5 SSRF 校验统一 — register/cancel/KV 出站路径 SSRF 守卫测试 (AR #24 H1/H2/H3)。
+# P0-5 unified SSRF validation — SSRF guard tests for register/cancel/KV outbound paths (AR #24 H1/H2/H3).
 #
-# 验:
-# - register_node 拒云元数据/链路本地主机 (H1), 放行 loopback + 私网。
-# - KV lookup_remote/transfer/warm 跳过云元数据 host, 不发请求 (H3)。
-# - cancel 通知跳过非安全对端 (H2, 经 master_server ASGI 路由验)。
+# Verifies:
+# - register_node rejects cloud-metadata/link-local hosts (H1), allows loopback + private nets.
+# - KV lookup_remote/transfer/warm skip cloud-metadata hosts, no request sent (H3).
+# - cancel notification skips unsafe peers (H2, verified via master_server ASGI routing).
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ def _node(node_id="n1", ip="10.0.0.1", port=11458) -> NodeInfo:
     )
 
 
-# H1: register_node 注册期校验 ip。
+# H1: register_node validates ip at registration time.
 class TestRegisterNodeSSRF:
     @pytest.mark.asyncio
     async def test_register_rejects_metadata_host(self):
@@ -96,7 +96,7 @@ class TestIsSafeOutboundHost:
         [
             ("127.0.0.1", True),
             ("10.0.0.1", True),
-            ("node_1", True),  # 不可解析 node_id 仍合法 (不强制 DNS)
+            ("node_1", True),  # unresolvable node_id is still valid (DNS not enforced)
             ("localhost", True),
             ("169.254.169.254", False),
             ("metadata.google.internal", False),
@@ -111,7 +111,7 @@ class TestIsSafeOutboundHost:
         assert is_safe_outbound_host(host) is expected
 
 
-# H3: KV 跨节点路径出站 SSRF 守卫 — 跳过恶意 host, 不发请求。
+# H3: KV cross-node outbound SSRF guard — skips malicious hosts, no request sent.
 class TestKVOutboundSSRF:
     @pytest.mark.asyncio
     async def test_lookup_remote_skips_metadata_host(self):
@@ -145,12 +145,13 @@ class TestKVOutboundSSRF:
         mock_client.post.assert_not_called()
 
 
-# H2: master_server cancel 路由出站通知跳过非安全对端。
+# H2: master_server cancel route outbound notification skips unsafe peers.
 class TestCancelRouteSSRF:
     @pytest.mark.asyncio
     async def test_cancel_skips_unsafe_node(self):
         master = ClusterMaster()
-        # 直接注入 metadata-IP 节点 (绕过 register — 此处只验路由出站守卫, 不验 H1)
+        # inject a metadata-IP node directly (bypassing register — verifying only the route's outbound guard here, not
+        # H1)
         bad_node = NodeInfo(
             node_id="bad",
             hostname="mac-bad",

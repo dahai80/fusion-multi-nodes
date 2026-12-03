@@ -1,4 +1,5 @@
-# S1 任务级熔断器测试 — 派发失败累计报告故障达阈值自动 ban, select_nodes 跳过 ban 节点。
+# S1 task-level circuit breaker tests — repeated dispatch failures accumulate faults; at threshold auto-ban;
+# select_nodes skips banned nodes.
 
 from __future__ import annotations
 
@@ -41,14 +42,14 @@ def _task(node_id: str = "n1", task_id: str = "t1") -> ClusterTask:
     )
 
 
-# 直接植入 master.tasks 为 RUNNING — _finalize_task 只回填 RUNNING 任务。
+# plant the task into master.tasks as RUNNING directly — _finalize_task only finalizes RUNNING tasks.
 def _plant(master: ClusterMaster, task: ClusterTask) -> ClusterTask:
     task.status = TaskStatus.RUNNING
     master.tasks[task.task_id] = task
     return task
 
 
-# 假 httpx 响应 — 构造非 200 触发派发失败路径。
+# fake httpx response — a non-200 triggers the dispatch-failure path.
 class _Resp:
     def __init__(self, status_code: int, payload: dict):
         self.status_code = status_code
@@ -59,7 +60,7 @@ class _Resp:
         return self._payload
 
 
-# 总是返回 503 的假 AsyncClient — _dispatch_to_node 应报 fault 并 raise。
+# fake AsyncClient always returning 503 — _dispatch_to_node should report a fault and raise.
 class _FailClient:
     is_closed = False
 
@@ -74,10 +75,10 @@ class _OkClient:
         return _Resp(200, {"status": "ok", "result": {"output": "ok"}})
 
 
-# C9: agent 内部错误 — 200+ok, 但 result 含 error 键 (OOM/坏模型)。
+# C9: agent internal error — 200+ok but result carries an error key (OOM / bad model).
 #
-# _dispatch_to_node 不 raise (status ok), _dispatch_data 识别 logic_fail
-# → report_fault("agent_internal_error") + 不可重试 (FAILED 非 PENDING)。
+# _dispatch_to_node does not raise (status ok); _dispatch_data classifies logic_fail
+# → report_fault("agent_internal_error") + non-retryable (FAILED, not PENDING).
 #
 class _ErrClient:
     is_closed = False
@@ -86,7 +87,7 @@ class _ErrClient:
         return _Resp(200, {"status": "ok", "result": {"error": "OOM: 内存不足"}})
 
 
-# S1 gap1: _dispatch_to_node 失败 → report_fault(node_id) 累计。
+# S1 gap1: _dispatch_to_node failure → report_fault(node_id) accumulates.
 class TestDispatchFaultReports:
     @pytest.mark.asyncio
     async def test_dispatch_failure_reports_fault(self):
@@ -98,10 +99,10 @@ class TestDispatchFaultReports:
 
         await master._dispatch_task(task)
 
-        # C8: 瞬时传输失败 (503) 可重试 → 入重试队列 PENDING (非直接 FAILED)
+        # C8: transient transport failure (503) is retryable → enters the retry queue as PENDING (not directly FAILED)
         assert task.status == TaskStatus.PENDING
         assert task in master._pending_retry, "瞬时派发失败应入重试队列"
-        # 单次派发失败 = 1 次故障 (未达阈值 3, 仍可注册)
+        # a single dispatch failure = 1 fault (below threshold 3, registration still allowed)
         assert not master.is_node_banned("n1")
         assert master._fault_counts["n1"], "派发失败应累计故障计数"
 
@@ -113,7 +114,7 @@ class TestDispatchFaultReports:
         master._dispatch_http = _FailClient()
         threshold = master._FAULT_THRESHOLD
 
-        # 连续派发 threshold 次, 每次失败报告一次故障
+        # dispatch threshold times consecutively, reporting one fault per failure
         for i in range(threshold):
             t = _plant(master, _task("n1", task_id=f"t{i}"))
             await master._dispatch_task(t)
@@ -133,7 +134,7 @@ class TestDispatchFaultReports:
         assert not master._fault_counts.get("n1"), "成功派发不应累计故障"
 
 
-# P0-2: agent 去重拦截 — 200+ok, result 含 dedup_blocked=True (master 重派同 task_id)。
+# P0-2: agent dedup interception — 200+ok, result carries dedup_blocked=True (master redispatches the same task_id).
 class _DedupClient:
     is_closed = False
 
@@ -141,7 +142,7 @@ class _DedupClient:
         return _Resp(200, {"status": "ok", "result": {"dedup_blocked": True, "error": "重复派发, 任务已在运行"}})
 
 
-# P0-2: agent 沙箱拒绝 — 200+ok, result 含 sandbox_blocked=True (任务携带禁路径)。
+# P0-2: agent sandbox rejection — 200+ok, result carries sandbox_blocked=True (task carries a forbidden path).
 class _SandboxClient:
     is_closed = False
 
@@ -149,11 +150,12 @@ class _SandboxClient:
         return _Resp(200, {"status": "ok", "result": {"sandbox_blocked": True, "error": "路径访问被拒: /etc"}})
 
 
-# P0-2: dedup_blocked/sandbox_blocked 误归 logic_fail + report_fault 修复。
+# P0-2: fix for dedup_blocked/sandbox_blocked being misclassified as logic_fail + report_fault.
 #
-# 修复前: 二者走 'error' in r → logic_fail + report_fault → 健康节点累计 3 fault/60s → ban 300s。
-# 修复后: 独立分类 — 不 report_fault (节点健康), 不进 transient/logic (不重试回同节点),
-# 任务直接 FAILED (master 自身重派/配置问题, 重试同节点同任务大概率复现)。
+# Before: both hit 'error' in r → logic_fail + report_fault → a healthy node accumulates 3 faults/60s → ban 300s.
+# After: classified separately — no report_fault (node healthy), not transient/logic (no retry back to the same node),
+# task goes straight to FAILED (a master-side redispatch/config issue; retrying the same node+task would likely
+# reproduce it).
 #
 class TestP02DedupSandboxNoFault:
     @pytest.mark.asyncio
@@ -186,7 +188,8 @@ class TestP02DedupSandboxNoFault:
         assert task.status == TaskStatus.FAILED, "沙箱阻塞应 FAILED (配置问题, 不重试)"
         assert task not in master._pending_retry, "沙箱阻塞不应入重试队列"
 
-    # 对照 test_repeated_dispatch_failure_bans_node: 重复去重达阈值仍不 ban (非故障)。
+    # Contrast with test_repeated_dispatch_failure_bans_node: repeated dedup reaching the threshold still does not ban
+    # (not a fault).
     @pytest.mark.asyncio
     async def test_repeated_dedup_never_bans(self):
         master = ClusterMaster()
@@ -202,14 +205,14 @@ class TestP02DedupSandboxNoFault:
         assert not master._fault_counts.get("n1"), "反复去重零故障计数"
 
 
-# S1 gap2: select_nodes 跳过 ban 期内节点。
+# S1 gap2: select_nodes skips nodes under ban.
 class TestSelectNodesSkipsBanned:
     @pytest.mark.asyncio
     async def test_select_nodes_excludes_banned(self):
         master = ClusterMaster()
         await master.register_node(_node("n1"))
         await master.register_node(_node("n2", ip_address="10.0.0.2"))
-        # ban n1 (达阈值)
+        # ban n1 (reach threshold)
         for _ in range(master._FAULT_THRESHOLD):
             await master.report_fault("n1", "dispatch_failed", "x")
         assert master.is_node_banned("n1")
@@ -239,14 +242,15 @@ class TestSelectNodesSkipsBanned:
         assert await master.select_nodes(ParallelMode.DATA, count=1) == []
 
         master.unban_node("n1")
-        # 解封解除 ban, 但 report_fault 已将状态置 FAULT; 重新注册恢复 ONLINE (PATCH 语义)
+        # unban lifts the ban, but report_fault already set status FAULT; re-registration restores ONLINE (PATCH
+        # semantics)
         master.nodes["n1"].status = NodeStatus.ONLINE
 
         selected = await master.select_nodes(ParallelMode.DATA, count=1)
         assert any(n.node_id == "n1" for n in selected), "解封后应重新可选"
 
 
-# C9: agent 内部错误 (200+ok+result.error) 对熔断器可见, 且不可重试。
+# C9: agent internal errors (200+ok+result.error) are visible to the circuit breaker and non-retryable.
 class TestAgentInternalErrorCircuit:
     @pytest.mark.asyncio
     async def test_agent_internal_error_reports_fault(self):
@@ -258,10 +262,10 @@ class TestAgentInternalErrorCircuit:
 
         await master._dispatch_task(task)
 
-        # C9: agent 逻辑错误 → report_fault(agent_internal_error) 计入故障窗口
+        # C9: agent logic error → report_fault(agent_internal_error) counts into the fault window
         assert master._fault_counts.get("n1"), "agent 内部错误应累计故障"
         assert master.nodes["n1"].status == NodeStatus.FAULT, "agent 内部错误应置节点 FAULT (对熔断器可见)"
-        # 逻辑错误不可重试 → 直接 FAILED (非 PENDING)
+        # logic errors are non-retryable → straight to FAILED (not PENDING)
         assert task.status == TaskStatus.FAILED, "agent 内部错误应 FAILED 非 PENDING 重试"
         assert task not in master._pending_retry, "逻辑错误不应入重试队列"
 
@@ -279,7 +283,7 @@ class TestAgentInternalErrorCircuit:
 
         assert master.is_node_banned("n1"), "反复 agent 内部错误达阈值应 ban"
 
-    # C8 重试耗尽: 瞬时失败重试 _max_retry_attempts 次后 → FAILED (非无限重试)。
+    # C8 retry exhaustion: after retrying a transient failure _max_retry_attempts times → FAILED (no infinite retry).
     @pytest.mark.asyncio
     async def test_retry_exhaustion_marks_failed(self):
         master = ClusterMaster()
@@ -287,7 +291,7 @@ class TestAgentInternalErrorCircuit:
         master._dispatch_token = "test-token"
         master._dispatch_http = _FailClient()
         task = _plant(master, _task("n1"))
-        task._retry_count = master._max_retry_attempts  # 已耗尽重试预算
+        task._retry_count = master._max_retry_attempts  # retry budget exhausted
 
         await master._dispatch_task(task)
 

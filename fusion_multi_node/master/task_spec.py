@@ -1,4 +1,4 @@
-# M3-05 TaskSpec — 任务规格数据类，分离任务定义与运行时状态。
+# M3-05 TaskSpec - task spec dataclass, separating task definition from runtime state.
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ class TaskPriority(Enum):
     CRITICAL = 3
 
 
-# 任务规格 — 定义"做什么"，与运行时状态无关。
+# Task spec - defines "what to do", independent of runtime state.
 @dataclass
 class TaskSpec:
     name: str
@@ -27,7 +27,7 @@ class TaskSpec:
     user: str = ""
     required_capability: str = ""
     preferred_node_id: str = ""
-    # #31 重试节点规避: 硬黑名单 (重试带入失败节点)
+    # Issue #31 retry node avoidance: hard blacklist (failed nodes carried into retries)
     exclude_nodes: list[str] = field(default_factory=list)
     priority: TaskPriority = TaskPriority.NORMAL
     model_shards: list[dict[str, Any]] = field(default_factory=list)

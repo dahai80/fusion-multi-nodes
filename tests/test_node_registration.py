@@ -1,4 +1,4 @@
-# F-A12 节点注册幂等 (PATCH 语义) + F-A13 故障黑名单测试 (#20)。
+# F-A12 node registration idempotency (PATCH semantics) + F-A13 fault blacklist tests (#20).
 
 from __future__ import annotations
 
@@ -24,30 +24,30 @@ def _node(node_id: str = "n1", **kw) -> NodeInfo:
     return NodeInfo(**base)
 
 
-# F-A12: 再注册 = PATCH, 保留 Master 权威运行态字段, 更新硬件声明字段。
+# F-A12: re-registration = PATCH; master-authoritative runtime fields preserved, hardware-declared fields updated.
 class TestRegisterIdempotency:
     @pytest.mark.asyncio
     async def test_reregister_preserves_runtime_fields(self):
         master = ClusterMaster()
         await master.register_node(_node("n1", available_memory_gb=48.0, cpu_cores=12, gpu_cores=30))
-        # Master 运行态被外部改写 (如派发后 active_tasks 涨)
+        # master runtime state mutated externally (e.g. active_tasks grows after dispatch)
         master.nodes["n1"].active_tasks = 3
         master.nodes["n1"].max_tasks = 8
         master.nodes["n1"].network_rtt_ms = 12.5
         master.nodes["n1"].status = NodeStatus.BUSY
 
-        # 再注册: 硬件声明字段更新 (cpu 翻倍/可用内存降), 运行态保留
+        # re-register: hardware-declared fields updated (cpu doubled / available memory down), runtime state preserved
         ok = await master.register_node(
             _node("n1", available_memory_gb=20.0, cpu_cores=24, gpu_cores=40, hostname="mac-renamed")
         )
         assert ok is True
         node = master.nodes["n1"]
-        assert node.active_tasks == 3  # 运行态保留
-        assert node.max_tasks == 8  # 运行态保留
-        assert node.network_rtt_ms == 12.5  # 运行态保留
-        assert node.status == NodeStatus.BUSY  # 非 OFFLINE 运行态保留
-        assert node.cpu_cores == 24  # 硬件声明更新
-        assert node.gpu_cores == 40  # 硬件声明更新
+        assert node.active_tasks == 3  # runtime state preserved
+        assert node.max_tasks == 8  # runtime state preserved
+        assert node.network_rtt_ms == 12.5  # runtime state preserved
+        assert node.status == NodeStatus.BUSY  # non-OFFLINE runtime state preserved
+        assert node.cpu_cores == 24  # hardware declaration updated
+        assert node.gpu_cores == 40  # hardware declaration updated
         assert node.available_memory_gb == 20.0
         assert node.hostname == "mac-renamed"
 
@@ -68,7 +68,8 @@ class TestRegisterIdempotency:
         assert "n1" in master.nodes
 
 
-# F-A13: report_fault 窗口内达阈值 → ban; ban 内拒绝注册; 到期自动解封。
+# F-A13: threshold reached within the report_fault window → ban; registration rejected while banned; auto-unban on
+# expiry.
 class TestFaultBlacklist:
     @pytest.mark.asyncio
     async def test_report_fault_marks_fault(self):
@@ -98,7 +99,7 @@ class TestFaultBlacklist:
         assert master.is_node_banned("n1")
         ok = await master.register_node(_node("n1", hostname="mac-reboot"))
         assert ok is False
-        # ban 仍生效
+        # ban still in effect
         assert master.is_node_banned("n1")
 
     @pytest.mark.asyncio
@@ -135,11 +136,11 @@ class TestFaultBlacklist:
     @pytest.mark.asyncio
     async def test_fault_window_decay(self):
         master = ClusterMaster()
-        # 窗口外旧故障应被惰性清理, 不累积到阈值
+        # stale faults outside the window are lazily purged, not accumulated toward the threshold
         master._FAULT_WINDOW_S = 0.05
         await master.register_node(_node("n1"))
         await master.report_fault("n1", "oom", "old1")
         await master.report_fault("n1", "oom", "old2")
-        await asyncio.sleep(0.1)  # 窗口过期
+        await asyncio.sleep(0.1)  # window expired
         await master.report_fault("n1", "oom", "new1")
         assert not master.is_node_banned("n1"), "窗口外故障不应累积"

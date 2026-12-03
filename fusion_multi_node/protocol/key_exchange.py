@@ -1,9 +1,9 @@
-# ECDH 密钥交换 + TLS 自签名证书工具。
+# ECDH key exchange + TLS self-signed certificate utilities.
 #
-# 提供：
-# - ECDH 密钥交换: 节点间协商 AES-256 会话密钥
-# - TLS 自签名证书: 节点间加密通信
-# - 证书指纹 pinning: 集群内节点信任验证
+# Provides:
+# - ECDH key exchange: negotiate AES-256 session keys between nodes
+# - TLS self-signed certificates: encrypted communication between nodes
+# - Certificate fingerprint pinning: in-cluster node trust verification
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
-# ECDH 密钥交换 — 协商 AES-256 会话密钥。
+# ECDH key exchange — negotiates AES-256 session keys.
 class ECDHKeyExchange:
     def __init__(self):
         self._private_key: bytes | None = None
@@ -60,7 +60,7 @@ class ECDHKeyExchange:
         return self._public_key
 
 
-# TLS 自签名证书管理 — 生成节点间通信证书 + 指纹 pinning 信任。
+# TLS self-signed certificate management — generates inter-node certificates + fingerprint pinning trust.
 class TLSCertManager:
     def __init__(self, cert_dir: str | None = None):
         self._cert_dir = Path(cert_dir) if cert_dir else Path.home() / ".fusion" / "multi-node" / "tls"
@@ -127,14 +127,14 @@ class TLSCertManager:
         os.chmod(self._key_path, 0o600)
         os.chmod(self._cert_path, 0o644)
 
-        # 清除缓存，重新加载
+        # Clear cache and reload
         self._ssl_context = None
         self._client_ssl_context = None
 
         logger.info(f"TLS 自签名证书已生成: {self._cert_dir}")
         return str(self._cert_path), str(self._key_path)
 
-    # 获取本节点证书 SHA-256 指纹。
+    # Get this node's certificate SHA-256 fingerprint.
     def get_cert_fingerprint(self) -> str:
         if self._cert_fingerprint:
             return self._cert_fingerprint
@@ -152,13 +152,13 @@ class TLSCertManager:
             logger.error(f"获取证书指纹失败: {e}")
             return ""
 
-    # 添加受信任的节点证书指纹。
+    # Add a trusted node certificate fingerprint.
     def pin_fingerprint(self, fingerprint: str) -> None:
         self._pinned_fingerprints.add(fingerprint)
         self._client_ssl_context = None
         logger.info(f"证书指纹已 pin: {fingerprint[:16]}...")
 
-    # 验证对端证书是否在 pinned 指纹列表中。
+    # Verify the peer certificate is in the pinned fingerprint list.
     def _verify_pinned_cert(self, cert_der: bytes) -> bool:
         if not self._pinned_fingerprints:
             logger.warning("无 pinned 指纹，跳过证书验证")
@@ -215,20 +215,20 @@ class TLSCertManager:
         ctx.set_ciphers("ECDHE+AESGCM:ECDHE+CHACHA20")
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         if not self._pinned_fingerprints:
-            # 无 pinned 指纹时 fail-closed: 禁止返回可被 MITM 的"自签信任"上下文。
-            # 调用方须先 pin_fingerprint(对端证书指纹) 再建立连接。
+            # Fail-closed when no pinned fingerprints: never return a MITM-able "self-signed trust" context.
+            # The caller must pin_fingerprint(peer cert fingerprint) before establishing a connection.
             raise RuntimeError(
                 "TLS 客户端上下文要求 pinned 指纹: 先调用 pin_fingerprint() 配置对端证书指纹，"
                 "禁止无 pin 的自签名信任回退 (MITM 风险)"
             )
-        # 有 pinned 指纹: check_hostname=False (自签证书无对端域名匹配),
-        # 但用 CERT_REQUIRED + DER 指纹回调做真实身份校验, 不信任任何 CA。
+        # With pinned fingerprints: check_hostname=False (self-signed certs have no peer hostname to match),
+        # but use CERT_REQUIRED + DER fingerprint callback for real identity verification, trusting no CA.
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_REQUIRED
         pinned = self._pinned_fingerprints
 
         def _verify_cb(conn, cert_der, errno, errdepth, ok):
-            # cert_der 为对端证书 DER 二进制, 计算 SHA-256 与 pinned 比对
+            # cert_der is the peer certificate DER binary; compute SHA-256 and compare against pinned
             fp = hashlib.sha256(cert_der).hexdigest()
             if fp in pinned:
                 return True

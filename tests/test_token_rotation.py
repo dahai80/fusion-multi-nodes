@@ -1,10 +1,13 @@
-# F5 (GAP-8 Phase F5): 令牌轮换 — 用户多活 + 集群 previous-active 重叠窗。
+# F5 (GAP-8 Phase F5): token rotation — per-user multi-active + cluster previous-active overlap window.
 #
-# 覆盖:
-# - 用户轮换: rotate 签新令牌旧令牌保留 (多活), 两者均通过鉴权; revoke 旧令牌 → 旧令牌 401 新令牌 200。
-# - 集群令牌滚动重启: FUSION_CLUSTER_TOKEN_PREVIOUS 设旧令牌 → current + previous 均接受 (200);
-# 未设 → previous 令牌 401 (单令牌行为不变)。
-# - 出站派发用 current 令牌 (非 previous) — 滚动重启期全节点先接受旧值, 再轮换 current。
+# Covers:
+# - User rotation: rotate issues a new token keeping the old one (multi-active), both pass auth; revoke old → old 401,
+# new 200.
+# - Cluster token rolling restart: FUSION_CLUSTER_TOKEN_PREVIOUS set to old token → both current and previous accepted
+# (200);
+# unset → previous token 401 (single-token behavior unchanged).
+# - Outbound dispatch uses the current token (not previous) — during rolling restart all peers accept the old value
+# first, then current rotates.
 
 from __future__ import annotations
 
@@ -112,8 +115,8 @@ class TestClusterTokenRotation:
         assert r_prev.status_code == 401
 
     async def test_previous_equal_current_disabled(self, tmp_path, monkeypatch):
-        # _PREVIOUS == current → 不开重叠窗 (避免误配双值一致)。
-        # 此时另一不匹配令牌应 401 (未开额外接受口), current 仍 200。
+        # _PREVIOUS == current → no overlap window (guards against misconfiguring both values identical).
+        # Another mismatched token should 401 (no extra acceptance opened), current still 200.
         current = "same-secret"
         server = _make_cluster_server(tmp_path, monkeypatch, current=current, previous=current)
         async with _client(server) as c:
@@ -125,8 +128,9 @@ class TestClusterTokenRotation:
 
 class TestOutboundDispatchToken:
     async def test_dispatch_uses_current_not_previous(self, tmp_path, monkeypatch):
-        # 出站派发 header 须用 current (load_or_create_token 读 FUSION_CLUSTER_TOKEN),
-        # 非 previous — 滚动重启期对端已先接受旧值, 但本端出站始终发 current。
+        # Outbound dispatch header must use current (load_or_create_token reads FUSION_CLUSTER_TOKEN),
+        # not previous — during rolling restart peers accept the old value first, but local outbound always sends
+        # current.
         from fusion_multi_node.master import ClusterMaster
 
         current = "cur-dispatch-secret"
@@ -140,7 +144,8 @@ class TestOutboundDispatchToken:
         assert token == current
         assert token != previous
 
-        # previous 令牌对入站仍有效 (中间件重叠窗) — 端到端确认出/入两端语义分离
+        # previous token still valid for inbound (middleware overlap window) — end-to-end confirmation that
+        # outbound/inbound semantics are separate
         server = MasterServer(master=master, shared_token=current)
         async with _client(server) as c:
             r_prev = await c.get("/api/v1/nodes", headers={"Authorization": f"Bearer {previous}"})

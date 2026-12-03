@@ -1,10 +1,10 @@
-# #84 集群侧共享会话存储 + sandbox 委派头 — 单元 + HTTP API 覆盖。
+# #84 cluster-side shared session store + sandbox delegation headers — unit + HTTP API coverage.
 #
-# - ClusterSessionStore: put/get/list/delete/fork + id 路径段校验 + list 剥离 messages。
-# - /api/v1/session-store/*: CRUD/fork + Bearer 鉴权 + 用户 RBAC (VIEWER 只读)。
-# - X-Fusion-Target-Node: 硬绑定校验 (未注册 404 / 离线 409 / draining 409 / 非法段 400 /
-# pipeline 400 / exclude 冲突 400), 派发只落 pinned 节点。
-# - X-Fusion-Run-Id: run→task 索引 + GET /api/v1/runs/{run_id} 查询。
+# - ClusterSessionStore: put/get/list/delete/fork + id path-segment validation + list strips messages.
+# - /api/v1/session-store/*: CRUD/fork + Bearer auth + user RBAC (VIEWER read-only).
+# - X-Fusion-Target-Node: hard-pin validation (unregistered 404 / offline 409 / draining 409 / bad segment 400 /
+# pipeline 400 / exclude conflict 400), dispatch only lands on the pinned node.
+# - X-Fusion-Run-Id: run→task index + GET /api/v1/runs/{run_id} lookup.
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ class TestClusterSessionStoreUnit:
         rows = store.list_sessions(limit=10)
         assert {r["id"] for r in rows} == {"a", "b"}
         assert all("messages" not in r for r in rows)
-        # 最近写的排前
+        # most recently written first
         assert rows[0]["id"] == "b"
 
     def test_delete(self, tmp_path):
@@ -173,8 +173,10 @@ class TestSessionStoreApi:
     async def test_bad_session_id_400(self, tmp_path, monkeypatch):
         server, _ = _make_server(tmp_path, monkeypatch)
         async with _client(server) as c:
-            # 穿越段经 HTTP 客户端/路由层均不可达: %2F 多段不命中单段路由 → 404,
-            # ".." 被 URL 规范化吞掉 → 404。存储层拒绝已在单测覆盖 (path_traversal_rejected)。
+            # traversal segments unreachable via both HTTP client and routing layer: %2F spans multiple segments,
+            # misses single-segment route → 404;
+            # ".." is swallowed by URL normalization → 404. Storage-layer rejection covered in unit tests
+            # (path_traversal_rejected).
             assert (await c.get("/api/v1/session-store/a%2Fb", headers=AUTH_HEADERS)).status_code == 404
             assert (
                 await c.put("/api/v1/session-store/..", json=_session(".."), headers=AUTH_HEADERS)
@@ -426,7 +428,7 @@ class TestPinSchedulingUnit:
             assigned_nodes=["n1", "n2"],
         )
         master._enqueue_retry(task)
-        # pinned 节点不并入 exclude (重试仍可派回 n1), n2 正常并入
+        # pinned node not merged into exclude (retry can still dispatch back to n1), n2 merged normally
         assert "n1" not in task.exclude_nodes
         assert "n2" in task.exclude_nodes
         assert task.status == TaskStatus.PENDING

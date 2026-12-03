@@ -1,4 +1,4 @@
-# Fusion-Multi-Node 工具函数。
+# Fusion-Multi-Node utility functions.
 
 from __future__ import annotations
 
@@ -11,11 +11,12 @@ from pathlib import Path
 from urllib.parse import quote
 
 
-# 配置日志系统。
+# Configure the logging system.
 #
-# P1-16 (审计 §6.4): 默认仅控制台 (StreamHandler, 兼容测试 1 handler 断言)。
-# 设环境变量 FUSION_MULTINODE_LOG_FILE 时追加 RotatingFileHandler (10MB×5 上限),
-# 落盘应用日志有界, 崩溃重启循环下不再无界填盘。start.sh / launchd plist 设此 env。
+# P1-16 (audit §6.4): console-only by default (StreamHandler, compatible with the test's 1-handler assertion).
+# When env FUSION_MULTINODE_LOG_FILE is set, a RotatingFileHandler (10MB×5 cap) is added,
+# keeping on-disk app logs bounded — no more unbounded disk filling under crash-restart loops.
+# start.sh / launchd plist set this env.
 #
 def setup_logger(
     name: str = "fusion_multi_node",
@@ -54,12 +55,14 @@ def setup_logger(
             file_handler.setLevel(level)
             logger.addHandler(file_handler)
         except OSError as e:
-            # 落盘 handler 建失败不阻断启动 — 仍返回控制台 logger, 启动后可见此告警。
+            # A failing file handler must not block startup — still return the console logger; this warning is visible
+            # after startup.
             sys.stderr.write(f"[setup_logger] RotatingFileHandler 建失败 ({log_file}): {e}\n")
             sys.stderr.flush()
     else:
-        # P1-27 (审计 §6.4): 未配日志文件 + 命令行直起 (非 start.sh/launchd/docker, 三者均设 LOG_FILE env)
-        # → 仅 stdout 落盘, 崩溃栈无处可查。提示运维设 env 或用受管启动方式。
+        # P1-27 (audit §6.4): no log file configured + direct CLI start (not start.sh/launchd/docker — all three set
+        # LOG_FILE env)
+        # → stdout only, no crash stack trace anywhere. Prompt ops to set the env or use a managed launch method.
         sys.stderr.write(
             "[setup_logger] 未配 FUSION_MULTINODE_LOG_FILE, 日志仅输出 stdout 不落盘; "
             "生产建议用 start.sh / launchd / docker-compose (均自动设此 env), 或手动 export 该 env\n"
@@ -69,14 +72,14 @@ def setup_logger(
     return logger
 
 
-# 获取数据目录。
+# Get the data directory.
 def get_data_dir() -> Path:
     data_dir = Path.home() / ".fusion" / "multi-node"
     data_dir.mkdir(parents=True, exist_ok=True)
     return data_dir
 
 
-# 获取日志目录。
+# Get the log directory.
 def get_log_dir() -> Path:
     log_dir = get_data_dir() / "logs"
     log_dir.mkdir(exist_ok=True)
@@ -86,11 +89,11 @@ def get_log_dir() -> Path:
 _HOST_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 
 
-# 构建 HTTP URL — 统一校验 host/port/path，防止拼接注入。
+# Build an HTTP URL — unified host/port/path validation, prevents injection via concatenation.
 #
-# - host 仅允许字母/数字/._-
-# - port 范围 1-65535
-# - path 必须以 / 开头，自动 URL-encode 路径段
+# - host allows only letters/digits/._-
+# - port range 1-65535
+# - path must start with /, path segments are URL-encoded automatically
 #
 def build_url(host: str, port: int, path: str, scheme: str = "http") -> str:
     if not _HOST_RE.match(host):

@@ -1,17 +1,22 @@
-# 用户令牌存储 — 多租户 per-user API 鉴权 (GAP-8, Phase F1)。
+# User token store — multi-tenant per-user API auth (GAP-8, Phase F1).
 #
-# 企业级多租户/远程接入阻塞项: 旧实现仅一个集群共享 Bearer token, 所有调用方共享同一身份,
-# 无 per-user 鉴权、无 RBAC、task.user 客户自报可伪造。本模块补齐用户层:
+# Enterprise multi-tenant/remote-access blocker: the old implementation had a single cluster-shared Bearer
+# token, all callers shared one identity, no per-user auth, no RBAC, and task.user was client-reported and
+# forgeable. This module adds the user layer:
 #
-# - 用户记录持久化 `~/.fusion/multi-node/users.json` (100% 本地, 无云), FUSION_USERS_FILE 覆盖。
-# - 密钥只存 scrypt 哈希 (hashlib.scrypt, stdlib, 无新依赖); 明文 token 仅签发时返回一次。
-# - 令牌格式 fmu_<userid>_<secret> — BearerAuthMiddleware 按 fmu_ 前缀分流到本存储校验。
-# - 多活令牌 (rotation): 同一用户可持多个有效令牌, rotate 签新不废旧, revoke 废旧。
+# - User records persist at `~/.fusion/multi-node/users.json` (100% local, no cloud), FUSION_USERS_FILE override.
+# - Secrets stored only as scrypt hashes (hashlib.scrypt, stdlib, no new deps); plaintext tokens returned once at
+# issuance.
+# - Token format fmu_<userid>_<secret> — BearerAuthMiddleware routes fmu_-prefixed tokens to this store for validation.
+# - Multi-active tokens (rotation): one user may hold several valid tokens; rotate issues new without retiring old,
+# revoke retires old.
 #
-# 设计约束:
-# - 与 NodeRole (节点身份) 正交: UserRole 管用户层 RBAC (ADMIN/USER/VIEWER)。
-# - 本地文件原子写 (tmp + os.replace), 0600 权限, 加载失败不抛 (降级空库 + warning)。
-# - 集群内部 HTTP (master→agent 派发, agent 心跳, KV 跨节点) 仍用 cluster_token, 不走用户令牌。
+# Design constraints:
+# - Orthogonal to NodeRole (node identity): UserRole governs user-plane RBAC (ADMIN/USER/VIEWER).
+# - Local file atomic write (tmp + os.replace), 0600 perms, load failure never raises (degrade to empty store +
+# warning).
+# - Cluster-internal HTTP (master→agent dispatch, agent heartbeat, cross-node KV) still uses cluster_token, never user
+# tokens.
 
 from __future__ import annotations
 
@@ -36,7 +41,7 @@ _SCRYPT_DKLEN = 32
 _TOKEN_PREFIX = "fmu_"
 
 
-# 惰性算默认路径 — 不在模块导入时冻结 (HOME 可被测试 monkeypatch, 与 audit_log 一致)。
+# Compute the default path lazily — not frozen at module import (HOME may be monkeypatched by tests; same as audit_log).
 def _default_users_path() -> Path:
     return Path.home() / ".fusion" / "multi-node" / "users.json"
 
@@ -54,7 +59,7 @@ class UserToken:
 class UserRecord:
     user_id: str
     role: UserRole
-    token_hash: str  # 留言级口令哈希 (create_user 设密码用; 令牌哈希见 tokens)
+    token_hash: str  # account-level password hash (used by create_user password; token hashes live in tokens)
     salt: str
     tokens: list[UserToken] = field(default_factory=list)
     created_at: float = 0.0
@@ -86,10 +91,10 @@ def _hash_token_secret(secret: str, salt: bytes) -> str:
     return dk.hex()
 
 
-# 用户存储 — 文件持久化, 线程安全, 多活令牌。
+# User store — file persistence, thread-safe, multi-active tokens.
 #
-# None-safe: UserStore is None (无 FUSION_USERS_FILE / users.json 且无 bootstrap)
-# 时 BearerAuthMiddleware 回退纯 cluster_token 路径, 单租户零配置向后兼容。
+# None-safe: when UserStore is None (no FUSION_USERS_FILE / users.json and no bootstrap)
+# BearerAuthMiddleware falls back to the pure cluster_token path — single-tenant, zero-config, backward compatible.
 #
 class UserStore:
     def __init__(self, path: str | None = None):
@@ -167,7 +172,8 @@ class UserStore:
             }
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_suffix(self._path.suffix + ".tmp")
-        # P1-26 (审计 §6.4): flush+fsync 后再 replace, 防页缓存未刷盘崩溃丢令牌存储 (对齐 config.py save 范式)。
+        # P1-26 (audit §6.4): flush+fsync before replace, so a crash before page-cache flush cannot lose the token
+        # store (matches the config.py save pattern).
         with tmp.open("w", encoding="utf-8") as f:
             json.dump(raw, f, ensure_ascii=False, indent=2)
             f.write("\n")
@@ -238,7 +244,7 @@ class UserStore:
             logger.info(f"用户角色变更: {user_id} → {role.value}")
             return True
 
-    # 签发令牌 — 返回明文 fmu_<uid>_<secret>, 仅此一次。
+    # Issues a token — returns the plaintext fmu_<uid>_<secret>, shown only once.
     def issue_token(self, user_id: str, label: str = "") -> str:
         import time
 
@@ -287,13 +293,14 @@ class UserStore:
             logger.info(f"全部令牌已吊销: user={user_id} count={n}")
             return n
 
-    # 轮换 — 签新令牌, 旧令牌保留 (多活), 返回新明文。revoke 旧令牌另调。
+    # Rotation — issues a new token, keeps the old one (multi-active), returns the new plaintext. Revoking old tokens
+    # is a separate call.
     def rotate_user_token(self, user_id: str, label: str = "") -> str:
         return self.issue_token(user_id, label=label or "rotated")
 
-    # 校验 fmu_<uid>_<secret> — 命中返回 (user_id, UserRole), 否则 None。
+    # Validates fmu_<uid>_<secret> — returns (user_id, UserRole) on match, else None.
     #
-    # 常量时间比较 (secrets.compare_digest), 不泄露哪步失败。
+    # Constant-time comparison (secrets.compare_digest), does not reveal which step failed.
     #
     def validate(self, token: str) -> tuple[str, UserRole] | None:
         if not token.startswith(_TOKEN_PREFIX):
@@ -324,7 +331,8 @@ class UserStore:
         with self._lock:
             return len(self._users) == 0
 
-    # 首启引导 — 无用户时创建 ADMIN, 返回首个令牌明文。已有用户则 no-op 返回空。
+    # First-boot bootstrap — creates an ADMIN when no users exist, returns the first token plaintext. No-op with empty
+    # return if users exist.
     def bootstrap_admin(self, user_id: str = "admin", password: str = "") -> str:
         with self._lock:
             if self._users:
@@ -333,15 +341,15 @@ class UserStore:
         try:
             self.create_user(user_id, UserRole.ADMIN, password)
         except ValueError:
-            # 已存在 (并发) — 直接签发
+            # Already exists (concurrent) — issue directly
             pass
         return self.issue_token(user_id, label="bootstrap")
 
 
-# 加载用户存储 — FUSION_USERS_FILE 指定或默认路径存在则加载。
+# Loads the user store — loads when FUSION_USERS_FILE is set or the default path exists.
 #
-# 无用户文件且无 bootstrap → 返回 None (中间件回退纯 cluster_token 路径)。
-# 有文件但空 → 返回 UserStore (is_empty True), 仍走用户令牌路径但全部 reject。
+# No user file and no bootstrap → returns None (middleware falls back to the pure cluster_token path).
+# File exists but empty → returns a UserStore (is_empty True); still on the user-token path but rejects everything.
 #
 def load_user_store() -> UserStore | None:
     env_path = os.environ.get("FUSION_USERS_FILE", "").strip()

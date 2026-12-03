@@ -1,17 +1,18 @@
-# GAP-8 Phase F3 — /v1/chat/completions 轻量代理 + 租户在途配额。
+# GAP-8 Phase F3 — /v1/chat/completions lightweight proxy + tenant in-flight quota.
 #
-# 覆盖:
-# - USER 令牌非流式 → 200 原生 OpenAI 格式, 经 select_nodes 路由到选中节点 agent。
-# - 集群令牌亦放行 (内部调用, 无租户配额 gate)。
-# - VIEWER 令牌 → 403 (无 chat:complete 权限)。
-# - 租户在途配额满 (tenant_max_concurrent=1) → 第二并发 429 + 审计 chat_quota_exceeded。
-# - 无可用节点 → 503。
-# - 审计 actor=已认证 user_id, action=chat, node_id=选中节点。
-# - 流式 stream=true → SSE 透传 (text/event-stream)。
-# - 非法 model (路径穿越) → 400。
+# Covers:
+# - USER token non-stream -> 200 native OpenAI format, routed via select_nodes to the selected node agent.
+# - Cluster token also allowed (internal call, no tenant quota gate).
+# - VIEWER token -> 403 (no chat:complete permission).
+# - Tenant in-flight quota full (tenant_max_concurrent=1) -> second concurrent request 429 + chat_quota_exceeded audit.
+# - No available node -> 503.
+# - Audit actor=authenticated user_id, action=chat, node_id=selected node.
+# - stream=true -> SSE passthrough (text/event-stream).
+# - Invalid model (path traversal) -> 400.
 #
-# 真实栈: master + agent 真 FastAPI app, master 派发经 PortRoutingTransport 按端口路由到
-# agent ASGITransport (真 FastAPI 栈, 免真 TCP)。agent 注入 FakeInferenceBackend (免真模型)。
+# Real stack: master + agent real FastAPI apps; master dispatch routes by port via PortRoutingTransport
+# to the agent ASGITransport (real FastAPI stack, no real TCP). Agent gets an injected FakeInferenceBackend (no real
+# model).
 
 from __future__ import annotations
 
@@ -39,10 +40,11 @@ CLUSTER_AUTH = {"Authorization": f"Bearer {TEST_TOKEN}"}
 AGENT_PORT_A = 22445
 
 
-# 假推理后端 — 继承 FusionMLXBackend 过 isinstance 关, 重写 chat 返固定 OpenAI 格式。
+# Fake inference backend — subclasses FusionMLXBackend to pass isinstance, overrides chat to return a fixed OpenAI
+# payload.
 #
-# 非流式: 重写 chat (免真 HTTP)。
-# 流式: route 走 _get_client + _base_url (测试注入 FakeMLX transport)。
+# Non-stream: overrides chat (no real HTTP).
+# Stream: route uses _get_client + _base_url (test injects a FakeMLX transport).
 #
 class FakeInferenceBackend(FusionMLXBackend):
     def __init__(self, node_id: str):
@@ -71,7 +73,7 @@ class FakeInferenceBackend(FusionMLXBackend):
         return True
 
 
-# 按 URL 端口路由到对应 agent ASGI app (真 FastAPI 栈, 免真 TCP)。
+# Route by URL port to the corresponding agent ASGI app (real FastAPI stack, no real TCP).
 class PortRoutingTransport(AsyncBaseTransport):
     def __init__(self, port_to_app: dict[int, Any]):
         self._port_to_app = port_to_app
@@ -84,7 +86,7 @@ class PortRoutingTransport(AsyncBaseTransport):
         client = self._clients.get(port)
         if client is None:
             return Response(404, text=f"no agent for port {port}")
-        # stream=True — 保留响应 body 可逐块读 (SSE 透传场景), 不预读吞流。
+        # stream=True — keeps the response body chunk-readable (SSE passthrough), no pre-read that swallows the stream.
         resp = await client.send(request, stream=True)
         return resp
 
@@ -118,17 +120,17 @@ def _register_node(client: AsyncClient, node_id: str, port: int) -> Any:
     return client.post("/api/nodes/register", json=payload, headers=CLUSTER_AUTH)
 
 
-# /v1/chat/completions 代理集成测试。
+# /v1/chat/completions proxy integration tests.
 class TestChatProxy:
     @pytest.fixture
     async def cluster(self, tmp_path, monkeypatch):
-        # user store + 审计隔离 (F2 同款)
+        # user store + audit isolation (same as F2)
         monkeypatch.setenv("FUSION_USERS_FILE", str(tmp_path / "users.json"))
         monkeypatch.setenv("FUSION_AUDIT_LOG", str(tmp_path / "audit.log"))
         monkeypatch.setenv("FUSION_PERMISSION_ENFORCE", "0")
         reset_audit_logger()
 
-        # SSRF 放行 127.0.0.1 (测试作用域, 不动生产)
+        # Allow 127.0.0.1 for SSRF (test scope, production untouched)
         monkeypatch.setattr(
             "fusion_multi_node.server.master_server.is_safe_peer_host",
             lambda host: True,
@@ -154,14 +156,14 @@ class TestChatProxy:
         master_server = MasterServer(master=master, shared_token=TEST_TOKEN)
         master_server._approval_manager = None
 
-        # 派发 httpx 走端口路由 transport (master chat 路由复用 _get_dispatch_http)
+        # Dispatch httpx uses the port-routing transport (master chat route reuses _get_dispatch_http)
         async def _fake_dispatch_http():
             return AsyncClient(transport=routing_transport, timeout=10.0)
 
         monkeypatch.setattr(master, "_get_dispatch_http", _fake_dispatch_http)
         master._dispatch_token = TEST_TOKEN
 
-        # 预建用户 (USER 可推理, VIEWER 不可)
+        # Pre-create users (USER can infer, VIEWER cannot)
         store = master_server._user_store
         assert store is not None
         store.create_user("alice", UserRole.USER)
@@ -203,7 +205,7 @@ class TestChatProxy:
             pass
         return entries
 
-    # USER 令牌非流式 → 200 OpenAI 格式, 路由到 agent-a, content 嵌 node_id。
+    # USER token non-stream -> 200 OpenAI format, routed to agent-a, content embeds node_id.
     @pytest.mark.asyncio
     async def test_user_nonstream_routed(self, cluster):
         async with AsyncClient(transport=ASGITransport(app=cluster["master_app"]), base_url="http://test") as client:
@@ -223,7 +225,7 @@ class TestChatProxy:
         assert cluster["backend_a"].chat_calls, "agent chat 未被调用"
         assert cluster["backend_a"].chat_calls[0]["model"] == "test-model"
 
-    # 集群令牌亦放行 (内部调用, 无租户 gate) → 200。
+    # Cluster token also allowed (internal call, no tenant gate) -> 200.
     @pytest.mark.asyncio
     async def test_cluster_token_routed(self, cluster):
         async with AsyncClient(transport=ASGITransport(app=cluster["master_app"]), base_url="http://test") as client:
@@ -239,7 +241,7 @@ class TestChatProxy:
         assert resp.status_code == 200, resp.text
         assert "echo@agent-a:hi" in resp.json()["choices"][0]["message"]["content"]
 
-    # VIEWER 令牌无 chat:complete 权限 → 403。
+    # VIEWER token lacks chat:complete -> 403.
     @pytest.mark.asyncio
     async def test_viewer_forbidden(self, cluster):
         async with AsyncClient(transport=ASGITransport(app=cluster["master_app"]), base_url="http://test") as client:
@@ -254,7 +256,7 @@ class TestChatProxy:
             )
         assert resp.status_code == 403, resp.text
 
-    # 无可用节点 (未注册) → 503。
+    # No available node (none registered) -> 503.
     @pytest.mark.asyncio
     async def test_no_nodes_503(self, cluster):
         async with AsyncClient(transport=ASGITransport(app=cluster["master_app"]), base_url="http://test") as client:
@@ -269,13 +271,14 @@ class TestChatProxy:
         assert resp.status_code == 503, resp.text
         assert "无可用推理节点" in resp.text
 
-    # 租户在途配额满 (tenant_max_concurrent=1) → 第二并发 429 + 审计 chat_quota_exceeded。
+    # Tenant in-flight quota full (tenant_max_concurrent=1) -> second concurrent request 429 + chat_quota_exceeded
+    # audit.
     @pytest.mark.asyncio
     async def test_quota_429(self, cluster):
         master = cluster["master"]
         master.configure_scheduling(tenant_max_concurrent=1)
 
-        # 第一请求挂住占用槽 (sleep), 第二请求并发 → 配额满 429。
+        # First request hangs holding a slot (sleep); second concurrent request -> quota full 429.
         real_chat = cluster["backend_a"].chat
         first_started = asyncio.Event()
 
@@ -289,7 +292,8 @@ class TestChatProxy:
         async with AsyncClient(transport=ASGITransport(app=cluster["master_app"]), base_url="http://test") as client:
             await self._register(client)
             headers = {"Authorization": f"Bearer {cluster['alice_token']}"}
-            # 并发两请求: gather 真并发调度, 第一挂住后第二命中配额 gate。
+            # Two concurrent requests: gather schedules truly concurrently; after the first hangs, the second hits the
+            # quota gate.
             r1_task = asyncio.ensure_future(
                 client.post(
                     "/v1/chat/completions",
@@ -307,13 +311,13 @@ class TestChatProxy:
         assert resp1.status_code == 200, resp1.text
         assert resp2.status_code == 429, resp2.text
         assert "配额已满" in resp2.text
-        # 审计记录 chat_quota_exceeded
+        # Audit records chat_quota_exceeded
         entries = self._read_audit(cluster["audit_path"])
         quota_denies = [e for e in entries if e.get("action") == "chat_quota_exceeded"]
         assert quota_denies, "缺 chat_quota_exceeded 审计"
         assert quota_denies[0]["actor"] == "alice"
 
-    # 审计 actor=已认证 user_id, action=chat, node_id=选中节点。
+    # Audit actor=authenticated user_id, action=chat, node_id=selected node.
     @pytest.mark.asyncio
     async def test_audit_actor_chat(self, cluster):
         async with AsyncClient(transport=ASGITransport(app=cluster["master_app"]), base_url="http://test") as client:
@@ -332,17 +336,18 @@ class TestChatProxy:
         assert chat["node_id"] == "agent-a"
         assert chat["result"] == "ok"
 
-    # 流式 stream=true → SSE 透传 (text/event-stream), 透传 agent SSE 字节。
+    # stream=true -> SSE passthrough (text/event-stream), relaying the agent SSE bytes.
     @pytest.mark.asyncio
     async def test_stream_sse(self, cluster):
-        # agent FakeInferenceBackend.chat 非流式; 流式走 backend._get_client 直连 fusion-mlx。
-        # 测试内注入 FakeMLX transport 到 agent backend client, 返固定 SSE。
+        # agent FakeInferenceBackend.chat is non-stream; streaming goes through backend._get_client direct to
+        # fusion-mlx.
+        # The test injects a FakeMLX transport into the agent backend client, returning fixed SSE.
         backend = cluster["backend_a"]
         sse_body = b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
 
         class FakeMLXTransport(AsyncBaseTransport):
             async def handle_async_request(self, request: Request) -> Response:
-                # stream=ByteStream — body 可逐块读 (aiter_raw), content= 会预吞流。
+                # stream=ByteStream — body is chunk-readable (aiter_raw); content= would pre-consume the stream.
                 return Response(
                     200,
                     stream=httpx.ByteStream(sse_body),
@@ -354,7 +359,7 @@ class TestChatProxy:
 
         fake_client = AsyncClient(transport=FakeMLXTransport(), base_url="http://mlx")
         backend._client = fake_client  # type: ignore[attr-defined]
-        # _base_url 非流式走 chat; 流式 route 拼 {backend._base_url}/v1/chat/completions
+        # _base_url: non-stream uses chat; stream route builds {backend._base_url}/v1/chat/completions
         backend._base_url = "http://mlx"  # type: ignore[attr-defined]
 
         try:
@@ -379,7 +384,7 @@ class TestChatProxy:
         finally:
             await fake_client.aclose()
 
-    # 请求完成后槽释放 (非流式) → 后续请求不因前请求占槽 429。
+    # Slot released after the request completes (non-stream) -> later requests do not 429 because of the earlier holder.
     @pytest.mark.asyncio
     async def test_slot_released_after_request(self, cluster):
         master = cluster["master"]
@@ -398,5 +403,5 @@ class TestChatProxy:
                 headers=headers,
             )
         assert r1.status_code == 200 and r2.status_code == 200, (r1.text, r2.text)
-        # 槽应归零
+        # Slot count should be back to zero
         assert master._inflight_chat.get("alice", 0) == 0

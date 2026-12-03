@@ -1,12 +1,12 @@
-# HA 双 Master 选举 + 任务同步测试。
+# HA dual-master election + task sync tests.
 #
-# 验证:
-# (a) 两个 master 经 HTTP ASGI 路由完成投票往返。
-# (b) leader 任务同步到达 standby 本地存储 (receive_synced_tasks 落盘)。
-# (c) standby 拒绝 assign_task (非 leader 不调度)。
-# (d) 单 Master 模式 (无选举配置) 不受影响 — _is_leader 默认 True, assign_task 正常。
+# Verify:
+# (a) Two masters complete a vote round-trip over HTTP ASGI routes.
+# (b) Leader task sync reaches standby local storage (receive_synced_tasks persists it).
+# (c) standby rejects assign_task (non-leaders do not schedule).
+# (d) Single-master mode (no election config) unaffected — _is_leader defaults True, assign_task works normally.
 #
-# 走 ASGITransport + PortRoutingTransport (无真 TCP), Bearer 鉴权携带 TEST_TOKEN。
+# Via ASGITransport + PortRoutingTransport (no real TCP), Bearer auth with TEST_TOKEN.
 
 import time
 
@@ -31,7 +31,7 @@ M1_PORT = 11452
 M2_PORT = 11453
 
 
-# 按 URL 端口路由到对应 master ASGI app。
+# Route by URL port to the corresponding master ASGI app.
 class PortRoutingTransport(AsyncBaseTransport):
     def __init__(self, port_to_app: dict[int, object]):
         self._port_to_app = port_to_app
@@ -70,7 +70,7 @@ def _make_server(master: ClusterMaster) -> MasterServer:
     return server
 
 
-# 经 register_node 注册 (同步 load_router 指标, 供 select_nodes 可见)。
+# Registered via register_node (syncs load_router metrics so select_nodes can see them).
 async def _register_node(master: ClusterMaster, node_id="n1"):
     await master.register_node(
         NodeInfo(
@@ -98,7 +98,7 @@ def _task(tid="t-ha", status=TaskStatus.PENDING) -> ClusterTask:
     )
 
 
-# 起两个 master + 两个 server, 经 PortRoutingTransport 互连。
+# Start two masters + two servers, interconnected via PortRoutingTransport.
 @pytest.fixture
 async def ha_pair(tmp_path, monkeypatch):
     monkeypatch.setattr(
@@ -124,7 +124,7 @@ async def ha_pair(tmp_path, monkeypatch):
     monkeypatch.setattr(m1, "_get_dispatch_http", lambda: _fake_http(m1))
     monkeypatch.setattr(m2, "_get_dispatch_http", lambda: _fake_http(m2))
 
-    # 配置选举: m1 高优先级 (leader), m2 低优先级 (standby), 互指对端
+    # Configure election: m1 higher priority (leader), m2 lower priority (standby), each pointing at the other
     m1.setup_election(
         node_id="master-1",
         priority=10,
@@ -145,11 +145,12 @@ async def ha_pair(tmp_path, monkeypatch):
 
 
 class TestHAVoteRoundTrip:
-    # (a) m1 (高优先级) 向 m2 (低优先级) 发起拉票 HTTP, m2 返回 vote_granted。
+    # (a) m1 (higher priority) sends a vote solicitation HTTP to m2 (lower priority); m2 returns vote_granted.
     @pytest.mark.asyncio
     async def test_vote_http_round_trip(self, ha_pair):
         m1 = ha_pair["m1"]
-        # m1 高优先级向 m2 拉票: m2 priority=1, 候选人 priority=10 → 满足 >= 条件
+        # m1 (higher priority) solicits votes from m2: m2 priority=1, candidate priority=10 -> satisfies the >=
+        # condition
         vote_req = VoteRequest(
             term=1,
             candidate_id="master-1",
@@ -159,7 +160,7 @@ class TestHAVoteRoundTrip:
         assert resp.voter_id == "master-2"
         assert resp.vote_granted is True
 
-    # 无地址对端 (裸字符串 peer) 拉票跳过, 返回 vote_granted=False。
+    # Vote solicitation to an address-less peer (bare string) is skipped, returning vote_granted=False.
     @pytest.mark.asyncio
     async def test_vote_no_address_peer_skipped(self, tmp_path):
         m = _make_master(tmp_path)
@@ -171,26 +172,27 @@ class TestHAVoteRoundTrip:
 
 
 class TestHATaskSync:
-    # (b) leader (m1) 落盘任务 → _persist_tasks 推送到 standby (m2) → m2 本地存储含该任务。
+    # (b) Leader (m1) persists the task -> _persist_tasks pushes it to standby (m2) -> m2 local storage contains it.
     @pytest.mark.asyncio
     async def test_leader_sync_reaches_standby_store(self, ha_pair, tmp_path):
         m1 = ha_pair["m1"]
         m2 = ha_pair["m2"]
-        # m1 为 leader, m2 为 standby
+        # m1 is leader, m2 is standby
         m1._is_leader = True
         m2._is_leader = False
         await _register_node(m1, "n1")
-        # m1 放入一个 PENDING 任务并触发 _persist_tasks (含 HA 推送)
+        # m1 inserts a PENDING task and triggers _persist_tasks (including the HA push)
         async with m1._tasks_lock:
             m1.tasks["t-sync"] = _task("t-sync", TaskStatus.PENDING)
         await m1._persist_tasks()
-        # 等异步推送完成 (best-effort, 同步 await 已在 _persist_tasks 内)
+        # Wait for the async push to finish (best-effort; the sync await already happens inside _persist_tasks)
         assert m2._task_store_path.exists()
-        # m2 应已合并接收
+        # m2 should have merged it in
         assert "t-sync" in m2.tasks
         assert m2.tasks["t-sync"].status == TaskStatus.PENDING
 
-    # receive_synced_tasks 幂等: 重复推送同任务不重复计数, 终态不覆盖。
+    # receive_synced_tasks idempotent: re-pushing the same task does not double-count, and terminal states are not
+    # overwritten.
     @pytest.mark.asyncio
     async def test_receive_synced_tasks_idempotent(self, tmp_path):
         m = _make_master(tmp_path)
@@ -207,18 +209,18 @@ class TestHATaskSync:
         n1 = await m.receive_synced_tasks(task_dicts)
         assert n1 == 1
         n2 = await m.receive_synced_tasks(task_dicts)
-        assert n2 == 1  # 覆盖同 key, 仍计 1
+        assert n2 == 1  # Overwrites the same key, still counted once
         assert len(m.tasks) == 1
         await m.stop()
 
-    # standby 已有终态任务不被 leader 旧快照覆盖。
+    # A standby's existing terminal-state task is not overwritten by the leader's stale snapshot.
     @pytest.mark.asyncio
     async def test_sync_does_not_overwrite_terminal(self, tmp_path):
         m = _make_master(tmp_path)
-        # standby 已有 COMPLETED 任务
+        # standby already has a COMPLETED task
         async with m._tasks_lock:
             m.tasks["t-done"] = _task("t-done", TaskStatus.COMPLETED)
-        # leader 推送同 task_id 的 PENDING 快照
+        # Leader pushes a PENDING snapshot with the same task_id
         task_dicts = [
             {
                 "task_id": "t-done",
@@ -235,7 +237,7 @@ class TestHATaskSync:
 
 
 class TestHAStandbyGuard:
-    # (c) standby (非 leader) assign_task 返回 False。
+    # (c) standby (not leader) assign_task returns False.
     @pytest.mark.asyncio
     async def test_standby_refuses_assign_task(self, ha_pair):
         m2 = ha_pair["m2"]
@@ -244,7 +246,7 @@ class TestHAStandbyGuard:
         ok = await m2.assign_task(_task("t-refuse"))
         assert ok is False
 
-    # standby 提交任务路由返回 503 standby mode。
+    # The standby submit route returns 503 standby mode.
     @pytest.mark.asyncio
     async def test_standby_submit_route_503(self, ha_pair):
         s2 = ha_pair["s2"]
@@ -260,24 +262,24 @@ class TestHAStandbyGuard:
             assert resp.status_code == 503
             assert "standby" in resp.json()["detail"]
 
-    # leader assign_task 正常 (不被 standby 守卫拦截)。
+    # Leader assign_task works normally (not blocked by the standby guard).
     @pytest.mark.asyncio
     async def test_leader_assign_task_works(self, ha_pair):
         m1 = ha_pair["m1"]
         m1._is_leader = True
         await _register_node(m1, "n1")
-        # 轻量级模型 (qwen-1b) 走 M4-02 本地强制, 需 preferred_node_id
+        # Lightweight models (qwen-1b) hit the M4-02 local force, requiring preferred_node_id
         task = _task("t-ok")
         task.preferred_node_id = "n1"
         ok = await m1.assign_task(task)
         assert ok is True
 
-    # P1-17: standby 且 leader 未定 (选举空窗) → assign_task 拒绝派发 (返 False)。
+    # P1-17: standby with no elected leader (election gap) -> assign_task refuses dispatch (returns False).
     @pytest.mark.asyncio
     async def test_standby_leader_unknown_rejects_assign(self, ha_pair):
         m2 = ha_pair["m2"]
         m2._is_leader = False
-        # _leader_id 默认 None → leader_known False (选举空窗)
+        # _leader_id defaults to None -> leader_known False (election gap)
         assert m2._election.leader_known is False
         await _register_node(m2, "n1")
         task = _task("t-window")
@@ -287,7 +289,7 @@ class TestHAStandbyGuard:
 
 
 class TestSingleMasterUnaffected:
-    # (d) 单 Master 模式 (无选举) _is_leader=True, assign_task 正常。
+    # (d) Single-master mode (no election) has _is_leader=True and assign_task works.
     @pytest.mark.asyncio
     async def test_single_master_assign_task(self, tmp_path):
         m = _make_master(tmp_path)
@@ -300,7 +302,7 @@ class TestSingleMasterUnaffected:
         assert ok is True
         await m.stop()
 
-    # 单 Master 模式收到拉票请求返回 vote_granted=False。
+    # A single master receiving a vote solicitation returns vote_granted=False.
     @pytest.mark.asyncio
     async def test_single_master_vote_rejected(self, tmp_path):
         m = _make_master(tmp_path)
@@ -309,7 +311,7 @@ class TestSingleMasterUnaffected:
         assert resp.vote_granted is False
         await m.stop()
 
-    # 单 Master 模式 _sync_tasks_to_standbys_locked 返回空 (无选举)。
+    # Single-master _sync_tasks_to_standbys_locked returns empty (no election).
     @pytest.mark.asyncio
     async def test_single_master_sync_no_targets(self, tmp_path):
         m = _make_master(tmp_path)
@@ -319,7 +321,7 @@ class TestSingleMasterUnaffected:
         assert targets == []
         await m.stop()
 
-    # 单 Master 模式 /api/ha/sync-tasks 仍可接收 (无选举, receive_synced_tasks 直接合并)。
+    # Single-master /api/ha/sync-tasks still accepts (no election; receive_synced_tasks merges directly).
     @pytest.mark.asyncio
     async def test_single_master_sync_tasks_endpoint(self, tmp_path):
         m = _make_master(tmp_path)
@@ -337,18 +339,18 @@ class TestSingleMasterUnaffected:
         await m.stop()
 
 
-# GAP-1 (Phase C): leader 全状态同步 (nodes/kv/banned) 到 standby, failover 即调度。
+# GAP-1 (Phase C): leader full-state sync (nodes/kv/banned) to standby so failover can schedule immediately.
 class TestHAStateSync:
-    # leader 推 nodes/kv/banned → standby 合并, 持有完整拓扑。
+    # Leader pushes nodes/kv/banned -> standby merges, holding the full topology.
     @pytest.mark.asyncio
     async def test_leader_state_sync_reaches_standby(self, ha_pair):
         m1 = ha_pair["m1"]
         m2 = ha_pair["m2"]
         m1._is_leader = True
         m2._is_leader = False
-        # m1 注册一个节点
+        # m1 registers a node
         await _register_node(m1, "n-sync")
-        # m1 注册一个 KV 缓存
+        # m1 registers a KV cache
         await m1.register_kv_cache(
             KVCacheEntry(
                 cache_id="kv-1",
@@ -358,13 +360,13 @@ class TestHAStateSync:
                 size_mb=128.0,
             )
         )
-        # m1 ban 一个节点
+        # m1 bans a node
         await m1.unregister_node("n-bad", reason="banned")
 
-        # 触发 leader 全状态同步
+        # Trigger the leader full-state sync
         await m1._sync_state_to_standbys()
 
-        # standby (m2) 应持有完整拓扑
+        # standby (m2) should hold the full topology
         assert "n-sync" in m2.nodes
         assert m2.nodes["n-sync"].hostname == "mac1"
         assert m2.nodes["n-sync"].total_memory_gb == 64.0
@@ -372,7 +374,7 @@ class TestHAStateSync:
         assert m2.kv_cache["kv-1"].model_name == "qwen-1b"
         assert m2.is_node_banned("n-bad")
 
-    # receive_synced_state 幂等: 重复推送同状态不重复增长。
+    # receive_synced_state idempotent: re-pushing the same state does not grow counts again.
     @pytest.mark.asyncio
     async def test_receive_synced_state_idempotent(self, tmp_path):
         m = _make_master(tmp_path)
@@ -404,7 +406,7 @@ class TestHAStateSync:
         assert c1["kv"] == 1
         assert c1["banned"] == 1
         c2 = await m.receive_synced_state(state)
-        # 节点/KV 按 key 覆盖仍计 1; ban 取较晚时间, 相等不更新 → 0
+        # Nodes/KV overwrite by key, still counted once; ban keeps the later time, equal values do not update -> 0
         assert c2["nodes"] == 1
         assert c2["kv"] == 1
         assert c2["banned"] == 0
@@ -412,7 +414,8 @@ class TestHAStateSync:
         assert len(m.kv_cache) == 1
         await m.stop()
 
-    # failover 场景: standby 收到状态后, promote 为 leader 可立即调度 (有节点)。
+    # Failover scenario: after receiving state, promoting the standby to leader allows immediate scheduling (it has
+    # nodes).
     @pytest.mark.asyncio
     async def test_state_sync_preserves_standby_topology_on_failover(self, ha_pair):
         m1 = ha_pair["m1"]
@@ -422,18 +425,18 @@ class TestHAStateSync:
         await _register_node(m1, "n-fo")
         await m1._sync_state_to_standbys()
 
-        # 模拟 m1 宕机, m2 提升为 leader
+        # Simulate m1 down, m2 promoted to leader
         m2._is_leader = True
-        # m2 现在持有从 m1 同步来的节点, 可调度
+        # m2 now holds the nodes synced from m1 and can schedule
         online = await m2.get_online_nodes()
         assert any(n.node_id == "n-fo" for n in online)
-        # m2 作为新 leader 可派发任务到同步来的节点
+        # As the new leader, m2 can dispatch tasks to the synced nodes
         task = _task("t-fo")
         task.preferred_node_id = "n-fo"
         ok = await m2.assign_task(task)
         assert ok is True
 
-    # /api/ha/sync-state 端点接收并合并全状态。
+    # The /api/ha/sync-state endpoint receives and merges full state.
     @pytest.mark.asyncio
     async def test_state_sync_endpoint_round_trip(self, ha_pair):
         s2 = ha_pair["s2"]
@@ -462,7 +465,7 @@ class TestHAStateSync:
             assert resp.json()["counts"]["nodes"] == 1
         assert "n-ep" in m2.nodes
 
-    # 单 Master 模式 _build_state_sync_targets 返回空 (无选举)。
+    # Single-master _build_state_sync_targets returns empty (no election).
     @pytest.mark.asyncio
     async def test_single_master_state_sync_no_targets(self, tmp_path):
         m = _make_master(tmp_path)
@@ -470,7 +473,7 @@ class TestHAStateSync:
         assert targets == []
         await m.stop()
 
-    # 非法 status 字符串回退 OFFLINE, 不抛异常。
+    # An invalid status string falls back to OFFLINE without raising.
     @pytest.mark.asyncio
     async def test_state_sync_bad_node_status_falls_back(self, tmp_path):
         m = _make_master(tmp_path)
@@ -486,7 +489,7 @@ class TestHAStateSync:
 
 
 class TestHAVoteEndpoint:
-    # 单 Master /api/ha/vote 返回 vote_granted=False (无选举)。
+    # Single-master /api/ha/vote returns vote_granted=False (no election).
     @pytest.mark.asyncio
     async def test_vote_endpoint_single_master_rejects(self, tmp_path):
         m = _make_master(tmp_path)
@@ -503,7 +506,7 @@ class TestHAVoteEndpoint:
             assert data["vote_granted"] is False
         await m.stop()
 
-    # 配置选举的 master /api/ha/vote 透传到选举管理器。
+    # An election-configured master's /api/ha/vote passes through to the election manager.
     @pytest.mark.asyncio
     async def test_vote_endpoint_with_election(self, tmp_path):
         m = _make_master(tmp_path)
@@ -522,7 +525,7 @@ class TestHAVoteEndpoint:
             assert data["voter_id"] == "master-1"
         await m.stop()
 
-    # /api/ha/vote 非法 payload 返回 422 (P1-10: pydantic 校验接管)。
+    # /api/ha/vote with an invalid payload returns 422 (P1-10: pydantic validation takes over).
     @pytest.mark.asyncio
     async def test_vote_endpoint_bad_payload(self, tmp_path):
         m = _make_master(tmp_path)
@@ -534,6 +537,6 @@ class TestHAVoteEndpoint:
                 json={"term": "not-an-int"},
                 headers=AUTH_HEADERS,
             )
-            # P1-10: pydantic HAVoteRequest.term:int 校验 "not-an-int" → 422 (FastAPI validation)
+            # P1-10: pydantic HAVoteRequest.term:int rejects "not-an-int" -> 422 (FastAPI validation)
             assert resp.status_code == 422
         await m.stop()

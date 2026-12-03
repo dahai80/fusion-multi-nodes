@@ -1,14 +1,14 @@
-# P0-C 跨机真网络 E2E — 真 bind 端口 + 真 HTTP 跨进程 (非 ASGITransport)。
+# P0-C cross-machine real-network E2E — real bound ports + real HTTP across processes (not ASGITransport).
 #
-# 真链: MasterServer 真端口 uvicorn.serve ←→ AgentServer 真端口 uvicorn.serve
-# 两进程级 HTTP (真实 TCP socket), 经 httpx 真网络回连。验:
-# - agent 真注册到 master (经 HTTP /api/nodes/register)
-# - 真任务派发跨 HTTP (master → agent /api/execute)
-# - agent 掉线 → master 标 OFFLINE → 重启重连 → 恢复 ONLINE + 可派
+# Real chain: MasterServer real-port uvicorn.serve ←→ AgentServer real-port uvicorn.serve
+# process-level HTTP (real TCP sockets) reconnecting over the real network via httpx. Verifies:
+# - agent really registers to master (via HTTP /api/nodes/register)
+# - real task dispatch across HTTP (master → agent /api/execute)
+# - agent drop → master marks OFFLINE → restart+reconnect → back ONLINE + dispatchable
 #
-# 非容器: 进程内起真 uvicorn (真端口真 socket), 跨 HTTP 边界通信。
-# 容器 E2E (docker-compose) 见 TestContainerE2E (同文件), skip-gate docker 可用。
-# 免真模型 — FakeBackend (测网络/调度, 非推理正确性)。
+# Non-container: real uvicorn started in-process (real port, real socket), communicating across the HTTP boundary.
+# Container E2E (docker-compose) see TestContainerE2E (same file), skip-gated on docker availability.
+# No real model needed — FakeBackend (tests networking/scheduling, not inference correctness).
 
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ async def _wait_health(url: str, headers: dict, timeout: float = 15.0) -> bool:
     return False
 
 
-# 真端口 master + N agent, 各自 uvicorn.serve 真监听。
+# Real-port master + N agents, each listening via uvicorn.serve.
 class _Cluster:
     def __init__(self):
         self.master_port = _free_port()
@@ -90,7 +90,8 @@ class _Cluster:
         )
         agent = NodeAgent(cfg, backend=FakeBackend())
         agent._dispatch_token = TEST_TOKEN
-        # 测试仅绑 127.0.0.1 → 覆盖注册 IP 为 127.0.0.1 (否则上报真 LAN IP, master 回连失败)。
+        # test binds 127.0.0.1 only → override the advertised registration IP to 127.0.0.1 (otherwise it reports the
+        # real LAN IP and master callback fails).
         agent._get_local_ip = lambda: "127.0.0.1"
         aserver = AgentServer(agent=agent, shared_token=TEST_TOKEN)
         aserver._approval_manager = None
@@ -100,7 +101,8 @@ class _Cluster:
         return agent
 
     async def _serve(self) -> None:
-        # 起 master 后台循环 (健康检查/超时标 OFFLINE/重试) — MasterServer.start 只起 uvicorn。
+        # start master background loops (health check / timeout marks OFFLINE / retry) — MasterServer.start only starts
+        # uvicorn.
         await self.master.start(with_server=False, with_mdns=False)
         mtask = asyncio.create_task(self.mserver.start(host="127.0.0.1", port=self.master_port))
         self._serve_tasks.append(mtask)
@@ -117,7 +119,8 @@ class _Cluster:
                 {"Authorization": f"Bearer {TEST_TOKEN}"},
             )
             assert ok, f"agent {agent.config.node_id} 真端口未就绪"
-            # 起 agent 注册 + 心跳循环 (server 已手动起, with_server=False 避免重复绑端口)。
+            # start agent registration + heartbeat loop (server already started manually, with_server=False avoids
+            # double port bind).
             agent._running = True
             await agent.report_hardware()
             agent._heartbeat_task = asyncio.create_task(agent._heartbeat_loop())
@@ -126,7 +129,7 @@ class _Cluster:
         for i in range(n_agents):
             self._add_agent(f"agent-{i}")
         await self._serve()
-        # agent 经 HTTP 自注册到 master; 等注册 + 心跳生效。
+        # agent self-registers to master over HTTP; wait for registration + heartbeat to take effect.
         await self._wait_online(n_agents)
 
     async def _wait_online(self, expect: int, timeout: float = 20.0) -> None:
@@ -153,7 +156,8 @@ class _Cluster:
 
 @pytest.fixture
 async def cluster():
-    # 测试仅绑 127.0.0.1; 产品 SSRF 防护拒环回 — 测试放行环回 (测网络/调度, 非 SSRF)。
+    # test binds 127.0.0.1 only; production SSRF guard rejects loopback — tests allow it (testing
+    # networking/scheduling, not SSRF).
     with (
         patch("fusion_multi_node.utils.auth.is_safe_peer_host", return_value=True),
         patch("fusion_multi_node.master.cluster_master.is_safe_peer_host", return_value=True),
@@ -164,11 +168,11 @@ async def cluster():
         await c.stop()
 
 
-# 真端口 + 真 HTTP 跨进程 E2E。
+# real-port + real HTTP cross-process E2E.
 class TestRealNetworkE2E:
     @pytest.mark.asyncio
     async def test_real_register_cross_http(self, cluster):
-        # agent 经真 HTTP 注册到 master (非 ASGITransport, 真 socket)。
+        # agent registers to master over real HTTP (not ASGITransport, real socket).
         assert len(cluster.master.nodes) == 2, "两 agent 须经真 HTTP 注册"
         for nid in ("agent-0", "agent-1"):
             assert nid in cluster.master.nodes
@@ -176,7 +180,7 @@ class TestRealNetworkE2E:
 
     @pytest.mark.asyncio
     async def test_real_task_dispatch_cross_http(self, cluster):
-        # 提交任务经 master:11452 真 HTTP → 派发到 agent 真 HTTP /api/execute。
+        # submit task via master:11452 real HTTP → dispatched to agent's real HTTP /api/execute.
         async with httpx.AsyncClient(timeout=15.0) as c:
             resp = await c.post(
                 f"http://127.0.0.1:{cluster.master_port}/api/tasks/submit",
@@ -193,7 +197,7 @@ class TestRealNetworkE2E:
         assert resp.status_code in (200, 202), f"提交失败: {resp.status_code} {resp.text}"
         tid = resp.json()["task_id"]
 
-        # 等派发 + FakeBackend 完成。
+        # wait for dispatch + FakeBackend completion.
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             t = cluster.master.tasks.get(tid)
@@ -206,18 +210,19 @@ class TestRealNetworkE2E:
 
     @pytest.mark.asyncio
     async def test_node_drop_then_reconnect(self, cluster):
-        # 停 agent-0 → master 心跳超时标 OFFLINE → 重启 agent-0 → 重连恢复 ONLINE + 可派。
+        # stop agent-0 → master heartbeat timeout marks OFFLINE → restart agent-0 → reconnect restores ONLINE +
+        # dispatchable.
         dropped = cluster.agents[0]
         dropped_id = dropped.config.node_id
         dropped_port = dropped.config.agent_port
 
-        # 停掉 agent-0 的 server + 心跳。
+        # stop agent-0's server + heartbeat.
         await cluster.aservers[0].stop()
         dropped._running = False
         if dropped._heartbeat_task and not dropped._heartbeat_task.done():
             dropped._heartbeat_task.cancel()
 
-        # 等心跳超时 → OFFLINE (heartbeat_timeout=6.0)。
+        # wait for heartbeat timeout → OFFLINE (heartbeat_timeout=6.0).
         deadline = time.monotonic() + 15.0
         went_offline = False
         while time.monotonic() < deadline:
@@ -228,7 +233,7 @@ class TestRealNetworkE2E:
             await asyncio.sleep(0.5)
         assert went_offline, f"掉线节点 {dropped_id} 未被标 OFFLINE"
 
-        # 重启 agent-0 — 新 agent 实例同端口自注册回 master。
+        # restart agent-0 — a new agent instance self-registers back to master on the same port.
         cfg = AgentConfig(
             node_id=dropped_id,
             master_host="127.0.0.1",
@@ -252,12 +257,12 @@ class TestRealNetworkE2E:
                 {"Authorization": f"Bearer {TEST_TOKEN}"},
             )
             assert ok, "重连 agent 真端口未就绪"
-            # 注册 + 起心跳循环 (否则 health check 再次超时标 OFFLINE)。
+            # register + start heartbeat loop (otherwise health check times out again and marks OFFLINE).
             new_agent._running = True
             await new_agent.report_hardware()
             hb_task = asyncio.create_task(new_agent._heartbeat_loop())
 
-            # 等重连 → ONLINE。
+            # wait for reconnect → ONLINE.
             deadline = time.monotonic() + 15.0
             reconnected = False
             while time.monotonic() < deadline:
@@ -268,7 +273,7 @@ class TestRealNetworkE2E:
                 await asyncio.sleep(0.5)
             assert reconnected, f"重连节点 {dropped_id} 未恢复 ONLINE"
 
-            # 恢复可派 — 提交任务, agent-0 应能接到。
+            # dispatchable again — submit a task, agent-0 should receive it.
             async with httpx.AsyncClient(timeout=15.0) as c:
                 resp = await c.post(
                     f"http://127.0.0.1:{cluster.master_port}/api/tasks/submit",
@@ -309,17 +314,17 @@ def _docker_available() -> bool:
         return False
 
 
-# compose 需要 FUSION_MLX_API_KEY env (真推理密钥); CI 无此 env, 跳过容器 E2E。
+# compose requires the FUSION_MLX_API_KEY env (real inference key); CI lacks it, container E2E skipped.
 _skip_no_docker = pytest.mark.skipif(
     not _docker_available() or not os.environ.get("FUSION_MLX_API_KEY"),
     reason="docker 不可用或未设 FUSION_MLX_API_KEY (需 Docker Desktop 运行 + 镜像 + 真推理密钥)",
 )
 
 
-# docker-compose 真 1 Master + N Agent 跨容器 HTTP E2E。skip-gate docker。
+# docker-compose real 1 Master + N Agent cross-container HTTP E2E. Skip-gated on docker.
 #
-# 起 compose (master:11452 + 2 agent), 验跨容器注册 + 派发, 完成后 down。
-# 依赖镜像 fusion-multi-node:latest 已 build (docker compose build)。
+# start compose (master:11452 + 2 agents), verify cross-container registration + dispatch, then down.
+# Requires image fusion-multi-node:latest already built (docker compose build).
 #
 class TestContainerE2E:
     @pytest.mark.asyncio
@@ -342,7 +347,7 @@ class TestContainerE2E:
         )
         assert up.returncode == 0, f"compose up 失败: {up.stderr.decode()[:500]}"
         try:
-            # 等 master 健康 + 2 agent 注册 (跨容器真 HTTP)。
+            # wait for master health + 2 agents registered (cross-container real HTTP).
             ok = await _wait_health(
                 "http://127.0.0.1:11452/api/health", {"Authorization": f"Bearer {token}"}, timeout=60.0
             )
@@ -366,7 +371,7 @@ class TestContainerE2E:
                 await asyncio.sleep(1.0)
             assert registered >= 2, f"跨容器注册节点不足: 期望 2, 实际 {registered}"
 
-            # 跨容器派发 (经 host:11452 → 容器内 agent)。
+            # cross-container dispatch (via host:11452 → in-container agent).
             async with httpx.AsyncClient(timeout=30.0) as c:
                 resp = await c.post(
                     "http://127.0.0.1:11452/api/tasks/submit",

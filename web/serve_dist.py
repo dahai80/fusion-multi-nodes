@@ -1,14 +1,14 @@
-# #95 生产静态服务: 常驻托管 web/dist + 同源 /api 反代到 cluster master。
+# #95 Production static server: long-running host for web/dist + same-origin /api reverse proxy to the cluster master.
 #
-# 嵌入模式 (gateway /shell/fusion-multi-nodes/) 链路:
-# browser → :11432 gateway /shell proxy → 本服务 :11472
-# - 静态文件: dist 根 (base "./" + hash router, 无 SPA fallback 需求)
-# - /api/*: 反代 master (FUSION_MULTINODE_PORT, 默认 11452), 注入
-# Bearer cluster_token (~/.fusion/multi-node/.cluster_token) — modules
-# api_key 未配时 gateway 剥 Authorization, master BearerAuthMiddleware
-# 拒裸请求; 本服务统一补 token, bundle 无秘密。
+# Embedded mode (gateway /shell/fusion-multi-nodes/) chain:
+# browser → :11432 gateway /shell proxy → this service :11472
+# - Static files: dist root (base "./" + hash router, no SPA fallback needed)
+# - /api/*: reverse proxy to master (FUSION_MULTINODE_PORT, default 11452), injecting
+# Bearer cluster_token (~/.fusion/multi-node/.cluster_token) — when modules
+# have no api_key configured, the gateway strips Authorization and master's
+# BearerAuthMiddleware rejects bare requests; this service injects the token uniformly, no secrets in the bundle.
 #
-# 仅 stdlib, 无依赖。启动: start.sh start-web (nohup 常驻)。
+# stdlib only, no dependencies. Start: start.sh start-web (nohup, long-running).
 #!/usr/bin/env python3
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ TOKEN_FILE = Path(
         str(Path.home() / ".fusion" / "multi-node" / ".cluster_token"),
     )
 )
-# master 健康端点豁免鉴权; 其余 /api/* 均需 Bearer。
+# master health endpoint is auth-exempt; all other /api/* require Bearer.
 MASTER_HEALTH_PATHS = {"/api/health"}
 
 
@@ -97,7 +97,7 @@ class Handler(BaseHTTPRequestHandler):
             rel = "index.html"
         candidate = (DIST_DIR / rel).resolve()
         if not str(candidate).startswith(str(DIST_DIR)) or not candidate.is_file():
-            # hash router: 非文件路径一律回落 index.html (仅 GET 导航)
+            # hash router: non-file paths always fall back to index.html (GET navigation only)
             candidate = DIST_DIR / "index.html"
         ctype = mimetypes.guess_type(str(candidate))[0] or "application/octet-stream"
         try:

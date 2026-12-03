@@ -1,14 +1,14 @@
-# Circuit Breaker 熔断器。
+# Circuit breaker.
 #
-# 防止故障节点拖垮整个集群:
-# - CLOSED: 正常状态，请求放行
-# - OPEN: 熔断状态，请求直接拒绝
-# - HALF_OPEN: 半开状态，放行探测请求
+# Prevents a faulty node from dragging down the whole cluster:
+# - CLOSED: normal state, requests pass through
+# - OPEN: tripped state, requests are rejected outright
+# - HALF_OPEN: half-open state, probe requests allowed
 #
-# 参数:
-# - failure_threshold: 连续失败次数阈值（默认 5）
-# - recovery_timeout: 熔断恢复超时（默认 30s）
-# - half_open_max: 半开状态最大放行数（默认 1）
+# Parameters:
+# - failure_threshold: consecutive failure threshold (default 5)
+# - recovery_timeout: recovery timeout (default 30s)
+# - half_open_max: max allowed probes in half-open state (default 1)
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ class CircuitState(Enum):
     HALF_OPEN = "half_open"
 
 
-# 熔断器 — 保护集群免受故障节点拖垮。
+# Circuit breaker — protects the cluster from faulty nodes.
 class CircuitBreaker:
     def __init__(
         self,
@@ -47,7 +47,7 @@ class CircuitBreaker:
         self._total_calls = 0
         self._total_failures = 0
 
-    # 当前状态（可能触发状态转换）。
+    # Current state (may trigger a state transition).
     @property
     def state(self) -> CircuitState:
         if self._state == CircuitState.OPEN and time.time() - self._last_failure_time >= self.recovery_timeout:
@@ -64,7 +64,7 @@ class CircuitBreaker:
     def is_closed(self) -> bool:
         return self.state == CircuitState.CLOSED
 
-    # 是否允许请求通过。
+    # Whether a request is allowed through.
     def allow_request(self) -> bool:
         self._total_calls += 1
         current = self.state
@@ -79,7 +79,7 @@ class CircuitBreaker:
         else:
             return False
 
-    # 记录成功。
+    # Record success.
     def record_success(self) -> None:
         self._success_count += 1
         if self._state == CircuitState.HALF_OPEN:
@@ -89,7 +89,7 @@ class CircuitBreaker:
         elif self._state == CircuitState.CLOSED:
             self._failure_count = 0
 
-    # 记录失败。
+    # Record failure.
     def record_failure(self) -> None:
         self._failure_count += 1
         self._total_failures += 1
@@ -103,7 +103,7 @@ class CircuitBreaker:
                 self._state = CircuitState.OPEN
                 logger.warning(f"熔断器 [{self.name}] CLOSED → OPEN (连续 {self._failure_count} 次失败)")
 
-    # 手动重置熔断器。
+    # Manually reset the circuit breaker.
     def reset(self) -> None:
         self._state = CircuitState.CLOSED
         self._failure_count = 0

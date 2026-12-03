@@ -1,8 +1,8 @@
-# S3 负载/压测基线测试 — 并发任务派发吞吐 / 尾延迟 / 无丢失。
+# S3 load/stress baseline tests — concurrent dispatch throughput / tail latency / zero loss.
 #
-# 调度层压测 (免真模型): N 节点集群 + FakeInferenceBackend, 并发提交 M 任务,
-# 测派发吞吐 (task/s), 尾延迟 (p95/p99 completed_at - started_at), 无丢失
-# (全部 COMPLETED, 无 FAILED/丢失)。派发走真 ASGI 路由 (PortRoutingTransport)。
+# Scheduling-layer stress (no real model): N-node cluster + FakeInferenceBackend, M tasks submitted concurrently,
+# measuring dispatch throughput (task/s), tail latency (p95/p99 of completed_at - started_at), zero loss
+# (all COMPLETED, no FAILED/loss). Dispatch goes over real ASGI routes (PortRoutingTransport).
 
 from __future__ import annotations
 
@@ -23,11 +23,11 @@ logger = logging.getLogger(__name__)
 TEST_TOKEN = "test-cluster-token"
 AUTH_HEADERS = {"Authorization": f"Bearer {TEST_TOKEN}"}
 
-# 四节点集群端口 (transport 按端口路由, 不真实监听)
+# Four-node cluster ports (transport routes by port, nothing actually listens)
 NODE_PORTS = {"n1": 22445, "n2": 22446, "n3": 22447, "n4": 22448}
 
 
-# 零延迟假后端 — 压测调度器派发链路, 非模型推理。
+# Zero-latency fake backend — stresses the scheduler dispatch chain, not model inference.
 class FastBackend(InferenceBackend):
     def __init__(self, node_id: str):
         self._node_id = node_id
@@ -54,7 +54,7 @@ class FastBackend(InferenceBackend):
         return True
 
 
-# 按 URL 端口路由到对应 agent ASGI app。
+# Route by URL port to the corresponding agent ASGI app.
 class PortRoutingTransport(AsyncBaseTransport):
     def __init__(self, port_to_app: dict[int, Any]):
         self._port_to_app = port_to_app
@@ -79,7 +79,7 @@ class PortRoutingTransport(AsyncBaseTransport):
             await c.aclose()
 
 
-# 起 master + 四节点 agent, SSRF 测试内放行 127.0.0.1。
+# Start master + four node agents, SSRF allow 127.0.0.1 in-test.
 @pytest.fixture
 async def stress_cluster(monkeypatch):
     monkeypatch.setattr(
@@ -90,27 +90,30 @@ async def stress_cluster(monkeypatch):
         "fusion_multi_node.master.cluster_master.build_safe_url",
         lambda scheme, host, port, path: f"{scheme}://{host}:{port}{path}",
     )
-    # 压测放开 agent 限流: 默认 30 req/min 会 429 拦并发派发。
-    # AgentServer 构造时建 InMemoryRateLimiter 实例并交中间件; 构造后改实例
-    # _max/_window (中间件持同一引用, 改实例即生效)。
+    # Lift agent rate limiting for the stress test: the 30 req/min default would 429 concurrent dispatches.
+    # AgentServer creates the InMemoryRateLimiter at construction and hands it to middleware; after construction mutate
+    # the instance's
+    # _max/_window (middleware holds the same reference, so mutating the instance takes effect immediately).
     backends: dict[str, FastBackend] = {}
     port_to_app: dict[int, Any] = {}
     for nid, port in NODE_PORTS.items():
         backend = FastBackend(nid)
         agent = NodeAgent(
-            # P1-18: 压测放开 agent 本地并发槽 (默认 4), 与 master max_tasks=200 对齐, 测调度吞吐非容量上限。
+            # P1-18: lift the agent local concurrency slots (default 4) for the stress test, aligning with master
+            # max_tasks=200 — measuring scheduling throughput, not capacity ceilings.
             config=AgentConfig(node_id=nid, cluster_token=TEST_TOKEN, agent_port=port, max_tasks=200),
             backend=backend,
         )
         server = AgentServer(agent=agent, shared_token=TEST_TOKEN)
-        server._rate_limiter._max = 100000  # 压测放开限流 (默认 30 req/min)
+        server._rate_limiter._max = 100000  # Lift rate limiting for the stress test (30 req/min default)
         server._rate_limiter._window = 1.0
         backends[nid] = backend
         port_to_app[port] = server.app
 
     routing_transport = PortRoutingTransport(port_to_app)
     master = ClusterMaster(heartbeat_timeout=60.0)
-    # P1-H: 压测测调度吞吐非租户配额 → 关闭配额 (0=不限), 否则单租户被限 4 并发。
+    # P1-H: the stress test measures scheduling throughput, not tenant quota -> disable the quota (0=unlimited);
+    # otherwise a single tenant caps at 4 concurrent.
     master.configure_scheduling(0)
     master._dispatch_token = TEST_TOKEN
 
@@ -119,7 +122,7 @@ async def stress_cluster(monkeypatch):
 
     monkeypatch.setattr(master, "_get_dispatch_http", _fake_dispatch_http)
 
-    # 注册四节点 (直接 register_node, 免 HTTP 注册开销)
+    # Register four nodes (direct register_node, skipping HTTP registration overhead)
     for nid, port in NODE_PORTS.items():
         from fusion_multi_node.master import NodeInfo
 
@@ -133,7 +136,8 @@ async def stress_cluster(monkeypatch):
                 available_memory_gb=48.0,
                 cpu_cores=12,
                 gpu_cores=30,
-                max_tasks=200,  # 压测放开并发槽 (测调度吞吐, 非容量上限)
+                max_tasks=200,  # Lift
+                # concurrency slots for the stress test (measuring scheduling throughput, not capacity ceilings)
             )
         )
 
@@ -144,7 +148,7 @@ async def stress_cluster(monkeypatch):
         await routing_transport.aclose()
 
 
-# 等所有派发后台任务结束。
+# Wait for all dispatch background tasks to finish.
 async def _drain(master: ClusterMaster, timeout_s: float = 15.0) -> None:
     for _ in range(int(timeout_s * 20)):
         pending = [t for t in master._dispatch_tasks.values() if not t.done()]
@@ -153,14 +157,14 @@ async def _drain(master: ClusterMaster, timeout_s: float = 15.0) -> None:
         await asyncio.sleep(0.05)
 
 
-# S3 调度层压测基线 — 吞吐 / 尾延迟 / 无丢失。
+# S3 scheduling-layer stress baseline — throughput / tail latency / zero loss.
 class TestLoadStress:
-    # 并发 40 任务 (单节点 DATA) 全部 COMPLETED, 无丢失/无 FAILED。
+    # 40 concurrent tasks (single-node DATA) all COMPLETED, no loss / no FAILED.
     #
-    # 基线断言 (非阈值卡死, 记录基线值供回归对比):
-    # - 全部 COMPLETED (lost == 0, failed == 0)
-    # - 每任务派发到达一节点 (backend 总调用 == 40)
-    # - 派发吞吐 > 20 task/s (调度器自身非瓶颈)
+    # Baseline assertions (not hard thresholds; baseline values recorded for regression comparison):
+    # - All COMPLETED (lost == 0, failed == 0)
+    # - Each task dispatched to exactly one node (total backend calls == 40)
+    # - Dispatch throughput > 20 task/s (the scheduler itself is not the bottleneck)
     #
     @pytest.mark.asyncio
     async def test_concurrent_dispatch_no_loss(self, stress_cluster):
@@ -182,7 +186,7 @@ class TestLoadStress:
 
         loop = asyncio.get_event_loop()
         t0 = loop.time()
-        # 并发提交 (assign_task 持锁, 但 select_nodes + 派发 fire-and-forget)
+        # Concurrent submission (assign_task holds the lock, but select_nodes + dispatch are fire-and-forget)
         results = await asyncio.gather(*[master.assign_task(t) for t in tasks])
         ok_count = sum(1 for r in results if r)
         await _drain(master)
@@ -205,11 +209,12 @@ class TestLoadStress:
         assert completed == n_tasks, f"完成数不匹配: {completed}/{n_tasks}"
         assert total_backend_calls == n_tasks, f"backend 调用数 != 任务数: {total_backend_calls}/{n_tasks}"
 
-    # 派发延迟尾部分布 — p95 < 5.0s, p99 < 8.0s (单节点 DATA, 免真模型)。
+    # Dispatch latency tail — p95 < 5.0s, p99 < 8.0s (single-node DATA, no real model).
     #
-    # 记录基线: completed_at - started_at 包含 select_nodes + httpx 派发 + backend
-    # (零延迟) + finalize + _drain 0.05s 轮询粒度。卡死阈值防回归恶化 (串行化
-    # 退化时 p95 会冲到数十秒), 不卡绝对最优 — 阈值留机器负载余量。
+    # Baseline: completed_at - started_at includes select_nodes + httpx dispatch + backend
+    # (zero latency) + finalize + the 0.05s _drain polling granularity. Hard thresholds guard against regression
+    # (serialized
+    # degradation pushes p95 into tens of seconds), not absolute optimum — thresholds leave headroom for machine load.
     #
     @pytest.mark.asyncio
     async def test_dispatch_latency_tail(self, stress_cluster):
@@ -251,10 +256,11 @@ class TestLoadStress:
         assert p95 < 5.0, f"p95 派发延迟过高: {p95:.3f}s"
         assert p99 < 8.0, f"p99 派发延迟过高: {p99:.3f}s"
 
-    # DATA 并行 (两节点两 shard) 并发 20 任务 — 吞吐 > 3.0 task/s, 无丢失。
+    # DATA parallel (two nodes, two shards) with 20 concurrent tasks — throughput > 3.0 task/s, zero loss.
     #
-    # 验证多节点派发在并发压力下不丢任务、不串行化退化 (串行化退化吞吐
-    # 会跌到 <1 task/s)。阈值留机器负载余量, 不卡绝对最优。
+    # Verifies multi-node dispatch loses no tasks under concurrent load and does not degrade into serialization
+    # (serialized
+    # throughput falls below 1 task/s). Thresholds leave headroom for machine load, not absolute optimum.
     #
     @pytest.mark.asyncio
     async def test_data_parallel_throughput(self, stress_cluster):

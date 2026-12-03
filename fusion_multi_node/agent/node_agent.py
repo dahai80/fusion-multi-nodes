@@ -1,16 +1,17 @@
-# Node Agent — 每台 Mac 必须部署的节点代理。
+# Node Agent — node agent deployed on every Mac.
 #
-# 核心职责：
-# - 与本机 fusion-desk 深度绑定
-# - 上报本机硬件、进程、显存占用
-# - 转发 Master 下发任务给本地 fusion-mlx
-# - 本地插件网关
-# - 分布式通信适配层
-# - 本地故障上报
+# Core responsibilities:
+# - Deep integration with local fusion-desk
+# - Report local hardware, processes, VRAM usage
+# - Forward Master-dispatched tasks to local fusion-mlx
+# - Local plugin gateway
+# - Distributed communication adapter layer
+# - Local fault reporting
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import platform
@@ -37,10 +38,10 @@ from fusion_multi_node.utils.auth import is_safe_path_segment
 logger = logging.getLogger(__name__)
 
 
-# 推理后端协议 — 解耦 Agent 对 fusion-mlx 的硬依赖。
+# Inference backend protocol — decouples the Agent's hard dependency on fusion-mlx.
 #
-# 默认实现 FusionMLXBackend 通过 HTTP 调用本地 fusion-mlx；
-# 可替换为其他推理引擎（vLLM、TGI 等），只需实现 chat / embed 接口。
+# Default implementation FusionMLXBackend calls local fusion-mlx over HTTP;
+# swappable with other inference engines (vLLM, TGI, etc.) — just implement chat / embed.
 #
 class InferenceBackend:
     async def chat(
@@ -65,11 +66,11 @@ class InferenceBackend:
         raise NotImplementedError
 
 
-# 默认推理后端 — 通过 HTTP 调用本地 fusion-mlx (OpenAI-compatible API)。
+# Default inference backend — calls local fusion-mlx over HTTP (OpenAI-compatible API).
 #
-# P3: 除 /v1/chat/completions 外, 接上游 /distributed/* (#621) 真实张量
-# PIPELINE — load_shard 注册层分片, pipeline_step 跑层前向, 激活 b64.npy 跨节点。
-# /distributed/* 受 fusion-mlx api_key 保护 (Bearer), 与集群 cluster_token 不同源。
+# P3: beyond /v1/chat/completions, wires upstream /distributed/* (#621) real-tensor
+# PIPELINE — load_shard registers layer shards, pipeline_step runs layer forward, activations b64.npy cross-node.
+# /distributed/* is protected by fusion-mlx api_key (Bearer), distinct from the cluster cluster_token.
 #
 class FusionMLXBackend(InferenceBackend):
     def __init__(
@@ -82,12 +83,12 @@ class FusionMLXBackend(InferenceBackend):
         env_url = os.environ.get("FUSION_MLX_URL")
         self._base_url = (env_url or base_url).rstrip("/")
         self._timeout = timeout
-        # 显式 api_key 优先 (确定性, Rule 5); 未显式传则回落 fusion_core 单点解析 (#89)。
+        # Explicit api_key wins (deterministic, Rule 5); falls back to fusion_core resolution (#89) if not passed.
         self._api_key = api_key or client_key()
         self._client: httpx.AsyncClient | None = None
-        # GAP-6 客户端限流: 429 退避重试。默认 PacerConfig (3 次, 指数退避, 10s 预算)。
-        # 上游 fusion-mlx --rate-limit 限流 (#635 已修: 0 默认关, 显式上限仍 429);
-        # 旧实现 429 一律 raise_for_status → 节点被误判逻辑错误 ban (GAP-6 审计 §7)。
+        # GAP-6 client rate limiting: backoff retry on 429. Default PacerConfig (3 attempts, exp backoff, 10s budget).
+        # Upstream fusion-mlx --rate-limit throttling (#635 fixed: 0 disables, explicit cap still 429);
+        # old code raised on every 429 → node misjudged as logic error and banned (GAP-6 audit §7).
         self._pacer = pacer or PacerConfig()
 
     async def _get_client(self) -> httpx.AsyncClient:
@@ -97,24 +98,24 @@ class FusionMLXBackend(InferenceBackend):
 
     @property
     def base_url(self) -> str:
-        # 暴露解析后的 base_url (含 FUSION_MLX_URL env 覆盖) — deep-health / readiness
-        # 探测据此拼 /v1/models URL, 不再回退 localhost:{fusion_mlx_port} (issue #60)。
+        # Expose resolved base_url (incl. FUSION_MLX_URL env override) — deep-health / readiness
+        # probes build the /v1/models URL from this, no longer falling back to localhost:{fusion_mlx_port} (issue #60).
         return self._base_url
 
     @property
     def api_key(self) -> str:
-        # 暴露解析后的 api_key (含 fusion_core client_key env 链) — deep-health / readiness
-        # /v1/models 探测须带 Bearer, fusion-mlx 启用 api_key 时无头恒 401 (issue #60)。
+        # Expose resolved api_key (incl. fusion_core client_key env chain) — deep-health / readiness
+        # /v1/models probe must carry Bearer; without it fusion-mlx with api_key enabled always 401s (issue #60).
         return self._api_key
 
-    # fusion-mlx /distributed/* 鉴权头 — api_key Bearer。
+    # fusion-mlx /distributed/* auth header — api_key Bearer.
     def _dist_headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
         return headers
 
-    # 上游 /distributed/load_shard — 注册模型层分片, 返回 shard_id。
+    # Upstream /distributed/load_shard — registers model layer shard, returns shard_id.
     async def load_shard(
         self,
         model_id: str,
@@ -137,7 +138,7 @@ class FusionMLXBackend(InferenceBackend):
         resp.raise_for_status()
         return resp.json()
 
-    # 上游 /distributed/pipeline_step — 跑分片层前向, 返回 hidden_states b64.npy。
+    # Upstream /distributed/pipeline_step — runs shard layer forward, returns hidden_states b64.npy.
     async def pipeline_step(
         self,
         shard_id: str,
@@ -160,7 +161,7 @@ class FusionMLXBackend(InferenceBackend):
         resp.raise_for_status()
         return resp.json()
 
-    # 上游 /distributed/shards/{id} DELETE — 释放分片 (E2E 清理)。
+    # Upstream /distributed/shards/{id} DELETE — releases the shard (E2E cleanup).
     async def drop_shard(self, shard_id: str) -> dict[str, Any]:
         client = await self._get_client()
         req = client.build_request(
@@ -178,9 +179,9 @@ class FusionMLXBackend(InferenceBackend):
         hidden_states: str,
         max_tokens: int = 1,
     ) -> dict[str, Any]:
-        # H1 PIPELINE 出 token — forward 链末段 hidden_states 经 lm_head 解码出 token。
-        # 上游 fusion-mlx /distributed/decode 端点 issue #630 未落地时返 404,
-        # 调用方 (pipeline_inference) 须 catch 后 fallback 返隐藏状态 + 标记。
+        # H1 PIPELINE token output — tail-of-forward-chain hidden_states decoded to tokens via lm_head.
+        # Returns 404 while the upstream fusion-mlx /distributed/decode endpoint (issue #630) is not implemented;
+        # the caller (pipeline_inference) must catch and fall back to hidden states + marker.
         body = {
             "shard_id": shard_id,
             "hidden_states": hidden_states,
@@ -211,9 +212,9 @@ class FusionMLXBackend(InferenceBackend):
             **kwargs,
         }
         client = await self._get_client()
-        # /v1/* 同样受 fusion-mlx api_key 保护 (Bearer), 与 /distributed/* 同源。
-        # 原实现漏带 Authorization → 任何启用 auth 的 fusion-mlx 推理一律 401。
-        # GAP-6: 429 经 dispatch_with_pacing 退避重试, 不再直接 raise_for_status 误 ban。
+        # /v1/* is likewise protected by fusion-mlx api_key (Bearer), same origin as /distributed/*.
+        # Old code omitted Authorization → any auth-enabled fusion-mlx inference always 401'd.
+        # GAP-6: 429 retries with backoff via dispatch_with_pacing, no longer mis-banning via raise_for_status.
         url = f"{self._base_url}/v1/chat/completions"
         resp = await dispatch_with_pacing(
             lambda: client.post(url, json=payload, headers=self._dist_headers()),
@@ -230,7 +231,7 @@ class FusionMLXBackend(InferenceBackend):
     ) -> dict[str, Any]:
         payload = {"model": model, "input": input_text, **kwargs}
         client = await self._get_client()
-        # GAP-6: 429 退避重试 (同 chat)。
+        # GAP-6: 429 backoff retry (same as chat).
         url = f"{self._base_url}/v1/embeddings"
         resp = await dispatch_with_pacing(
             lambda: client.post(url, json=payload, headers=self._dist_headers()),
@@ -242,7 +243,7 @@ class FusionMLXBackend(InferenceBackend):
     async def health(self) -> bool:
         try:
             client = await self._get_client()
-            # /v1/models 须带 api_key Bearer — fusion-mlx 启用鉴权时无头恒 401 (issue #60)。
+            # /v1/models must carry api_key Bearer — fusion-mlx with auth enabled always 401s without it (issue #60).
             resp = await client.get(f"{self._base_url}/v1/models", timeout=3.0, headers=self._dist_headers())
             return resp.status_code == 200
         except Exception:
@@ -253,44 +254,46 @@ class FusionMLXBackend(InferenceBackend):
             await self._client.aclose()
 
 
-# 节点代理配置。
+# Node agent configuration.
 @dataclass
 class AgentConfig:
     node_id: str = ""
     master_host: str = "localhost"
     master_port: int = 11452
-    # P2: agent server 绑定地址 — 多机部署需绑定可路由 IP/0.0.0.0, 否则 Master 无法回连 /api/execute。
-    # 默认 127.0.0.1 (单机/测试); 多机经 CLI --host 或 start.sh AGENT_HOST 覆盖。
+    # P2: agent server bind address — multi-machine deploys need a routable IP/0.0.0.0,
+    # else Master cannot call back /api/execute.
+    # Default 127.0.0.1 (single machine/tests); multi-machine overrides via CLI --host or start.sh AGENT_HOST.
     agent_host: str = "127.0.0.1"
     agent_port: int = 11458
     fusion_desk_port: int = 9000
     fusion_mlx_port: int = 11434
-    # P3: fusion-mlx /distributed/* 鉴权 api_key (与集群 cluster_token 不同源)。
-    # 空 = /distributed 路由 401; 生产填 fusion-mlx settings.auth.api_key, 测试用 env。
+    # P3: fusion-mlx /distributed/* auth api_key (distinct from cluster cluster_token).
+    # Empty = /distributed routes 401; production fills fusion-mlx settings.auth.api_key, tests use env.
     fusion_mlx_api_key: str = ""
     heartbeat_interval: float = 3.0
     report_interval: float = 15.0
     cluster_token: str = ""
-    # 单节点并发任务上限 — Master 据此 gate 派发 (active_tasks >= max_tasks 不派)。
-    # 默认 4; 容器/裸机多并发压测经 FUSION_AGENT_MAX_TASKS env 调高。
+    # Per-node concurrent task cap — Master gates dispatch on it (no dispatch when active_tasks >= max_tasks).
+    # Default 4; container/bare-metal concurrency stress tests raise it via FUSION_AGENT_MAX_TASKS env.
     max_tasks: int = 4
-    # P2-9 (审计 §6.2): 子进程插件 per-task 资源限制 (仅 SandboxExecutor 子进程, 非主推理进程)。
-    # 默认 0 = 不限 (不误杀单长跑 agent; 推理资源在 fusion-mlx 侧)。
-    # operator 设 >0 → 起子进程插件时经 preexec_fn 把 RLIMIT_AS/RLIMIT_CPU 加到子进程。
-    # 0 不限: 保既有行为, 主推理路径不 setrlimit (维持现状)。
+    # P2-9 (audit §6.2): subprocess plugin per-task resource limits (SandboxExecutor subprocesses only,
+    # not the main inference process).
+    # Default 0 = unlimited (no accidental kill of a single long-running agent; inference resources live in fusion-mlx).
+    # operator sets >0 → subprocess plugins get RLIMIT_AS/RLIMIT_CPU applied via preexec_fn.
+    # 0 unlimited: preserves existing behavior, main inference path never setrlimit (status quo).
     task_mem_limit_mb: int = 0
     task_cpu_quota: int = 0
-    # #63/#65: 节点角色 — worker(默认)/general/heavy。heavy 节点亲和 heavy 任务 + pipeline shard 派发。
+    # #63/#65: node role — worker(default)/general/heavy. Heavy nodes get heavy-task affinity + pipeline shard dispatch.
     node_role: str = "worker"
-    # #79: 节点广告的测试驱动/能力清单 (逗号分隔 env FUSION_NODE_DRIVERS)。
-    # select_nodes 据 required_capability 匹配 tags 或 drivers — 未广告的驱动不派该节点。
+    # #79: test driver/capability list advertised by the node (comma-separated env FUSION_NODE_DRIVERS).
+    # select_nodes matches tags or drivers on required_capability — unadvertised drivers never get those tasks.
     drivers: list[str] = field(default_factory=list)
-    # #79: 测试执行开关 (env FUSION_NODE_TEST_EXEC, 默认 "0"=关)。开 → 追加 "test" 到 drivers
-    # 且 execute_task 接受 task_type="test"。关 → 不广告 "test" + 派发即拒 (纵深防御)。
+    # #79: test execution switch (env FUSION_NODE_TEST_EXEC, default "0"=off). On → append "test" to drivers
+    # and execute_task accepts task_type="test". Off → do not advertise "test" + reject at dispatch (defense in depth).
     test_exec_enabled: bool = False
-    # #82: 常驻节点开关 (env FUSION_NODE_RESIDENT, 默认 "0"=关)。开 → 追加 "resident" 到
-    # drivers (select_nodes required_capability="resident" 据此绑定时序任务) + 启用调度宿主
-    # (/api/schedules 托管定时任务, 笔记本关机照跑)。
+    # #82: resident node switch (env FUSION_NODE_RESIDENT, default "0"=off). On → append "resident" to
+    # drivers (select_nodes required_capability="resident" binds scheduled tasks off this) + enable the schedule host
+    # (/api/schedules hosts scheduled jobs, keeps running even when laptops sleep).
     resident: bool = False
 
     def __post_init__(self) -> None:
@@ -301,7 +304,7 @@ class AgentConfig:
                 self.max_tasks = max(1, int(env_mt))
             except ValueError:
                 pass
-        # P2-9: env 覆盖 per-task rlimit knob。
+        # P2-9: env override for the per-task rlimit knob.
         env_mem = os.environ.get("FUSION_TASK_MEM_LIMIT_MB")
         if env_mem:
             try:
@@ -317,7 +320,7 @@ class AgentConfig:
         env_role = os.environ.get("FUSION_NODE_ROLE", "").strip().lower()
         if env_role in ("worker", "general", "heavy"):
             self.node_role = env_role
-        # #79: 测试驱动 + 测试执行开关 (默认关 — 安全缺省, 不在 worker 跑 operator 命令)。
+        # #79: test drivers + test execution switch (default off — safe default, no operator commands on workers).
         env_drivers = os.environ.get("FUSION_NODE_DRIVERS", "").strip()
         if env_drivers:
             self.drivers = [d.strip() for d in env_drivers.split(",") if d.strip()]
@@ -326,7 +329,7 @@ class AgentConfig:
             self.test_exec_enabled = True
             if "test" not in self.drivers:
                 self.drivers.append("test")
-        # #82: 常驻节点 (默认关 — 只有过夜常驻机才开, 笔记本不开)。
+        # #82: resident node (default off — only always-on machines enable this, laptops do not).
         env_resident = os.environ.get("FUSION_NODE_RESIDENT", "0").strip()
         if env_resident == "1":
             self.resident = True
@@ -334,9 +337,9 @@ class AgentConfig:
                 self.drivers.append("resident")
 
 
-# 节点代理 — 每台 Mac 运行一个实例。
+# Node agent — one instance per Mac.
 #
-# 与 Cluster Master 保持心跳，上报硬件状态，执行下发的推理任务。
+# Keeps heartbeat with Cluster Master, reports hardware status, executes dispatched inference tasks.
 #
 class NodeAgent:
     def __init__(
@@ -354,7 +357,8 @@ class NodeAgent:
 
                 self.config.cluster_token = load_or_create_token()
                 logger.info(f"已加载集群共享密钥用于 Master 鉴权 (来源: {DEFAULT_TOKEN_PATH})")
-                #130: 双机部署引导提示 — agent 与 master 必须共享同一 token, 否则注册/派发全 401。
+                # 130: dual-machine onboarding hint — agent and master must share the same token,
+                # else register/dispatch all 401.
                 logger.info(
                     "提示: 多机部署须与 Master 共享同一密钥 — "
                     "将 Master 的 ~/.fusion/multi-node/.cluster_token 复制到本机同路径 (或设 FUSION_CLUSTER_TOKEN)"
@@ -363,36 +367,43 @@ class NodeAgent:
                 logger.warning(f"加载集群密钥失败，Master 通信可能被 401 拒绝: {e}")
         self._running = False
         self._current_task: dict[str, Any] | None = None
-        # 运行中任务协程注册表 — task_id → asyncio.Task, 供 cancel_task 终止运行推理
+        # Registry of running task coroutines — task_id → asyncio.Task, used by cancel_task to abort running inference
         self._running_task_handles: dict[str, asyncio.Task] = {}
-        # P1-14: 无 task_id 的直接调用分配匿名 id 的自增序号 (避免多匿名任务 _running_task_handles 撞键)。
+        # P1-14: auto-increment sequence for anonymous ids on direct calls without task_id
+        # (avoids anonymous tasks colliding in _running_task_handles).
         self._anon_task_seq = 0
-        # #72: 最近接受的 fencing token — 拒比它小的过期 master 派发 (partition-heal stale master)。
-        # 0 = 从未选举 (单 master/active-active), 永不拒 (向后兼容)。
-        self._last_fencing_token: int = 0
+        # #72: last accepted fencing token — rejects stale-master dispatches with lower tokens (partition-heal).
+        # 0 = never elected (single master/active-active), never rejects (backward compatible).
+        # #143 companion: persist the token to agent_state.json — an agent restart must not
+        # forget the last accepted token or stale master dispatch is accepted in the restart window.
+        self._fencing_state_path = Path.home() / ".fusion" / "multi-node" / "agent_state.json"
+        self._last_fencing_token: int = self._load_fencing_token()
         self._heartbeat_task: asyncio.Task | None = None
         self._hardware_task: asyncio.Task | None = None
-        #128: 注册重试任务 (首次注册失败时启动, 指数退避直到成功/停机)。
+        # 128: registration retry task (starts on first registration failure, backoff until success/shutdown).
         self._registration_task: asyncio.Task | None = None
-        #138: 心跳连续失败计数 — 首次失败 WARNING, 恢复 INFO, 稳态失败 DEBUG (防日志风暴)。
+        # 138: consecutive heartbeat failure counter — first failure WARNING, recovery INFO,
+        # steady-state failures DEBUG (log-storm guard).
         self._hb_fail_streak = 0
         self._http_client: httpx.AsyncClient | None = None
-        # R1: 准静态硬件信息缓存 (设备型号/GPU核数/MLX版本/IP 等)。启动时采集一次,
-        # 心跳/硬件循环仅用 psutil 刷动态字段 (可用内存/CPU负载), 不再每 3s fork system_profiler。
+        # R1: quasi-static hardware info cache (device model/GPU cores/MLX version/IP etc.). Collected once at startup;
+        # heartbeat/hardware loops only refresh dynamic fields via psutil (available memory/CPU load),
+        # no more system_profiler fork every 3s.
         self._static_hardware: dict[str, Any] | None = None
         self._backend = backend or FusionMLXBackend(
             base_url=f"http://localhost:{self.config.fusion_mlx_port}",
             api_key=self.config.fusion_mlx_api_key,
         )
-        # M6-02 Worker 沙箱 (AR审计 #24 硬伤5: security/ 原为死代码, 零路径/网络过滤)
-        # 仅启用入口 gate 检查 (check_path_access/check_network_access) — 纯 Python, 进程内。
-        # 不调 apply_limits/resource.setrlimit: NodeAgent 是单长跑进程服务多任务,
-        # 进程级 RLIMIT_AS/CPU 会整 agent 一起限制, 误杀在途任务。OS 级强隔离走
-        # SandboxExecutor (subprocess 插件), 推理为 HTTP 调用无子进程, 不适用。
+        # M6-02 Worker sandbox (AR audit #24 blocker 5: security/ was dead code, zero path/network filtering)
+        # Only entry gate checks enabled (check_path_access/check_network_access) — pure Python, in-process.
+        # No apply_limits/resource.setrlimit: NodeAgent is a single long-running process serving many tasks;
+        # process-wide RLIMIT_AS/CPU would constrain the whole agent, killing in-flight tasks. OS isolation goes
+        # through SandboxExecutor (subprocess plugin); inference is HTTP calls with no subprocess, so it does not apply.
         self._sandbox = sandbox
-        # #107 演示机编排: env FUSION_NODE_TEST_EXEC=1 + FUSION_NODE_SANDBOX=1 时,
-        # 未显式注入 sandbox 则组装 AgentSandbox (gate + 子进程执行), test 任务才可跑。
-        # 默认关 — 保持既有安全姿态 (test 派发返 sandbox_unavailable)。
+        # #107 demo-machine orchestration: when env FUSION_NODE_TEST_EXEC=1 + FUSION_NODE_SANDBOX=1,
+        # assemble AgentSandbox (gate + subprocess execution) if no sandbox was injected explicitly;
+        # only then can test tasks run.
+        # Default off — preserves the existing security posture (test dispatch returns sandbox_unavailable).
         if self._sandbox is None and self.config.test_exec_enabled and os.environ.get("FUSION_NODE_SANDBOX") == "1":
             from fusion_multi_node.security.sandbox import AgentSandbox, SandboxConfig
 
@@ -400,17 +411,19 @@ class NodeAgent:
             _extra = os.environ.get("FUSION_NODE_SANDBOX_PATHS", "").strip()
             if _extra:
                 _paths.extend(p for p in _extra.split(":") if p.strip())
-            # allowed_network_hosts 留空 = 不限 (gate 仅约束 model_sync 对端, 演示机场景放开)。
+            # Empty allowed_network_hosts = unrestricted (gate only constrains model_sync peers,
+            # opened up for the demo-machine scenario).
             self._sandbox = AgentSandbox(SandboxConfig(allowed_paths=_paths))
             logger.info("#79/#107: AgentSandbox assembled from env (FUSION_NODE_SANDBOX=1)")
-        # #73: fusion-sv supervisor 桥接 — 本机 shell-out 调用 fusion-sv CLI。
-        # 默认 None → 首次使用惰性建 SupervisorBridge (避免未装 fusion-sv 的部署 import 失败)。
-        # 心跳周期 ping fusion-sv status 上报 supervisor_available; supervisor_rpc 任务类型经此调用。
+        # #73: fusion-sv supervisor bridge — local shell-out to the fusion-sv CLI.
+        # Default None → build SupervisorBridge lazily on first use (no import failure when fusion-sv is absent).
+        # Heartbeat pings fusion-sv status periodically and reports supervisor_available;
+        # the supervisor_rpc task type goes through it.
         self._supervisor = supervisor
         self._supervisor_available: bool = False
         self._supervisor_last_ping: float = 0.0
-        # #82: 常驻节点调度宿主 — executor 直连 execute_task (同 dedup/sandbox/并发 gate 链路),
-        # 到点触发本地推理。仅 config.resident=True 时 start()/register 放行, 否则 403。
+        # #82: resident node schedule host — executor calls execute_task directly (same dedup/sandbox/gate chain),
+        # triggers local inference on schedule. Only allowed in start()/register when config.resident=True, else 403.
         from fusion_multi_node.agent.scheduling import ScheduleHost
 
         self._schedule_host = ScheduleHost(
@@ -420,11 +433,11 @@ class NodeAgent:
         )
 
     def build_subprocess_sandbox_config(self):
-        # P2-9 (审计 §6.2): AgentConfig.task_mem_limit_mb/task_cpu_quota → SandboxConfig
-        # (仅子进程插件用, 经 SandboxExecutor.execute_in_sandbox preexec_fn 加 rlimit)。
-        # 0 = 不限: knob 传 0 → SandboxConfig 对应字段 0 → _apply_rlimits_in_child 跳过该项。
-        # nproc/disk 不在 AgentConfig 暴露 (per-task 限插件内存/CPU 已够), 传 0 跳过。
-        # 主推理路径不调此方法 (维持不 setrlimit, 推理资源在 fusion-mlx 侧)。
+        # P2-9 (audit §6.2): AgentConfig.task_mem_limit_mb/task_cpu_quota → SandboxConfig
+        # (subprocess plugin only, rlimits applied via SandboxExecutor.execute_in_sandbox preexec_fn).
+        # 0 = unlimited: knob 0 → corresponding SandboxConfig field 0 → _apply_rlimits_in_child skips it.
+        # nproc/disk not exposed on AgentConfig (per-task plugin memory/CPU limits suffice), pass 0 to skip.
+        # Main inference path never calls this (keeps the no-setrlimit status quo; inference lives in fusion-mlx).
         from fusion_multi_node.security.sandbox import SandboxConfig
 
         enforce = self.config.task_mem_limit_mb > 0 or self.config.task_cpu_quota > 0
@@ -436,7 +449,7 @@ class NodeAgent:
             enforce_rlimits=enforce,
         )
 
-    # #73: 惰性建 SupervisorBridge (首次 supervisor_rpc 任务 / ping 时)。
+    # #73: lazily build SupervisorBridge (first supervisor_rpc task / ping).
     def _get_supervisor(self):
         if self._supervisor is None:
             from fusion_multi_node.agent.supervisor_bridge import SupervisorBridge
@@ -444,8 +457,8 @@ class NodeAgent:
             self._supervisor = SupervisorBridge()
         return self._supervisor
 
-    # #73: 心跳周期探测 fusion-sv 可用 (ping status, 3s, 经 to_thread 不阻塞 loop)。
-    # 节流 30s 一次 (心跳 3s 一次, 无需每心跳都 fork)。返回缓存的 supervisor_available。
+    # #73: heartbeat-period probe of fusion-sv availability (ping status, 3s, via to_thread, does not block the loop).
+    # Throttled to once per 30s (heartbeat every 3s, no need to fork every beat). Returns cached supervisor_available.
     #
     async def _refresh_supervisor_available(self) -> bool:
         now = time.time()
@@ -460,13 +473,13 @@ class NodeAgent:
             self._supervisor_available = False
         return self._supervisor_available
 
-    # ── 硬件信息收集 ──
+    # ── Hardware info collection ──
 
-    # 采集并缓存准静态硬件信息 (设备型号/GPU核数/IP/MLX版本等)。
+    # Collect and cache quasi-static hardware info (device model/GPU core count/IP/MLX version etc.).
     #
-    # R1 修复: 这类信息在进程生命周期内基本不变, 启动时采集一次即可。
-    # system_profiler/sysctl 子进程 (秒级开销) 只在此处运行一次,
-    # 后续心跳/硬件循环改用 _collect_dynamic_load (纯 psutil, 微秒级)。
+    # R1 fix: such info barely changes over the process lifetime; collecting once at startup is enough.
+    # system_profiler/sysctl subprocesses (seconds of overhead) run only here,
+    # subsequent heartbeat/hardware loops switch to _collect_dynamic_load (pure psutil, microseconds).
     #
     def _ensure_static_hardware(self) -> dict[str, Any]:
         if self._static_hardware is not None:
@@ -498,15 +511,15 @@ class NodeAgent:
         )
         return self._static_hardware
 
-    # 采集动态负载字段 (psutil + MLX Metal 显存, 无 system_profiler 子进程)。
+    # Collect dynamic load fields (psutil + MLX Metal VRAM, no system_profiler subprocess).
     #
-    # R1 修复: 供心跳/硬件循环高频调用, 替代 collect_hardware_info 的全量重采集。
-    # R5 修复: active_tasks 取 len(_running_task_handles) 反映并发任务数,
-    # task_queue_len 同源, 供 LoadRouter 队列维度真实感知。
-    # #64 修复: 抓 fusion-mlx /v1/health memory 块 → metal_util (VRAM_FIRST weight 0.2)
-    # + gpu_memory_*_gb。原 metal_util 恒 0.0 = VRAM_FIRST 该维度死权重。
-    # psutil 统一内存 = 系统级, MLX active bytes = 推理实际 Metal 占用, 二者互补。
-    # 底座未运行 → None → 全 0.0, 不拖垮心跳 (离线安全)。
+    # R1 fix: for high-frequency heartbeat/hardware loop calls, replacing collect_hardware_info's full re-collection.
+    # R5 fix: active_tasks reads len(_running_task_handles) to reflect the concurrent task count;
+    # task_queue_len comes from the same source, giving LoadRouter true queue-dimension visibility.
+    # #64 fix: scrape the fusion-mlx /v1/health memory block → metal_util (VRAM_FIRST weight 0.2)
+    # + gpu_memory_*_gb. Old metal_util stuck at 0.0 = dead VRAM_FIRST dimension.
+    # psutil unified memory = system level; MLX active bytes = actual Metal inference usage; the two complement.
+    # Backend not running → None → all 0.0, heartbeat unaffected (offline safe).
     #
     async def _collect_dynamic_load(self) -> dict[str, Any]:
         import psutil
@@ -515,8 +528,8 @@ class NodeAgent:
         active = len(self._running_task_handles) or (1 if self._current_task else 0)
         total_gb = mem.total / (1024**3)
         avail_gb = mem.available / (1024**3)
-        # #64: 抓 MLX Metal 显存 — base_url/api_key 含 env 覆盖 (#60 property)。
-        # getattr 防御: 自定义 backend (FakeBackend 等) 无 base_url/api_key → 离线安全 None。
+        # #64: scrape MLX Metal VRAM — base_url/api_key include env overrides (#60 properties).
+        # getattr defense: custom backends (FakeBackend etc.) lack base_url/api_key → offline-safe None.
         _mlx_url = getattr(self._backend, "base_url", "")
         _mlx_key = getattr(self._backend, "api_key", "")
         mlx_mem = await fetch_mlx_memory(_mlx_url, _mlx_key) if _mlx_url else None
@@ -543,11 +556,11 @@ class NodeAgent:
             "timestamp": time.time(),
         }
 
-    # 收集本机硬件信息 (静态缓存 + 动态 psutil+MLX 合并)。
+    # Collect local hardware info (static cache merged with dynamic psutil+MLX).
     #
-    # P1-10: _ensure_static_hardware 首次调 system_profiler/ipconfig (至 5s) —
-    # 经 to_thread 移出 event loop; 后续命中缓存为纯内存微秒级。
-    # #64: 动态负载 _collect_dynamic_load 已 async (抓 MLX /v1/health)。
+    # P1-10: _ensure_static_hardware calls system_profiler/ipconfig on first use (up to 5s) —
+    # moved off the event loop via to_thread; subsequent cache hits are pure-memory microseconds.
+    # #64: dynamic load _collect_dynamic_load is already async (scrapes MLX /v1/health).
     #
     async def collect_hardware_info(self) -> dict[str, Any]:
         static = await asyncio.to_thread(self._ensure_static_hardware)
@@ -555,8 +568,10 @@ class NodeAgent:
         return {**static, **dynamic}
 
     def _get_local_ip(self) -> str:
-        # 跨平台取本机可达 IP — 优先 socket UDP connect (零依赖, 取 master 回连的源 IP)。
-        # UDP connect 不发包, 仅内核选路由出口, 对端不必存活 (但需可解析)。
+        # Cross-platform local reachable IP — prefer socket UDP connect (zero deps, yields the source IP
+        # the master would call back to).
+        # UDP connect sends no packets, only lets the kernel pick the route egress; the peer need not be alive,
+        # but must resolve.
         for probe_host in (self.config.master_host, "8.8.8.8"):
             try:
                 if probe_host in ("0.0.0.0", "localhost", "127.0.0.1"):
@@ -571,7 +586,7 @@ class NodeAgent:
             except Exception as e:
                 logger.debug(f"socket 探测本机 IP 失败 ({probe_host}): {e}")
                 continue
-        # macOS 裸机兜底
+        # macOS bare-metal fallback
         try:
             result = subprocess.run(
                 ["ipconfig", "getifaddr", "en0"],
@@ -585,11 +600,11 @@ class NodeAgent:
             pass
         return "127.0.0.1"
 
-    # 获取 fusion-mlx 底座版本。
+    # Get the fusion-mlx backend version.
     def _get_mlx_version(self) -> str:
         try:
             _mlx_url = os.environ.get("FUSION_MLX_URL") or f"http://localhost:{self.config.fusion_mlx_port}"
-            # /v1/models 须带 api_key Bearer — fusion-mlx 启用鉴权时无头恒 401 (issue #60)。
+            # /v1/models must carry api_key Bearer — fusion-mlx with auth enabled always 401s without it (issue #60).
             _api_key = self.config.fusion_mlx_api_key or client_key()
             _headers = {"Authorization": f"Bearer {_api_key}"} if _api_key else {}
             resp = httpx.get(f"{_mlx_url}/v1/models", timeout=3.0, headers=_headers)
@@ -620,7 +635,7 @@ class NodeAgent:
             logger.debug(f"获取 GPU 信息失败: {e}")
             return 0, ""
 
-    # 检查本地服务是否运行。
+    # Check whether the local service is running.
     def _check_service(self, port: int) -> bool:
         try:
             import socket
@@ -633,17 +648,17 @@ class NodeAgent:
         except Exception:
             return False
 
-    # ── Master 通信 ──
+    # ── Master communication ──
 
     async def _get_http_client(self, timeout: float = 5.0) -> httpx.AsyncClient:
         if self._http_client is None or self._http_client.is_closed:
             headers = {}
             if self.config.cluster_token:
                 headers["Authorization"] = f"Bearer {self.config.cluster_token}"
-            #139: keepalive_expiry=2s 低于 master uvicorn keep-alive (默认 5s) —
-            # 池内空闲连接不跨服务端 keep-alive 过期, 消灭 "复用已被 master 关闭的连接
-            # → ConnectError 连环失败数分钟" 的长寿命 client 病灶。
-            # 经 httpx.Limits 传递 (CI 旧 httpx 的 AsyncClient 无 keepalive_expiry kwarg)。
+            # 139: keepalive_expiry=2s below master uvicorn keep-alive (default 5s) —
+            # pooled idle connections never outlive the server-side keep-alive, killing the "reuse a connection
+            # the master closed → ConnectError failing in bursts for minutes" long-lived-client pathology.
+            # Passed via httpx.Limits (older CI httpx AsyncClient has no keepalive_expiry kwarg).
             self._http_client = httpx.AsyncClient(
                 timeout=timeout,
                 headers=headers,
@@ -652,7 +667,8 @@ class NodeAgent:
             )
         return self._http_client
 
-    #139: 连接失败后丢弃并重建共享 client (自愈池) — 池内坏连接不再连累后续请求。
+    # 139: drop and rebuild the shared client after connection failures (self-healing pool) —
+    # bad pooled connections no longer poison later requests.
     async def _reset_http_client(self) -> None:
         if self._http_client and not self._http_client.is_closed:
             try:
@@ -661,16 +677,16 @@ class NodeAgent:
                 logger.debug(f"共享 client 关闭失败 (忽略): {e}")
         self._http_client = None
 
-    # 向 Master 发送心跳 + 五维负载。
+    # Send heartbeat + five-dimension load to Master.
     #
-    # R1 修复: 仅用 psutil 刷动态字段, 不再每 3s fork system_profiler。
-    # R5 修复: 心跳同时 POST /api/nodes/load 上报五维负载 (task_queue_len/cpu/uma),
-    # LoadRouter 队列维度据此真实感知并发负载, 不再恒为 0。
-    # 静态硬件信息由 report_hardware 启动时一次性上报。
+    # R1 fix: only refresh dynamic fields via psutil, no more system_profiler fork every 3s.
+    # R5 fix: heartbeat also POSTs /api/nodes/load with the five-dimension load (task_queue_len/cpu/uma);
+    # LoadRouter's queue dimension gets true visibility of concurrent load instead of a constant 0.
+    # Static hardware info is reported once at startup by report_hardware.
     #
     async def send_heartbeat(self) -> bool:
         load = await self._collect_dynamic_load()
-        # #73: 周期探测 fusion-sv 可用, 心跳上报 supervisor_available。
+        # #73: periodically probe fusion-sv availability, heartbeat reports supervisor_available.
         await self._refresh_supervisor_available()
         try:
             client = await self._get_http_client(5.0)
@@ -685,8 +701,8 @@ class NodeAgent:
                 },
             )
             ok = resp.status_code == 200
-            #138: 心跳失败分级日志 — 首次失败 WARNING (节点将 flap offline, 必须可见),
-            # 连续失败降 DEBUG (防每 3s 刷屏); 恢复 (失败后首次成功) INFO。
+            # 138: graded heartbeat failure logging — first failure WARNING (node will flap offline, must be visible),
+            # consecutive failures drop to DEBUG (no spam every 3s); recovery (first success after failures) INFO.
             if ok:
                 if self._hb_fail_streak > 0:
                     logger.info(f"心跳恢复: 此前连续失败 {self._hb_fail_streak} 次, 已重新连上 Master")
@@ -698,8 +714,8 @@ class NodeAgent:
                 else:
                     logger.debug(f"心跳被 Master 拒绝: HTTP {resp.status_code} (连续失败 {self._hb_fail_streak})")
 
-            # R5: 同步五维负载到 LoadRouter (心跳路径, 无需单独定时器)
-            # #64: 补 metal_util (VRAM_FIRST weight 0.2) + gpu_memory_*_gb (端点展示)。
+            # R5: sync the five-dimension load into LoadRouter (heartbeat path, no separate timer needed)
+            # #64: add metal_util (VRAM_FIRST weight 0.2) + gpu_memory_*_gb (endpoint display).
             try:
                 await client.post(
                     f"{mtls_scheme()}://{self.config.master_host}:{self.config.master_port}/api/nodes/load",
@@ -718,8 +734,8 @@ class NodeAgent:
                 logger.debug(f"负载上报失败 (不影响心跳): {le}")
             return ok
         except Exception as e:
-            #138: 首次连接失败 WARNING (含异常类型, 排查 ConnectError/errno);
-            # 连续失败降 DEBUG 防刷屏 — 节点 flap offline 不再无迹可寻。
+            # 138: first connection failure WARNING (includes exception type, aids ConnectError/errno triage);
+            # consecutive failures drop to DEBUG to avoid spam — node flap offline no longer leaves no trace.
             self._hb_fail_streak += 1
             if self._hb_fail_streak == 1:
                 logger.warning(
@@ -728,14 +744,15 @@ class NodeAgent:
                 )
             else:
                 logger.debug(f"心跳发送失败 (连续第 {self._hb_fail_streak} 次): {type(e).__name__}: {e}")
-            #139: ConnectError/ReadError 后重建共享 client — 池内坏连接自愈, 不连累下轮心跳。
+            # 139: rebuild the shared client after ConnectError/ReadError — pooled bad connections
+            # self-heal, don't poison the next heartbeat.
             await self._reset_http_client()
             return False
 
-    # 向 Master 上报完整硬件信息。
+    # Report full hardware info to Master.
     async def report_hardware(self) -> bool:
-        # P1-10: collect_hardware_info 内部已把 system_profiler/ipconfig (至 5s)
-        # 经 to_thread 移出 event loop (审计 §4.5); collect_hardware_info 自身 async。
+        # P1-10: collect_hardware_info already moves system_profiler/ipconfig (up to 5s)
+        # off the event loop via to_thread (audit §4.5); collect_hardware_info itself is async.
         info = await self.collect_hardware_info()
         try:
             client = await self._get_http_client(5.0)
@@ -754,38 +771,39 @@ class NodeAgent:
                     "device_model": info.get("device_model", ""),
                     "uma_size_gb": info.get("uma_size_gb", 0.0),
                     "mlx_version": info.get("mlx_version", ""),
-                    # P1-17 (审计 §6.7): 上报多节点协议版本, master 比对兼容性。
+                    # P1-17 (audit §6.7): report the multi-node protocol version, master checks compatibility.
                     "protocol_version": _node_protocol_version,
                     "role": self.config.node_role,
                     "tags": ["apple-silicon"] if info.get("is_apple_silicon") else [],
                     "drivers": self.config.drivers,
-                    # #82: 常驻节点声明 — master NodeInfo.resident 存档 + /api/nodes 展示。
+                    # #82: resident node declaration — archived in master NodeInfo.resident + shown on /api/nodes.
                     "resident": self.config.resident,
                     "active_tasks": 0,
                     "max_tasks": self.config.max_tasks,
                 },
             )
-            #130: 401 = 密钥不一致 — 给可操作修复提示, 不让用户猜。
+            # 130: 401 = token mismatch — give an actionable fix hint, don't make users guess.
             if resp.status_code == 401:
                 logger.error(
                     "注册被 401 拒绝: agent 与 Master 集群密钥不一致 — "
                     "复制 Master 的 ~/.fusion/multi-node/.cluster_token 到本机同路径 (或设 FUSION_CLUSTER_TOKEN)"
                 )
-            #133: 403 等非 200 拒绝不再静默 False — 记 status + detail body, 重试循环可诊断。
+            # 133: 403 and other non-200 rejections are no longer silently False —
+            # record status + detail body so the retry loop is diagnosable.
             elif resp.status_code != 200:
                 logger.error(f"注册被拒 (HTTP {resp.status_code}): {resp.text[:300]}")
             return resp.status_code == 200
         except Exception as e:
             logger.error(f"硬件上报失败: {e}")
-            #139: 连接失败后重建共享 client (自愈池)。
+            # 139: rebuild the shared client after connection failures (self-healing pool).
             await self._reset_http_client()
             return False
 
-    # ── 任务执行 ──
+    # ── Task execution ──
 
-    # 执行 Master 下发的任务。
+    # Execute a task dispatched by Master.
     #
-    # 任务格式：
+    # Task format:
     # {
     # "task_id": "...",
     # "type": "inference" | "embedding" | "plugin",
@@ -793,10 +811,41 @@ class NodeAgent:
     # "params": {...},
     # }
     #
+    # #143 companion: persist the fencing token — agent_state.json atomic tmp+replace.
+    # Writes happen only on token growth (rare); failure degrades to warning without
+    # blocking the dispatch hot path.
+    def _save_fencing_token(self, token: int) -> None:
+        try:
+            self._fencing_state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._fencing_state_path.with_suffix(self._fencing_state_path.suffix + ".tmp")
+            with open(tmp, "w") as f:
+                json.dump({"last_fencing_token": int(token), "saved_at": time.time()}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self._fencing_state_path)
+        except Exception as e:
+            logger.warning(f"#143 fencing token 落盘失败 (重启后可能短暂接受 stale master): {e}")
+
+    # #143 companion: restore the last accepted fencing token at startup (read failure or
+    # missing file = 0, backward compatible).
+    def _load_fencing_token(self) -> int:
+        if not self._fencing_state_path.exists():
+            return 0
+        try:
+            data = json.loads(self._fencing_state_path.read_text())
+            token = int(data.get("last_fencing_token", 0))
+            if token > 0:
+                logger.info(f"#143 fencing token 已恢复: {token}")
+            return max(0, token)
+        except Exception as e:
+            logger.warning(f"#143 fencing token 恢复读盘失败 (从 0 启动): {e}")
+            return 0
+
     async def execute_task(self, task: dict[str, Any]) -> dict[str, Any]:
-        # P1-14 (审计 §5.3): 拒同 task_id 重复派发 — master 重派同 task_id 到本节点时
-        # 上一执行仍在跑 → 拒, 返回 dedup 错误 (master 归类逻辑错误不重试, 避免双重推理)。
-        # 无 task_id (直接调用/旧客户端) 分配匿名 id, 不做去重但防 _running_task_handles 撞键。
+        # P1-14 (audit §5.3): reject duplicate dispatch of the same task_id — when master re-dispatches a task_id
+        # already running here, reject and return a dedup error (master classifies it as a logic error, no retry,
+        # avoids double inference). No task_id (direct call/old clients) gets an anonymous id: no dedup,
+        # but prevents key collisions in _running_task_handles.
         raw_task_id = task.get("task_id") or ""
         if raw_task_id:
             if raw_task_id in self._running_task_handles:
@@ -807,8 +856,9 @@ class NodeAgent:
             self._anon_task_seq += 1
             task_id = f"anon-{self._anon_task_seq}"
             task["task_id"] = task_id
-        # #72: fencing token 校验 — 拒过期 master 派发。token 0 (单 master/active-active) 永不拒。
-        # incoming < last = stale master (partition-heal 旧 leader 复活), 拒, master 归类逻辑错误不重试。
+        # #72: fencing token check — reject stale-master dispatch. Token 0 (single master/active-active) never rejects.
+        # incoming < last = stale master (partition-heal resurrected old leader), reject;
+        # master classifies it as a logic error, no retry.
         incoming_token = int(task.get("fencing_token") or 0)
         if incoming_token != 0 and incoming_token < self._last_fencing_token:
             logger.warning(
@@ -822,29 +872,30 @@ class NodeAgent:
             }
         if incoming_token > self._last_fencing_token:
             self._last_fencing_token = incoming_token
+            self._save_fencing_token(incoming_token)
             logger.debug(f"#72 接受更高 fencing_token={incoming_token} task_id={task_id}")
         self._current_task = task
         task_type = task.get("type", "inference")
         temp_dir = os.path.join(tempfile.gettempdir(), f"fusion_task_{task_id}")
         logger.info(f"执行任务: {task_id} ({task_type})")
 
-        # M6-02 沙箱入口 gate — 派发前校验路径/网络, 拒则不执行 (AR审计 #24)
+        # M6-02 sandbox entry gate — validate paths/network before dispatch, reject means no execution (AR audit #24)
         gate_err = self._sandbox_gate(task, task_type, temp_dir)
         if gate_err:
             self._current_task = None
             logger.warning(f"沙箱 gate 拒绝任务 {task_id}: {gate_err}")
             return {"task_id": task_id, "error": gate_err, "sandbox_blocked": True}
 
-        # P1-18 (审计 §6.6): 本地并发容量 gate — _running_task_handles 达 max_tasks 上限拒收。
-        # master 心跳报告 active_tasks 有 TOCTOU, 本地入口强制 gate 兜底防过载。
-        # 返 overload=True (master 归类 transient 不重试不 ban, 选其他节点)。
+        # P1-18 (audit §6.6): local concurrency capacity gate — reject when _running_task_handles reaches max_tasks.
+        # master's heartbeat-reported active_tasks has TOCTOU; this local entry gate is the backstop against overload.
+        # Returns overload=True (master classifies it as transient, no retry no ban, picks another node).
         if len(self._running_task_handles) >= self.config.max_tasks:
             self._current_task = None
             cur = len(self._running_task_handles)
             logger.warning(f"P1-18 节点任务已满: {cur}/{self.config.max_tasks}, 拒收 {task_id}")
             return {"task_id": task_id, "error": "节点任务已满", "overload": True}
 
-        # 把执行体包成可取消的 asyncio.Task 并登记, 供 cancel_task 中止
+        # Wrap the execution body into a cancellable asyncio.Task and register it for cancel_task to abort
         async def _run():
             try:
                 os.makedirs(temp_dir, exist_ok=True)
@@ -869,7 +920,7 @@ class NodeAgent:
             finally:
                 self._running_task_handles.pop(task_id, None)
                 self._current_task = None
-                # M6-01 Worker 临时数据自动删除
+                # M6-01 worker temp data auto-deletion
                 try:
                     if os.path.isdir(temp_dir):
                         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -890,18 +941,20 @@ class NodeAgent:
 
         return result
 
-    # M6-02 沙箱入口校验 — 校验任务携带的不可信路径/网络, 拒则返回原因字符串。
+    # M6-02 sandbox entry validation — validate untrusted paths/network carried by the task;
+    # return a reason string on rejection.
     #
-    # 纯 Python 进程内检查, 不做 OS 级资源限制 (见 __init__ 注释)。
-    # 只过滤任务方下发的路径/对端 (model_path、model_sync source), 不校验 agent
-    # 自建临时目录 — 后者是 agent 内部工作目录 (macOS 上为 $TMPDIR 非 /tmp),
-    # 对其加沙箱 allowed_paths 会误拒所有任务。
-    # 无沙箱或允许时返回 None。
+    # Pure Python in-process checks, no OS-level resource limits (see __init__ comment).
+    # Only filters task-supplied paths/peers (model_path, model_sync source); does not validate agent-internal
+    # temp dirs — those are the agent's own working dirs (macOS $TMPDIR, not /tmp);
+    # sandboxing them via allowed_paths would falsely reject every task.
+    # Returns None when no sandbox or access allowed.
     #
     def _sandbox_gate(self, task: dict[str, Any], task_type: str, temp_dir: str) -> str | None:
-        # E5: 不可信输入段段校验防穿越 — 无沙箱配置时也强制 (plugin/action/model 不可信)。
-        # 旧实现 sandbox is None 在此之前 short-circuit return, 致默认部署 E5 gate 失效
-        # (AR 审计 #24: 默认安全姿态 sandbox=None → 入口防穿越形同虚设)。
+        # E5: segment-by-segment validation of untrusted input against traversal — enforced even without
+        # sandbox config (plugin/action/model untrusted).
+        # Old code short-circuited return when sandbox is None before this, disabling the E5 gate in default deployments
+        # (AR audit #24: default security posture sandbox=None → entry traversal guard was effectively void).
         if task_type == "plugin":
             for seg_key in ("plugin", "action"):
                 seg = task.get(seg_key, "")
@@ -911,21 +964,21 @@ class NodeAgent:
             model_name = task.get("model", "")
             if model_name and not is_safe_path_segment(model_name):
                 return f"模型名段非法 (穿越/特殊字符): {model_name!r}"
-        # 沙箱路径/网络白名单 — 无沙箱配置时跳过 (仅 E5 段校验为强制项)
+        # Sandbox path/network allowlists — skipped without sandbox config (only E5 segment checks are mandatory)
         if self._sandbox is None:
             return None
-        # model_sync 出站对端主机走网络白名单
+        # model_sync outbound peer host goes through the network allowlist
         if task_type == "model_sync":
             source_node = task.get("source_node", "")
             if source_node and not self._sandbox.check_network_access(source_node):
                 return f"模型同步对端 {source_node} 不在沙箱允许网络白名单内"
-        # 推理/插件模型路径 (如显式给出) 走只读路径校验
+        # inference/plugin model paths (when given explicitly) go through read-only path validation
         model_path = task.get("params", {}).get("model_path", "") if isinstance(task.get("params"), dict) else ""
         if model_path and not self._sandbox.check_path_access(model_path, write=False):
             return f"模型路径 {model_path} 不在沙箱允许访问路径内"
         return None
 
-    # 取消正在运行的任务 — 真中止运行推理协程, 非假动作。
+    # Cancel a running task — truly aborts the running inference coroutine, not a no-op.
     async def cancel_task(self, task_id: str) -> bool:
         handle = self._running_task_handles.get(task_id)
         if not handle or handle.done():
@@ -935,10 +988,10 @@ class NodeAgent:
         logger.info(f"已发送取消信号到任务协程: {task_id}")
         return True
 
-    # 执行推理任务（通过 InferenceBackend）。
+    # Execute an inference task (via InferenceBackend).
     async def _execute_inference(self, task: dict[str, Any]) -> dict[str, Any]:
         model = task.get("model", "")
-        # E5: model_name 为不可信输入, 校验防特殊字符触发下游解析问题
+        # E5: model_name is untrusted input; validate to keep special chars from breaking downstream parsing
         if model and not is_safe_path_segment(model):
             logger.warning(f"推理任务拒绝: 非法 model 段 {model!r}")
             return {"task_id": task.get("task_id", ""), "error": f"非法 model: {model!r}"}
@@ -948,8 +1001,8 @@ class NodeAgent:
         if not messages and prompt:
             messages = [{"role": "user", "content": prompt}]
 
-        # GAP-6: 429 限流耗尽重试预算 → 标 rate_limited, master 归类瞬时失败 (可重试),
-        # 不进 logic_fail (不 ban 健康节点)。其他异常照常上抛交 _run 包 error。
+        # GAP-6: 429 rate-limit retry budget exhausted → flag rate_limited; master classifies as transient (retryable),
+        # not logic_fail (no banning healthy nodes). Other exceptions propagate as usual into _run's error wrap.
         try:
             data = await self._backend.chat(
                 model=model,
@@ -973,16 +1026,16 @@ class NodeAgent:
             "node_id": self.config.node_id,
         }
 
-    # 执行 Embedding 任务（通过 InferenceBackend）。
+    # Execute an embedding task (via InferenceBackend).
     async def _execute_embedding(self, task: dict[str, Any]) -> dict[str, Any]:
         text = task.get("params", {}).get("text", "")
         model = task.get("model", "BGE-M3")
-        # E5: model 校验
+        # E5: model validation
         if not is_safe_path_segment(model):
             logger.warning(f"Embedding 任务拒绝: 非法 model 段 {model!r}")
             return {"task_id": task.get("task_id", ""), "error": f"非法 model: {model!r}"}
 
-        # GAP-6: 429 限流耗尽 → rate_limited 信号 (同 inference)。
+        # GAP-6: 429 exhausted → rate_limited signal (same as inference).
         try:
             data = await self._backend.embed(model=model, input_text=text)
         except RateLimitExhausted as e:
@@ -1001,10 +1054,11 @@ class NodeAgent:
             "node_id": self.config.node_id,
         }
 
-    # 执行插件任务（转发给本机 fusion-desk）。
+    # Execute a plugin task (forwarded to local fusion-desk).
     #
-    # E5: plugin/action 为不可信外部输入, 段段校验 is_safe_path_segment 防 ../ 穿越,
-    # 防特殊字符注入下游 URL。转发经 _get_http_client, 已带集群 Bearer token 鉴权。
+    # E5: plugin/action are untrusted external inputs; segment checks via is_safe_path_segment block ../ traversal
+    # and special-char injection into downstream URLs. Forwarding goes through _get_http_client,
+    # already carrying the cluster Bearer token.
     #
     async def _execute_plugin(self, task: dict[str, Any]) -> dict[str, Any]:
         plugin = task.get("plugin", "")
@@ -1023,10 +1077,10 @@ class NodeAgent:
         )
         return resp.json()
 
-    # 执行 supervisor_rpc 任务 — 本机 shell-out 调 fusion-sv CLI (进程协调)。
+    # Execute a supervisor_rpc task — local shell-out to the fusion-sv CLI (process orchestration).
     #
-    # task["params"] 取 op/svc/timeout。离线安全: fusion-sv 未安装返 available=False,
-    # 不崩 (agent 仍服务推理)。返回 SupervisorBridge.call 结果 + task_id。
+    # task["params"] provides op/svc/timeout. Offline safe: fusion-sv not installed returns available=False,
+    # no crash (agent keeps serving inference). Returns SupervisorBridge.call result + task_id.
     #
     async def _execute_supervisor(self, task: dict[str, Any]) -> dict[str, Any]:
         params = task.get("params", {}) or {}
@@ -1043,7 +1097,7 @@ class NodeAgent:
         logger.info(f"#73 supervisor_rpc 完成 task_id={task.get('task_id', '')} op={op} ok={result.get('ok')}")
         return result
 
-    # 执行模型同步任务 — 将指定模型同步到本节点。
+    # Execute a model sync task — sync the given model to this node.
     async def _execute_model_sync(self, task: dict[str, Any]) -> dict[str, Any]:
         from fusion_multi_node.utils.auth import (
             build_safe_url,
@@ -1075,14 +1129,14 @@ class NodeAgent:
             logger.error(f"模型同步失败: {model_name}, {e}")
             return {"error": str(e)}
 
-    # P3 真实张量 PIPELINE 步骤 — 调上游 fusion-mlx /distributed/*。
+    # P3 real-tensor PIPELINE step — calls upstream fusion-mlx /distributed/*.
     #
-    # Master 把模型按层切成多段, 每节点跑一段。首段带 input_ids (embed+layers),
-    # 后续段带 hidden_states (b64.npy, 仅 layers)。本方法:
-    # 1) load_shard 注册本节点层段 → shard_id
-    # 2) pipeline_step 跑层前向 → 出口 hidden_states b64.npy
-    # 返回 {hidden_states, shape, dtype, shard_id, node_id} 供 Master 链传下一段。
-    # 末段输出即最终 hidden_states (lm_head/解码超上游首版范围, docs line 151)。
+    # Master splits the model into layer segments, each node runs one. First segment carries input_ids (embed+layers),
+    # later segments carry hidden_states (b64.npy, layers only). This method:
+    # 1) load_shard registers this node's layer segment → shard_id
+    # 2) pipeline_step runs the layer forward → output hidden_states b64.npy
+    # Returns {hidden_states, shape, dtype, shard_id, node_id} for Master to chain to the next segment.
+    # Tail segment output is the final hidden_states (lm_head/decode beyond upstream first version, docs line 151).
     #
     async def _execute_pipeline_step(self, task: dict[str, Any]) -> dict[str, Any]:
         params = task.get("params", {}) or {}
@@ -1090,14 +1144,14 @@ class NodeAgent:
         shard_index = int(params.get("shard_index", 0))
         layer_range = params.get("layer_range", [])
         input_ids = params.get("input_ids")
-        hidden_states = params.get("hidden_states")  # b64.npy 或 None (首段)
+        hidden_states = params.get("hidden_states")  # b64.npy or None (first segment)
         position_ids = params.get("position_ids")
         task_id = task.get("task_id", "")
         if not model_id or not layer_range:
             return {"task_id": task_id, "error": "pipeline_step 缺 model_id 或 layer_range"}
-        # 模型路径为不可信输入 — is_safe_path_segment 校验 (防注入下游 URL 路径)。
-        # 注意: model_id 可为绝对路径 (上游 _resolve_model_path 限制根目录), 这里仅
-        # 拦特殊字符, 不拦路径分隔符 (与 model_sync 的 source_node 网络校验不同维度)。
+        # Model path is untrusted input — is_safe_path_segment check (prevents injection into downstream URL paths).
+        # Note: model_id may be an absolute path (upstream _resolve_model_path restricts the root dir); this only
+        # blocks special chars, not path separators (different dimension from model_sync's source_node network check).
         backend = self._backend
         if not isinstance(backend, FusionMLXBackend):
             return {"task_id": task_id, "error": "pipeline_step 需 FusionMLXBackend (上游 /distributed/*)"}
@@ -1123,8 +1177,8 @@ class NodeAgent:
                 "node_id": self.config.node_id,
             }
         except httpx.HTTPStatusError as he:
-            # #65: 上游 /distributed/* 404 = 端点未实现 (fusion-mlx#621), 区分于 shard 不存在。
-            # master 据此映射 FAILED + 明确报错 (不可重试, 非瞬时节点故障)。
+            # #65: upstream /distributed/* 404 = endpoint not implemented (fusion-mlx#621), distinct from missing shard.
+            # master maps this to FAILED + explicit error (non-retryable, not a transient node fault).
             if he.response.status_code == 404:
                 logger.error(f"P3 pipeline_step 上游未实现: task={task_id} model={model_id} 404")
                 return {
@@ -1138,11 +1192,12 @@ class NodeAgent:
             logger.error(f"P3 pipeline_step 失败: task={task_id} model={model_id}: {e}")
             return {"task_id": task_id, "error": f"pipeline_step: {e}"}
 
-    # #79 测试任务 — 在 SandboxExecutor 子进程内跑 operator 下发的命令。
+    # #79 test task — runs operator-supplied commands inside a SandboxExecutor subprocess.
     #
-    # 安全: 默认 test_exec_enabled=False (env FUSION_NODE_TEST_EXEC=1 开),
-    # 且 select_nodes 据 required_capability 匹配 drivers — 未广告 "test" 不派本节点。
-    # 即便误派, 此处 gate 再拒 (纵深防御)。沙箱做 OS 级隔离 (sandbox-exec/unshare + rlimit)。
+    # Security: test_exec_enabled=False by default (env FUSION_NODE_TEST_EXEC=1 to enable),
+    # and select_nodes matches drivers on required_capability — nodes not advertising "test" never get it.
+    # Even if mis-dispatched, the gate here rejects again (defense in depth).
+    # Sandbox provides OS-level isolation (sandbox-exec/unshare + rlimit).
     #
     async def _execute_test(self, task: dict[str, Any]) -> dict[str, Any]:
         task_id = task.get("task_id", "")
@@ -1185,9 +1240,9 @@ class NodeAgent:
             logger.error(f"#79 测试执行失败: task={task_id}: {e}")
             return {"task_id": task_id, "error": f"test exec: {e}", "node_id": self.config.node_id}
 
-    # ── 故障上报 ──
+    # ── Fault reporting ──
 
-    # 向 Master 上报故障。
+    # Report faults to Master.
     async def report_fault(self, fault_type: str, message: str) -> bool:
         try:
             client = await self._get_http_client(5.0)
@@ -1203,13 +1258,13 @@ class NodeAgent:
             return resp.status_code == 200
         except Exception as e:
             logger.error(f"故障上报失败: {e}")
-            #139: 连接失败后重建共享 client (自愈池)。
+            # 139: rebuild the shared client after connection failures (self-healing pool).
             await self._reset_http_client()
             return False
 
-    # ── 生命周期 ──
+    # ── Lifecycle ──
 
-    # 启动节点代理。
+    # Start the node agent.
     async def start(self, with_server: bool = True, auto_discover: bool = False) -> None:
         self._running = True
         logger.info(f"Node Agent 启动: {self.config.node_id}")
@@ -1217,20 +1272,21 @@ class NodeAgent:
         if auto_discover:
             await self._discover_master()
 
-        #128: 首次注册失败不再一次性放弃 — Master 未启动/节点待审批/密钥不一致均后台退避重试,
-        # 审批通过后下一次重试自动上线, 无需重启 agent。
+        # 128: first registration failure no longer gives up — Master down/pending approval/token mismatch
+        # all retry in the background with backoff;
+        # once approved, the next retry brings the node online automatically, no agent restart needed.
         if await self.report_hardware():
             self._registration_task = None
         else:
             logger.info("首次注册未成功, 后台重试中 (退避 2s→60s; 待审批/Master 未启动均自动恢复)")
             self._registration_task = asyncio.create_task(self._registration_retry_loop())
 
-        # 心跳循环
+        # Heartbeat loop
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
-        # 硬件上报循环
+        # Hardware report loop
         self._hardware_task = asyncio.create_task(self._hardware_report_loop())
 
-        # #82: 常驻节点 — 恢复持久化定时任务 + 启动调度宿主循环。
+        # #82: resident node — restore persisted scheduled tasks + start the schedule host loop.
         if self.config.resident:
             await self._schedule_host.load()
             self._schedule_host.start()
@@ -1241,7 +1297,7 @@ class NodeAgent:
             server = AgentServer(agent=self)
             await server.start(host=self.config.agent_host, port=self.config.agent_port)
 
-    # 停止节点代理 — 优雅关停: drain 在途任务后再下线。
+    # Stop the node agent — graceful shutdown: drain in-flight tasks before going offline.
     async def stop(self) -> None:
         self._running = False
         for task in (self._registration_task, self._heartbeat_task, self._hardware_task):
@@ -1251,7 +1307,7 @@ class NodeAgent:
                     await task
                 except asyncio.CancelledError:
                     pass
-        # drain: 取消运行中推理协程并等待退出 (避免静默丢工作)
+        # drain: cancel running inference coroutines and wait for exit (no silently dropped work)
         if self._running_task_handles:
             logger.info(f"关停 drain: 取消 {len(self._running_task_handles)} 个在途任务")
             for handle in list(self._running_task_handles.values()):
@@ -1263,18 +1319,19 @@ class NodeAgent:
                 except (asyncio.CancelledError, Exception):
                     pass
             self._running_task_handles.clear()
-        # #82: 停调度宿主 (stop 内落盘 schedules.json, 重启恢复)
+        # #82: stop the schedule host (stop persists schedules.json, restored on restart)
         await self._schedule_host.stop()
         if self._http_client and not self._http_client.is_closed:
             await self._http_client.aclose()
             self._http_client = None
-        # 通知 Master 离线
+        # Notify Master of offline
         await self.report_fault("shutdown", "Node agent stopped")
         logger.info(f"Node Agent 已停止: {self.config.node_id}")
 
-    # 心跳循环。
-    #128: 注册重试循环 — 指数退避 2/4/8/.../60s, 注册成功即退出; 停机时随 stop() 取消。
-    # initial_delay 参数供测试缩短退避 (生产默认 2.0s)。
+    # Heartbeat loop.
+    # 128: registration retry loop — exponential backoff 2/4/8/.../60s, exits on success;
+    # cancelled with stop() on shutdown.
+    # initial_delay param lets tests shorten the backoff (production default 2.0s).
     async def _registration_retry_loop(self, initial_delay: float = 2.0) -> None:
         delay = initial_delay
         while self._running:
@@ -1291,7 +1348,7 @@ class NodeAgent:
             await self.send_heartbeat()
             await asyncio.sleep(self.config.heartbeat_interval)
 
-    # 硬件上报循环 (仅日志, R1: 用动态采集避免 system_profiler 风暴)。
+    # Hardware report loop (logging only; R1: dynamic collection avoids the system_profiler storm).
     async def _hardware_report_loop(self) -> None:
         while self._running:
             await asyncio.sleep(self.config.report_interval)
@@ -1302,7 +1359,7 @@ class NodeAgent:
                 f"MLX: {load['fusion_mlx_running']} metal={load['metal_util']:.2f}"
             )
 
-    # 通过 mDNS 自动发现 Master 节点。
+    # Auto-discover the Master node via mDNS.
     async def _discover_master(self) -> bool:
         try:
             from fusion_multi_node.discovery import MDNSDiscovery

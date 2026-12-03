@@ -60,13 +60,13 @@ class TestMasterServerHealth:
         data = resp.json()
         assert data["status"] == "ok"
         assert data["role"] == "master"
-        # C11: liveness 带本地依赖检查 (disk/mem/task_store)
+        # C11: liveness includes local dependency checks (disk/mem/task_store)
         assert "checks" in data
         assert data["checks"]["task_store_writable"] is True
 
     @pytest.mark.asyncio
     async def test_health_deep_degraded_no_nodes(self, client):
-        # C11: readiness — 无 ONLINE 节点 → degraded (node_quorum False)
+        # C11: readiness — no ONLINE nodes -> degraded (node_quorum False)
         resp = await client.get("/api/health/deep")
         assert resp.status_code == 200
         data = resp.json()
@@ -77,7 +77,7 @@ class TestMasterServerHealth:
 
     @pytest.mark.asyncio
     async def test_health_deep_ok_with_node(self, client, master_server):
-        # C11: 注册一节点 → readiness ok
+        # C11: register a node -> readiness ok
         await _register_node(client)
         resp = await client.get("/api/health/deep")
         data = resp.json()
@@ -86,11 +86,11 @@ class TestMasterServerHealth:
         assert data["status"] == "ok"
 
 
-# P0-8: Observability 接线后 /api/v1/observability/* 不再 503。
+# P0-8: once Observability is wired, /api/v1/observability/* no longer returns 503.
 class TestMasterServerObservability:
     @pytest.mark.asyncio
     async def test_routes_503_when_not_wired(self):
-        # 未接线 (master 未 start) → 503/empty (旧行为, 验 guard 仍在)
+        # Not wired (master not started) -> 503/empty (old behavior; verifies the guard remains)
         master = ClusterMaster()
         server = MasterServer(master=master, shared_token=TEST_TOKEN)
         server._approval_manager = None
@@ -101,7 +101,7 @@ class TestMasterServerObservability:
 
     @pytest.mark.asyncio
     async def test_export_logs_ok_when_wired(self):
-        # 接线 → 200, 非空 logs 列表
+        # Wired -> 200 with a non-empty logs list
         import time
 
         master = ClusterMaster()
@@ -146,7 +146,7 @@ class TestMasterServerObservability:
             assert resp.status_code == 200
             data = resp.json()
             assert "suggestions" in data
-            assert len(data["suggestions"]) >= 1  # 默认 "集群运行正常" 建议
+            assert len(data["suggestions"]) >= 1  # Default "cluster healthy" suggestion
 
 
 class TestMasterServerNodeManagement:
@@ -201,7 +201,8 @@ class TestMasterServerNodeManagement:
 
     @pytest.mark.asyncio
     async def test_auto_approve_by_env_pattern(self, monkeypatch):
-        # FUSION_AUTO_APPROVE_PATTERNS 匹配 ip 子串 → 免审批自动加入 (容器/可信 LAN)。
+        # FUSION_AUTO_APPROVE_PATTERNS matching an ip substring -> auto-approved join without approval
+        # (containers/trusted LAN).
         monkeypatch.setenv("FUSION_AUTO_APPROVE_PATTERNS", "192.168.,10.")
         master = ClusterMaster(heartbeat_timeout=60.0)
         server = MasterServer(master=master, shared_token=TEST_TOKEN)
@@ -214,7 +215,7 @@ class TestMasterServerNodeManagement:
 
     @pytest.mark.asyncio
     async def test_no_auto_approve_without_env(self, monkeypatch):
-        # 未配 env → 走审批门 (非自动通过), 注册返回 202/待审批。
+        # env unset -> approval gate applies (not auto-approved); register returns 202/pending.
         monkeypatch.delenv("FUSION_AUTO_APPROVE_PATTERNS", raising=False)
         master = ClusterMaster(heartbeat_timeout=60.0)
         server = MasterServer(master=master, shared_token=TEST_TOKEN)
@@ -279,13 +280,13 @@ class TestMasterServerNodeManagement:
             },
             headers=AUTH_HEADERS,
         )
-        # 未知节点应 fail visibly 返回 404, 不再静默吞错返 200
+        # Unknown nodes must fail visibly with 404 instead of silently swallowing the error with 200
         assert resp.status_code == 404
 
     @pytest.mark.asyncio
     async def test_get_node_load_runs_sync_off_event_loop(self, client, master_server):
-        # P1-10 (审计 §4.1): collect_load_report 同步阻塞须在 to_thread 里跑,
-        # 不在事件循环线程 — 验证调用线程 ≠ 当前事件循环线程。
+        # P1-10 (audit §4.1): the blocking collect_load_report must run inside to_thread,
+        # not on the event loop thread — verify the calling thread != the current event loop thread.
         import threading
 
         loop_thread = threading.get_ident()
@@ -305,7 +306,8 @@ class TestMasterServerNodeManagement:
 
 
 class TestProtocolCompat:
-    # P1-17 (审计 §6.7): NodeRegisterRequest.protocol_version 比对, 拒不兼容并给降级指引。
+    # P1-17 (audit §6.7): NodeRegisterRequest.protocol_version comparison rejects incompatible versions with downgrade
+    # guidance.
 
     @pytest.mark.asyncio
     async def test_register_rejects_incompatible_version(self, client, master_server):
@@ -323,14 +325,15 @@ class TestProtocolCompat:
 
     @pytest.mark.asyncio
     async def test_register_accepts_empty_version_legacy(self, client, master_server):
-        # 空串 (旧客户端/直测) 放行 — 灰度期向后兼容, 不阻断。
+        # Empty string (legacy clients / direct calls) is allowed — backward compatible during grayscale rollout,
+        # non-blocking.
         resp = await _register_node(client)
         assert resp.status_code == 200
         assert "n1" in master_server.master.nodes
 
     @pytest.mark.asyncio
     async def test_register_accepts_nonstandard_version(self, client, master_server):
-        # 非标准格式版本 (非纯数字段) 放行 — 不误拒未知格式。
+        # Non-standard version formats (non-numeric segments) are allowed — no false rejection of unknown formats.
         resp = await _register_node(client, protocol_version="dev-build")
         assert resp.status_code == 200
         assert "n1" in master_server.master.nodes
@@ -355,12 +358,14 @@ class TestMasterServerTaskManagement:
 
     @pytest.mark.asyncio
     async def test_submit_task_pipeline(self, client, master_server):
-        # #65: pipeline 模式需 parallel.pipeline_enabled=true 才过门控 (上游 /distributed/* 404 默认关)。
+        # #65: pipeline mode requires parallel.pipeline_enabled=true to pass the gate (upstream /distributed/* is 404;
+        # default off).
         from fusion_multi_node.config import ClusterConfig
 
         cfg = ClusterConfig()
         cfg.set("parallel.pipeline_enabled", True)
-        # #65: 测试节点注册默认 role=worker → 放宽 shard 角色含 worker 让其可派发。
+        # #65: test nodes register with role=worker by default -> relax shard roles to include worker so they can be
+        # dispatched.
         cfg.set("parallel.pipeline_shard_roles", ["worker", "general", "heavy"])
         master_server._cluster_config = cfg
         master_server.master._cluster_config = cfg
@@ -380,7 +385,7 @@ class TestMasterServerTaskManagement:
 
     @pytest.mark.asyncio
     async def test_submit_task_no_nodes(self, client):
-        # P1-H: 无节点 → 入队, 返回 202 (queued=True), 非 503。
+        # P1-H: no nodes -> enqueue, returns 202 (queued=True), not 503.
         resp = await client.post(
             "/api/tasks/submit",
             json={
@@ -522,7 +527,7 @@ class TestMasterServerKVCache:
 
     @pytest.mark.asyncio
     async def test_kv_sync_route_missing_entry(self, client):
-        # GAP-7 (#33): /api/kv/sync 路由 — 条目缺失返 synced=0 (skip), 非 500。
+        # GAP-7 (#33): /api/kv/sync route — missing entries return synced=0 (skip), not 500.
         resp = await client.post(
             "/api/kv/sync",
             json={
@@ -588,14 +593,14 @@ class TestMasterServerLifecycle:
         master_server.master._running = False
 
 
-# ── 节点审批 API ──
+# ── Node approval API ──
 
 
 @pytest.fixture
 def approval_server():
     master = ClusterMaster(heartbeat_timeout=60.0)
     server = MasterServer(master=master, shared_token=TEST_TOKEN)
-    # 保留默认 NodeApprovalManager（不置 None）
+    # Keep the default NodeApprovalManager (do not set it to None)
     return server
 
 
@@ -632,29 +637,29 @@ def _register_payload(node_id="apprv-1"):
 class TestNodeApprovalAPI:
     @pytest.mark.asyncio
     async def test_register_pending_then_approve_then_register_ok(self, client2):
-        # 1. 首次注册 -> 403 pending
+        # 1. First registration -> 403 pending
         resp = await client2.post("/api/nodes/register", json=_register_payload(), headers=AUTH_HEADERS)
         assert resp.status_code == 403
         assert "pending" in resp.json()["detail"]
 
-        # 2. 列出待审批
+        # 2. List pending approvals
         resp = await client2.get("/api/nodes/pending", headers=AUTH_HEADERS)
         assert resp.status_code == 200
         pending = resp.json()["pending"]
         assert any(p["node_id"] == "apprv-1" for p in pending)
 
-        # 3. 审批通过
+        # 3. Approve
         resp = await client2.post(
             "/api/nodes/approve", json={"node_id": "apprv-1", "approved_by": "admin"}, headers=AUTH_HEADERS
         )
         assert resp.status_code == 200
         assert resp.json()["status"] == "ok"
 
-        # 4. 再次注册 -> 200
+        # 4. Register again -> 200
         resp = await client2.post("/api/nodes/register", json=_register_payload(), headers=AUTH_HEADERS)
         assert resp.status_code == 200
 
-        # 5. 心跳 -> 200
+        # 5. Heartbeat -> 200
         resp = await client2.post(
             "/api/nodes/heartbeat",
             json={"node_id": "apprv-1", "available_memory_gb": 60.0, "active_tasks": 0},
@@ -664,17 +669,19 @@ class TestNodeApprovalAPI:
 
     @pytest.mark.asyncio
     async def test_reregister_after_role_assigned_ok(self, client2):
-        #133: 角色已分配的节点再次注册 (agent 重启重宣告) 须 200 —
-        # WORKER 权限集含 NODE_REGISTER; 修前第二次注册即 403 死循环永久离线。
+        #133: a node whose role is already assigned must get 200 when re-registering (agent restart re-announcement) —
+        # the WORKER permission set includes NODE_REGISTER; before the fix the second registration hit 403 in a
+        # permanent-offline loop.
         resp = await client2.post("/api/nodes/register", json=_register_payload("re-reg-1"), headers=AUTH_HEADERS)
-        assert resp.status_code == 403  # 首次 pending
+        assert resp.status_code == 403  # First registration is pending
         resp = await client2.post(
             "/api/nodes/approve", json={"node_id": "re-reg-1", "approved_by": "admin"}, headers=AUTH_HEADERS
         )
         assert resp.status_code == 200
         resp = await client2.post("/api/nodes/register", json=_register_payload("re-reg-1"), headers=AUTH_HEADERS)
-        assert resp.status_code == 200  # 注册成功, role=WORKER 已分配
-        # agent 重启 (同 node_id) 重宣告 — 修前此处 403 "权限不足: node register"
+        assert resp.status_code == 200  # Registration succeeds, role=WORKER assigned
+        # Agent restart (same node_id) re-announcement — before the fix this returned 403 "insufficient permission:
+        # node register"
         resp = await client2.post("/api/nodes/register", json=_register_payload("re-reg-1"), headers=AUTH_HEADERS)
         assert resp.status_code == 200, f"re-register after role assigned: {resp.status_code} {resp.text}"
 
@@ -694,7 +701,7 @@ class TestNodeApprovalAPI:
 
     @pytest.mark.asyncio
     async def test_approve_missing_node_id(self, client2):
-        # P1-10: pydantic NodeApproveRequest.node_id 必填, 空 body → 422 (FastAPI validation)
+        # P1-10: pydantic NodeApproveRequest.node_id is required; empty body -> 422 (FastAPI validation)
         resp = await client2.post("/api/nodes/approve", json={}, headers=AUTH_HEADERS)
         assert resp.status_code == 422
 
@@ -704,7 +711,7 @@ class TestNodeApprovalAPI:
         assert resp.status_code == 401
 
 
-# S2 /api/v1/metrics — Prometheus exposition 集群聚合指标。
+# S2 /api/v1/metrics — Prometheus exposition of cluster-aggregated metrics.
 class TestPrometheusMetrics:
     @pytest.mark.asyncio
     async def test_metrics_requires_auth(self, client):
@@ -720,7 +727,7 @@ class TestPrometheusMetrics:
     @pytest.mark.asyncio
     async def test_metrics_exposition_shape(self, master_server, client):
         await _register_node(client, node_id="n1")
-        # 植入一个已完成任务带派发延迟 + 一个重试计数
+        # Plant a completed task with dispatch latency + a retry count
         master = master_server.master
         t = ClusterTask(
             task_id="m1",
@@ -737,7 +744,7 @@ class TestPrometheusMetrics:
 
         body = (await client.get("/api/v1/metrics", headers=AUTH_HEADERS)).text
 
-        # 关键 metric 必须出现
+        # Key metrics must appear
         for metric in (
             "fusion_cluster_nodes_total",
             "fusion_cluster_nodes_online",
@@ -750,48 +757,49 @@ class TestPrometheusMetrics:
             'fusion_cluster_dispatch_latency_seconds{quantile="0.9"}',
         ):
             assert metric in body, f"metric 缺失: {metric}"
-        # 重试计数 = 2
+        # Retry count = 2
         assert "fusion_cluster_task_retries_total 2" in body
-        # HELP/TYPE 注释对齐 exposition 0.0.4
+        # HELP/TYPE comments aligned with exposition 0.0.4
         assert "# HELP fusion_cluster_nodes_total" in body
         assert "# TYPE fusion_cluster_nodes_total gauge" in body
 
     @pytest.mark.asyncio
     async def test_metrics_empty_cluster(self, client):
         body = (await client.get("/api/v1/metrics", headers=AUTH_HEADERS)).text
-        # 空集群: 计数全 0, 延迟分位 0, count 0
+        # Empty cluster: all counts 0, latency quantiles 0, count 0
         assert "fusion_cluster_nodes_total 0" in body
         assert "fusion_cluster_dispatch_latency_seconds_count 0" in body
         assert 'fusion_cluster_dispatch_latency_seconds{quantile="0.5"} 0.0000' in body
 
-    # P1-24: Prometheus 补熔断/限流/节点级指标 — banned/rate_limited/per-node gauges。
+    # P1-24: Prometheus adds circuit-breaker/rate-limit/node-level metrics — banned/rate_limited/per-node gauges.
     @pytest.mark.asyncio
     async def test_p1_24_node_level_metrics(self, master_server, client):
         await _register_node(client, node_id="n1")
         await _register_node(client, node_id="n2")
         master = master_server.master
-        # 植入限流计数 + ban n2 (直注 _banned_nodes, 模拟 report_fault 达阈值路径 — 节点仍注册)
+        # Plant a rate-limit count + ban n2 (inject directly into _banned_nodes, simulating the report_fault threshold
+        # path — the node stays registered)
         master._rate_limited_total = 7
         master._banned_nodes["n2"] = time.time() + 300.0
 
         body = (await client.get("/api/v1/metrics", headers=AUTH_HEADERS)).text
 
-        # 集群级: banned 计数 + rate_limited 累计
+        # Cluster level: banned count + rate_limited total
         assert "fusion_cluster_banned_nodes" in body
         assert "fusion_cluster_banned_nodes 1" in body
         assert "fusion_cluster_rate_limited_total" in body
         assert "fusion_cluster_rate_limited_total 7" in body
-        # 节点级: n1 正常 (banned=0), n2 ban 中 (banned=1)
+        # Node level: n1 normal (banned=0), n2 currently banned (banned=1)
         assert 'fusion_node_banned{node_id="n1"} 0' in body
         assert 'fusion_node_banned{node_id="n2"} 1' in body
         assert 'fusion_node_active_tasks{node_id="n1"}' in body
         assert 'fusion_node_memory_available_gb{node_id="n1"}' in body
-        # HELP/TYPE 注释齐
+        # HELP/TYPE comments present
         assert "# HELP fusion_node_banned" in body
         assert "# TYPE fusion_node_banned gauge" in body
 
 
-# issue #25: Master 端口被占用 → OSError 带冲突端口提示。
+# issue #25: master port already in use -> OSError with a conflicting-port hint.
 class TestMasterServerStartPortConflict:
     @pytest.mark.asyncio
     async def test_start_port_conflict_raises_with_hint(self, master_server):
@@ -806,7 +814,7 @@ class TestMasterServerStartPortConflict:
                 await master_server.start(host="127.0.0.1", port=11452)
 
 
-# P1-18 (审计 §5.5): 任务状态 SSE 推送 — 事件总线 + /api/tasks/events 端点。
+# P1-18 (audit §5.5): task state SSE push — event bus + /api/tasks/events endpoint.
 class TestTaskEventBus:
     @pytest.mark.asyncio
     async def test_finalize_failed_emits_event(self, master_server):
@@ -910,11 +918,11 @@ class TestTaskEventBus:
         master.tasks[task.task_id] = task
         q = master.subscribe_task_events()
         try:
-            # 灌满队列 (maxsize=256) 后再 emit 一次, 不应抛 QueueFull
+            # Fill the queue (maxsize=256) then emit once more; must not raise QueueFull
             for i in range(256):
                 master._emit_task_event(task, "running")
             master._emit_task_event(task, "running")
-            # 仍能消费到事件 (最旧被丢, 队列满 256)
+            # Events still consumable (oldest dropped, queue full at 256)
             drained = 0
             while not q.empty():
                 await q.get()
@@ -942,16 +950,19 @@ class TestTaskEventBus:
 
     @pytest.mark.asyncio
     async def test_sse_endpoint_registered_and_media_type(self, master_server):
-        # SSE 端点注册为 GET /api/tasks/events, 响应 media_type=text/event-stream。
-        # 不消费无限流体 (ASGITransport 下 StreamingResponse 无限生成器消费会死锁,
-        # 真实服务器的流式首帧验证留 E2E) — 此处验路由契约: 路径/方法/media_type。
+        # The SSE endpoint registers as GET /api/tasks/events with response media_type=text/event-stream.
+        # Do not consume the infinite stream (under ASGITransport consuming a StreamingResponse infinite generator
+        # deadlocks,
+        # streaming first-frame verification is left to E2E on a real server) — verify the route contract here:
+        # path/method/media_type.
         routes = {r.path: r for r in master_server.app.routes}
         assert "/api/tasks/events" in routes
         route = routes["/api/tasks/events"]
         assert route.methods is None or "GET" in route.methods
         endpoint = route.endpoint
         assert endpoint.__name__ == "task_events"
-        # StreamingResponse 的 media_type 在路由 endpoint 闭包内构造, 此处验端点存在即可。
+        # The StreamingResponse media_type is built inside the route endpoint closure; verifying the endpoint exists
+        # here is enough.
 
     @pytest.mark.asyncio
     async def test_sse_endpoint_requires_auth(self):
@@ -965,7 +976,7 @@ class TestTaskEventBus:
 
     @pytest.mark.asyncio
     async def test_p2_7_overflow_drop_records_metric(self, master_server):
-        # P2-7 (审计 §5.5): 满队列丢事件须记 event_dropped 指标, 不静默吞。
+        # P2-7 (audit §5.5): dropping events on a full queue must record an event_dropped metric, never silently.
         master = master_server.master
         master._observability = ClusterObservability()
         task = ClusterTask(
@@ -981,7 +992,7 @@ class TestTaskEventBus:
         try:
             for _ in range(256):
                 master._emit_task_event(task, "running")
-            # 第 257 次 → 丢最旧 1 条 → event_dropped 累 1。
+            # The 257th emit -> drops the oldest 1 -> event_dropped accumulates 1.
             master._emit_task_event(task, "running")
             metrics = master._observability.get_metrics("event_dropped", "cluster")
             assert len(metrics) == 1
@@ -991,7 +1002,7 @@ class TestTaskEventBus:
 
     @pytest.mark.asyncio
     async def test_p2_7_no_drop_no_metric(self, master_server):
-        # 未丢事件 → 无 event_dropped 指标 (只丢才记)。
+        # No events dropped -> no event_dropped metric (only drops are recorded).
         master = master_server.master
         master._observability = ClusterObservability()
         task = ClusterTask(
@@ -1013,15 +1024,15 @@ class TestTaskEventBus:
             master.unsubscribe_task_events(q)
 
 
-# P2-22 (审计 §3.8): Master 限流 — 超阈值返 429, 健康检查豁免。
+# P2-22 (audit §3.8): master rate limiting — over-threshold returns 429; health checks exempt.
 class TestMasterRateLimit:
     @pytest.mark.asyncio
     async def test_burst_returns_429(self):
-        # 阈值 120/60s → 第 121 个非豁免请求返 429。
+        # Threshold 120/60s -> the 121st non-exempt request returns 429.
         master = ClusterMaster()
         server = MasterServer(master=master, shared_token=TEST_TOKEN)
         server._approval_manager = None
-        # 压低阈值加速测试 (不依赖默认 120)。
+        # Lower the threshold to speed up the test (not relying on the default 120).
         server._rate_limiter._max = 5
         transport = ASGITransport(app=server.app)
         async with AsyncClient(transport=transport, base_url="http://test") as c:
@@ -1034,7 +1045,7 @@ class TestMasterRateLimit:
 
     @pytest.mark.asyncio
     async def test_health_exempt_from_ratelimit(self, client):
-        # 健康检查端点豁免限流 — 高频访问不返 429。
+        # Health check endpoint is exempt from rate limiting — high-frequency access never 429s.
         codes = []
         for _ in range(15):
             r = await client.get("/api/health")
@@ -1043,7 +1054,7 @@ class TestMasterRateLimit:
 
 
 class TestConfigReload:
-    # P2-20 (审计 §6.8): /api/v1/config/reload 热加载 — 重读 config.json + 重应用租户配额。
+    # P2-20 (audit §6.8): /api/v1/config/reload hot reload — re-reads config.json + re-applies tenant quotas.
 
     def _write_config(self, path, tenant_max):
         import json as _json
@@ -1058,7 +1069,7 @@ class TestConfigReload:
         self._write_config(cfg_path, 8)
         cfg = ClusterConfig(config_path=str(cfg_path))
         master = ClusterMaster()
-        master.configure_scheduling(1)  # 初始非配置值
+        master.configure_scheduling(1)  # Initial non-config value
         server = MasterServer(master=master, shared_token=TEST_TOKEN, config=cfg)
         server._approval_manager = None
         transport = ASGITransport(app=server.app)
@@ -1067,7 +1078,7 @@ class TestConfigReload:
             assert r.status_code == 200
             assert r.json()["status"] == "ok"
             assert master._tenant_max_concurrent == 8
-            # 改盘后再 reload, 新值生效 (无需重启)
+            # After changing the file on disk, reload applies the new value (no restart needed)
             self._write_config(cfg_path, 2)
             r2 = await c.post("/api/v1/config/reload", headers=AUTH_HEADERS)
             assert r2.status_code == 200
@@ -1076,7 +1087,7 @@ class TestConfigReload:
     @pytest.mark.asyncio
     async def test_reload_no_config_returns_503(self):
         master = ClusterMaster()
-        server = MasterServer(master=master, shared_token=TEST_TOKEN)  # 不传 config
+        server = MasterServer(master=master, shared_token=TEST_TOKEN)  # No config passed
         server._approval_manager = None
         transport = ASGITransport(app=server.app)
         async with AsyncClient(transport=transport, base_url="http://test") as c:
@@ -1095,11 +1106,11 @@ class TestConfigReload:
         server._approval_manager = None
         transport = ASGITransport(app=server.app)
         async with AsyncClient(transport=transport, base_url="http://test") as c:
-            r = await c.post("/api/v1/config/reload")  # 无 Authorization
+            r = await c.post("/api/v1/config/reload")  # No Authorization header
             assert r.status_code == 401
 
 
-# #73 master /api/nodes/{id}/supervisor/{op} 转发到对端 agent。
+# #73 master /api/nodes/{id}/supervisor/{op} forwards to the peer agent.
 class TestSupervisorForward:
     @pytest.mark.asyncio
     async def test_supervisor_forward_ok(self, client, master_server):
@@ -1143,7 +1154,7 @@ class TestSupervisorForward:
         assert body["available"] is False
 
 
-# #82 常驻节点会话登记/交接 — HTTP 契约 + 持久化恢复。
+# #82 resident-node session registration/handoff — HTTP contract + persistent recovery.
 class TestSessionRegistry:
     async def test_register_list_get(self, client):
         resp = await client.post(

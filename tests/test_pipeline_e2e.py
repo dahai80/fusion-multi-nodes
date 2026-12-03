@@ -1,14 +1,15 @@
-# P3 E2E 真实张量 PIPELINE — 接上游 fusion-mlx /distributed/* (#621)。
+# P3 E2E real-tensor PIPELINE — against upstream fusion-mlx /distributed/* (#621).
 #
-# 真实链: ClusterMaster PIPELINE 派发 → PortRoutingTransport → 两 AgentServer 真 FastAPI
+# Real chain: ClusterMaster PIPELINE dispatch → PortRoutingTransport → two AgentServer real FastAPI instances
 # → NodeAgent._execute_pipeline_step → FusionMLXBackend → fusion-mlx /distributed/load_shard
-# + /distributed/pipeline_step (真模型 Llama-3.2-1B-Instruct-4bit, 16 层, 切 [0,8]/[8,16])。
-# 末节点返回最终 hidden_states (b64.npy, shape (1,4,2048))。
+# + /distributed/pipeline_step (real model Llama-3.2-1B-Instruct-4bit, 16 layers, split [0,8]/[8,16]).
+# The last node returns the final hidden_states (b64.npy, shape (1,4,2048)).
 #
-# lm_head/解码超上游首版范围 (docs/distributed-pipeline.md line 151) — 本测试只验层前向链
-# 数值张量 round-trip, 不验 token 生成。
+# lm_head/decoding is out of scope for the upstream first version (docs/distributed-pipeline.md line 151) — this test
+# only verifies
+# numeric tensor round-trip through the layer-forward chain, not token generation.
 #
-# 依赖真 fusion-mlx 运行 + 小模型已下载; 不满足则 skip (不假模型, 不 mock)。
+# Requires a running real fusion-mlx + the small model downloaded; otherwise skip (no fake model, no mock).
 
 from __future__ import annotations
 
@@ -33,7 +34,7 @@ AUTH_HEADERS = {"Authorization": f"Bearer {TEST_TOKEN}"}
 AGENT_PORT_A = 22445
 AGENT_PORT_B = 22446
 
-# 真 fusion-mlx 地址 + api_key (与 ~/.fusion-mlx/settings.json auth.api_key 同源)。
+# Real fusion-mlx address + api_key (same source as ~/.fusion-mlx/settings.json auth.api_key).
 _MLX_URL = os.environ.get("FUSION_MLX_URL", "http://127.0.0.1:11434")
 _MLX_API_KEY = os.environ.get("FUSION_MLX_TEST_API_KEY", "dahai168")
 _MODEL_PATH = os.environ.get(
@@ -57,7 +58,8 @@ def _model_present() -> bool:
 
 
 def _mlx_lib_present() -> bool:
-    # E2E 末段用本地 mlx.core 做 b64.npy 张量 round-trip 断言; 本地无 mlx 包则 skip。
+    # The E2E final segment uses local mlx.core for the b64.npy tensor round-trip assertion; skip if mlx is not
+    # installed locally.
     try:
         import mlx.core  # noqa: F401
 
@@ -72,7 +74,7 @@ skip_no_backend = pytest.mark.skipif(
 )
 
 
-# 按 URL 端口路由到对应 agent ASGI app (复用 P5 测试约定)。
+# route to the matching agent ASGI app by URL port (reuses the P5 test convention).
 class PortRoutingTransport(AsyncBaseTransport):
     def __init__(self, port_to_app: dict[int, Any]):
         self._port_to_app = port_to_app
@@ -97,7 +99,7 @@ class PortRoutingTransport(AsyncBaseTransport):
             await c.aclose()
 
 
-# 真实 NodeAgent + 真 FusionMLXBackend (指向 live fusion-mlx)。
+# Real NodeAgent + real FusionMLXBackend (pointing at live fusion-mlx).
 def _make_real_agent_server(node_id: str, port: int) -> AgentServer:
     backend = FusionMLXBackend(base_url=_MLX_URL, api_key=_MLX_API_KEY)
     agent = NodeAgent(
@@ -127,7 +129,7 @@ def _register_node(client: AsyncClient, node_id: str, port: int) -> Any:
     return client.post("/api/nodes/register", json=payload, headers=AUTH_HEADERS)
 
 
-# 真实张量 PIPELINE 端到端 — 真 fusion-mlx + 真模型层切分。
+# Real-tensor PIPELINE end-to-end — real fusion-mlx + real model layer split.
 @pytest.mark.skipif(
     not (_mlx_alive() and _model_present() and _mlx_lib_present()),
     reason="真 fusion-mlx 未运行 / 小模型未下载 / 本地无 mlx 包",
@@ -169,7 +171,7 @@ class TestPipelineE2E:
         finally:
             await master.stop()
             await routing_transport.aclose()
-            # 清理上游分片 (E2E 过程数据, 只留日志)
+            # clean up upstream shards (E2E intermediate data, logs only)
             await _cleanup_shards()
 
     async def _drain_dispatch(self, master: ClusterMaster, timeout_s: float = 60.0) -> None:
@@ -179,10 +181,10 @@ class TestPipelineE2E:
                 return
             await asyncio.sleep(0.05)
 
-    # 两节点 PIPELINE: shard0 [0,8] embed+layers → shard1 [8,16] layers
-    # → 末节点返回 hidden_states (1,4,2048) b64.npy。
+    # Two-node PIPELINE: shard0 [0,8] embed+layers → shard1 [8,16] layers
+    # → last node returns hidden_states (1,4,2048) b64.npy.
     #
-    # 真 fusion-mlx /distributed/* 真模型层前向, 非退化非 mock。
+    # Real fusion-mlx /distributed/* real-model layer forward — no degradation, no mock.
     #
     async def test_pipeline_two_shard_real_tensor(self, cluster):
         master = cluster["master"]
@@ -217,13 +219,13 @@ class TestPipelineE2E:
         assert final.status == TaskStatus.COMPLETED, f"期望 COMPLETED 实得 {final.status}: {final.error}"
         assert final.error == ""
         result = final.result
-        # 两段都跑通, 末段出口 hidden_states 非空 + 形状 (1,4,2048)
+        # both segments ran; last-segment output hidden_states non-empty with shape (1,4,2048)
         assert result["node_count"] == 2
         assert len(result["steps"]) == 2
         assert result["shape"] == [1, 4, 2048], result["shape"]
         assert result["dtype"].startswith("mlx"), result["dtype"]
         assert isinstance(result["hidden_states"], str) and len(result["hidden_states"]) > 100
-        # b64 能解回 .npy 且形状对 (张量 round-trip 完整)
+        # b64 decodes back to .npy with the right shape (tensor round-trip complete)
         import base64
         import tempfile
 
@@ -241,7 +243,7 @@ class TestPipelineE2E:
         logger.info(f"P3 E2E 通过: final shape {arr.shape} dtype {arr.dtype}")
 
 
-# E2E 后清 fusion-mlx 注册的分片 (过程数据, 不留)。
+# After E2E, remove shards registered on fusion-mlx (intermediate data, nothing left behind).
 async def _cleanup_shards() -> None:
     import httpx
 

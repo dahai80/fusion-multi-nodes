@@ -1,11 +1,11 @@
-# v0.14.0 item 7 — 规则纪元/confirm 持久化测试。
+# v0.14.0 item 7 — rule epoch/confirm persistence tests.
 #
-# 覆盖:
-# - advance 后重启 (新 ClusterMaster 实例) 恢复纪元值。
-# - confirm 存入重启恢复。
-# - 坏盘容错 (缺文件 → 默认 0 / 坏 JSON → 默认 0 不抛)。
-# - 节流脏标 (高频 advance 第二次 defer, _persist_loop 兜底)。
-# - HA standby receive_synced_state 接收纪元/confirm。
+# Covers:
+# - epoch value restored after advance + restart (new ClusterMaster instance).
+# - stored confirms restored after restart.
+# - corrupt-storage tolerance (missing file → default 0 / bad JSON → default 0, no raise).
+# - throttled dirty flag (second high-frequency advance defers, _persist_loop as backstop).
+# - HA standby receive_synced_state receives epoch/confirm.
 
 from __future__ import annotations
 
@@ -33,16 +33,16 @@ def _make_master(tmp_path, host="127.0.0.1", port=M_PORT) -> ClusterMaster:
 class TestRuleEpochPersist:
     @pytest.mark.asyncio
     async def test_advance_persisted_across_restart(self, tmp_path):
-        # 第一实例推进纪元 → 落盘
+        # first instance advances epoch → persisted
         m1 = _make_master(tmp_path)
         epoch = await m1.advance_rule_epoch("rule change A")
         assert epoch == 1
-        # 即时落盘 (距上次 >= throttle, 首次必即时)
+        # immediate persist (gap since last >= throttle, first write is always immediate)
         assert m1._rule_epoch_path.exists()
         data = json.loads(m1._rule_epoch_path.read_text())
         assert data["rule_epoch"] == 1
 
-        # 第二实例重启 → 恢复
+        # second instance restart → restored
         m2 = _make_master(tmp_path)
         m2._load_rule_epoch_state()
         assert await m2.get_rule_epoch() == 1
@@ -50,11 +50,11 @@ class TestRuleEpochPersist:
     @pytest.mark.asyncio
     async def test_confirm_persisted_across_restart(self, tmp_path):
         m1 = _make_master(tmp_path)
-        # 推进纪元 (confirm 依赖 epoch) — 首次即时落盘
+        # advance epoch (confirm depends on epoch) — first write persists immediately
         await m1.advance_rule_epoch("init")
-        # 确认前重置节流时间戳 → confirm 即时落盘 (非节流 defer)
+        # reset throttle timestamp before confirm → confirm persists immediately (not throttle-deferred)
         m1._last_epoch_persist_ts = 0.0
-        # 存 confirm — 需合法 MAC (经 cluster_key derive)
+        # store confirm — requires a valid MAC (derived via cluster_key)
         from fusion_multi_node.security.cluster_key import canonical_json, derive_confirm_relay_key, mac_payload
 
         token = m1._get_dispatch_token()
@@ -77,7 +77,7 @@ class TestRuleEpochPersist:
         )
         assert res["status"] == "ok"
 
-        # 第二实例重启 → 恢复 confirm
+        # second instance restart → confirm restored
         m2 = _make_master(tmp_path)
         m2._load_rule_epoch_state()
         confirms = await m2.get_confirms()
@@ -87,7 +87,7 @@ class TestRuleEpochPersist:
     @pytest.mark.asyncio
     async def test_missing_file_defaults_zero(self, tmp_path):
         m = _make_master(tmp_path)
-        # 无文件 → 默认 0/空, 不抛
+        # no file → default 0/empty, no raise
         m._load_rule_epoch_state()
         assert await m.get_rule_epoch() == 0
         assert await m.get_confirms() == []
@@ -96,7 +96,7 @@ class TestRuleEpochPersist:
     async def test_corrupt_json_defaults_zero(self, tmp_path):
         m = _make_master(tmp_path)
         m._rule_epoch_path.write_text("{not valid json")
-        # 坏 JSON → 默认 0/空, 不抛 (容错 Rule 12)
+        # bad JSON → default 0/empty, no raise (fault tolerance, Rule 12)
         m._load_rule_epoch_state()
         assert await m.get_rule_epoch() == 0
         assert await m.get_confirms() == []
@@ -104,10 +104,10 @@ class TestRuleEpochPersist:
     @pytest.mark.asyncio
     async def test_throttle_defers_second_write(self, tmp_path):
         m = _make_master(tmp_path)
-        # 模拟刚写过 (last_ts 置近) → advance 应节流 defer (代码用 time.time)
+        # simulate a recent write (last_ts set near now) → advance should throttle-defer (code uses time.time)
         m._last_epoch_persist_ts = time.time()
         await m.advance_rule_epoch("first fast")
-        # 节流期: 设脏标不即时落盘新值
+        # throttle window: sets dirty flag, does not persist the new value immediately
         assert m._rule_epoch_dirty is True
 
     @pytest.mark.asyncio
@@ -116,7 +116,7 @@ class TestRuleEpochPersist:
         m._last_epoch_persist_ts = time.time()
         await m.advance_rule_epoch("deferred")
         assert m._rule_epoch_dirty is True
-        # 手动触发持久化兜底逻辑 (_persist_loop 单轮)
+        # manually trigger the persistence backstop (single _persist_loop round)
         m._rule_epoch_dirty = False
         m._last_epoch_persist_ts = 0.0
         await m._persist_rule_epoch_async()
@@ -129,7 +129,7 @@ class TestRuleEpochPersist:
         m = _make_master(tmp_path)
         m._running = True
         await m.advance_rule_epoch("before stop")
-        # 模拟 stop 的最终落盘片段 (不跑完整 stop 避启 server)
+        # simulate the final-persist snippet of stop (skip full stop to avoid starting the server)
         await m._persist_rule_epoch_async()
         data = json.loads(m._rule_epoch_path.read_text())
         assert data["rule_epoch"] == 1
@@ -138,12 +138,12 @@ class TestRuleEpochPersist:
 class TestRuleEpochHASync:
     @pytest.mark.asyncio
     async def test_standby_receives_epoch_via_sync(self, tmp_path):
-        # leader 推进纪元
+        # leader advances epoch
         leader = _make_master(tmp_path, port=11460)
         await leader.advance_rule_epoch("leader rule")
         assert await leader.get_rule_epoch() == 1
 
-        # standby 接收 state sync payload (含 rule_epoch_state)
+        # standby receives state sync payload (containing rule_epoch_state)
         snapshot = leader._build_rule_epoch_snapshot()
         state = {"rule_epoch_state": snapshot, "saved_at": 0.0}
         standby = _make_master(tmp_path, port=11461)
@@ -177,7 +177,7 @@ class TestRuleEpochHASync:
 
     @pytest.mark.asyncio
     async def test_standby_rollback_protection(self, tmp_path):
-        # standby 已有更高纪元 → 同步低纪元不回退
+        # standby already has a higher epoch → syncing a lower epoch does not regress
         standby = _make_master(tmp_path, port=11464)
         await standby.receive_rule_epoch(5, "prior leader")
         state = {"rule_epoch_state": {"rule_epoch": 2, "confirms": {}}, "saved_at": 0.0}

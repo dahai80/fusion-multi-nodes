@@ -1,4 +1,4 @@
-# #82 常驻节点调度宿主测试 — spec 校验/next_run 确定性/持久化 roundtrip/触发循环。
+# #82 resident-node schedule host tests — spec validation / next_run determinism / persistence roundtrip / trigger loop.
 
 import asyncio
 import time
@@ -135,7 +135,7 @@ def test_persist_restore_roundtrip(tmp_path):
     assert restored == 2
     assert host2.get("sched-test") is not None
     assert host2.get("sched-daily") is not None
-    # interval 重启后从 now+every 重排 (不补跑)
+    # after restart, interval reschedules from now+every (no catch-up)
     nxt = host2.get("sched-test")["next_run_at"]
     assert nxt > time.time() + 3500
 

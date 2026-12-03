@@ -1,12 +1,12 @@
-# M9-01 分布式 KV Store — 内存 + 磁盘持久化的键值存储。
+# M9-01 Distributed KV Store — key-value store with in-memory + on-disk persistence.
 #
-# 支持：
-# - PUT/GET/DELETE 基本操作
-# - 分区 (partition) 隔离
-# - TTL 自动过期
-# - 快照/恢复 (M9-03)
-# - 与 ShardReplicator 集成实现多副本
-# - M9-04 FMP 跨节点读写
+# Supports:
+# - Basic PUT/GET/DELETE operations
+# - Partition isolation
+# - Automatic TTL expiry
+# - Snapshot/restore (M9-03)
+# - Multi-replica via ShardReplicator integration
+# - M9-04 FMP cross-node read/write
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
-# KV 条目。
+# KV entry.
 @dataclass
 class KVEntry:
     key: str
@@ -40,7 +40,7 @@ class KVEntry:
         return time.time() - self.updated_at > self.ttl_seconds
 
 
-# 快照条目。
+# Snapshot entry.
 @dataclass
 class KVSnapEntry:
     key: str
@@ -50,7 +50,7 @@ class KVSnapEntry:
     version: int
 
 
-# 分布式 KV Store — 内存 + 磁盘持久化。
+# Distributed KV Store — in-memory + on-disk persistence.
 class DistributedKVStore:
     def __init__(
         self,
@@ -106,8 +106,9 @@ class DistributedKVStore:
         return entry.value
 
     def get_entry(self, key: str, partition: str | None = None) -> KVEntry | None:
-        # AR审计硬伤4: fmp_server._on_kv_get 调 get_entry(key, partition), 原签名只收 1 参
-        # → inbound KV_GET 必 TypeError。增可选 partition, 给定时校验分区匹配。
+        # AR audit flaw 4: fmp_server._on_kv_get calls get_entry(key, partition), but the old signature took 1 arg
+        # → inbound KV_GET always raised TypeError. Added an optional partition; when given, partition match is
+        # verified.
         entry = self._store.get(key)
         if not entry:
             return None
@@ -158,7 +159,7 @@ class DistributedKVStore:
             logger.info(f"KV 清理过期条目: {len(expired)} 个")
         return len(expired)
 
-    # ── M9-03 快照/恢复 ──
+    # ── M9-03 snapshot/restore ──
 
     def snapshot(self, path: str | None = None) -> str:
         snap_path = Path(path) if path else self._data_dir / f"kv_snapshot_{int(time.time())}.json"
@@ -208,7 +209,7 @@ class DistributedKVStore:
         logger.info(f"M9-03 KV 快照恢复: {path} ({restored}/{len(entries)} 条, merge={merge})")
         return restored
 
-    # ── 持久化 ──
+    # ── Persistence ──
 
     def save(self, path: str | None = None) -> bool:
         save_path = Path(path) if path else self._data_dir / "kv_store.json"
@@ -231,15 +232,15 @@ class DistributedKVStore:
             logger.error(f"KV 加载失败: {e}")
             return 0
 
-    # ── M9-04 FMP 跨节点读写 ──
+    # ── M9-04 FMP cross-node read/write ──
 
-    # 设置 FMPInterface，启用跨节点 KV 操作。
+    # Set the FMPInterface, enabling cross-node KV operations.
     def set_fmp_interface(self, fmp_interface: Any, local_node_id: str) -> None:
         self._fmp_interface = fmp_interface
         self._local_node_id = local_node_id
         logger.info(f"DistributedKVStore FMP 已启用: local_node={local_node_id}")
 
-    # M9-04 通过 FMP 从远程节点读取 KV 值。
+    # M9-04 read a KV value from a remote node via FMP.
     async def get_remote(self, key: str, node_id: str, partition: str = "default", timeout: float = 5.0) -> Any:
         if not self._fmp_interface:
             logger.error("FMP 未设置，无法远程读取")
@@ -272,7 +273,7 @@ class DistributedKVStore:
         finally:
             self._pending_requests.pop(request_id, None)
 
-    # M9-04 通过 FMP 向远程节点写入 KV 值。
+    # M9-04 write a KV value to a remote node via FMP.
     async def put_remote(
         self,
         key: str,
@@ -319,7 +320,7 @@ class DistributedKVStore:
         finally:
             self._pending_requests.pop(request_id, None)
 
-    # 处理 KV_GET_RESP / KV_PUT_ACK 响应 — 匹配 pending request 并 resolve future。
+    # Handle KV_GET_RESP / KV_PUT_ACK responses — match the pending request and resolve its future.
     def handle_kv_response(self, msg: Any) -> None:
         try:
             payload = msg.business.payload_as_json()

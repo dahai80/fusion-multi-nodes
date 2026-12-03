@@ -1,7 +1,7 @@
-# M1-05 手动 IP 加入 — mDNS 失败时的 IP 直连回退机制。
+# M1-05 manual IP join — direct-IP fallback when mDNS fails.
 #
-# 提供 join_by_ip() 方法，允许 Agent 通过已知的 Master IP:Port 直接注册，
-# 无需 mDNS 发现。同时提供 Master 端的 /api/join 端点。
+# Provides join_by_ip() so an Agent can register directly via a known Master IP:Port
+# without mDNS discovery. Also provides the Master-side /api/join endpoint.
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from fusion_multi_node.security.mtls import (
 logger = logging.getLogger(__name__)
 
 
-# 手动加入请求。
+# Manual join request.
 @dataclass
 class JoinRequest:
     node_id: str
@@ -38,7 +38,7 @@ class JoinRequest:
             self.capabilities = ["inference"]
 
 
-# 手动加入响应。
+# Manual join response.
 @dataclass
 class JoinResponse:
     success: bool
@@ -49,9 +49,9 @@ class JoinResponse:
     token: str = ""
 
 
-# 手动加入客户端 — Agent 端使用。
+# Manual join client — used on the Agent side.
 #
-# 用法:
+# Usage:
 # client = ManualJoinClient(node_id="node-1")
 # result = await client.join("192.168.1.100", 11452)
 #
@@ -64,12 +64,12 @@ class ManualJoinClient:
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            # P1-9 (审计 §3.3): mTLS 开启时传证书校验 kwargs (fail-closed, mtls.client_kwargs),
-            # 不再裸 httpx.AsyncClient 无证书校验 (即 https 也无证书)。
+            # P1-9 (audit §3.3): pass cert-verification kwargs when mTLS is on (fail-closed, mtls.client_kwargs),
+            # no longer a bare httpx.AsyncClient without cert verification (i.e. https with no certs).
             self._client = httpx.AsyncClient(timeout=self._timeout, **mtls_client_kwargs())
         return self._client
 
-    # 通过 IP 直连方式加入集群。
+    # Join the cluster via direct IP connection.
     async def join(
         self,
         master_host: str,
@@ -95,7 +95,7 @@ class ManualJoinClient:
 
         try:
             client = await self._get_client()
-            # P1-9: 协议随 mTLS 开关 (mtls.scheme() -> "https"/"http"), 不再硬编码 http://。
+            # P1-9: protocol follows the mTLS switch (mtls.scheme() -> "https"/"http"), no longer hardcoded http://.
             url = f"{mtls_scheme()}://{master_host}:{master_port}/api/join"
             resp = await client.post(
                 url,
@@ -133,7 +133,7 @@ class ManualJoinClient:
             logger.error(error)
             return JoinResponse(success=False, error=error)
 
-    # 验证 Master 是否可达。
+    # Verify the Master is reachable.
     async def verify_master(self, master_host: str, master_port: int = 11452) -> bool:
         try:
             client = await self._get_client()
@@ -160,14 +160,15 @@ class ManualJoinClient:
             await self._client.aclose()
 
 
-# 手动加入管理器 — Master 端使用。
+# Manual join manager — used on the Master side.
 #
-# 管理 /api/join 请求的审批流程，与 NodeApprovalManager 集成。
+# Manages the approval flow for /api/join requests, integrated with NodeApprovalManager.
 #
 class ManualJoinManager:
     def __init__(self, cluster_secret: str = "", auto_approve: bool = True):
-        # P1-8 (审计 §3.3): 空 cluster_secret → 警告 (空密钥等同禁用 join 鉴权, 隐患)。
-        # 不强制 raise (兼容无密钥内网部署), 但 handle_join_request 配空密钥则密钥校验跳过。
+        # P1-8 (audit §3.3): empty cluster_secret → warn (an empty key effectively disables join auth, a hazard).
+        # No forced raise (compatible with keyless intranet deployments), but handle_join_request skips secret
+        # verification when configured with an empty key.
         if not cluster_secret:
             logger.warning("ManualJoinManager: cluster_secret 为空, join 鉴权禁用 (内网部署可接受, 跨网段须配密钥)")
         self._cluster_secret = cluster_secret
@@ -175,10 +176,10 @@ class ManualJoinManager:
         self._join_history: list[dict[str, Any]] = []
         self._max_history = 500
 
-    # 处理手动加入请求。
+    # Handle a manual join request.
     #
-    # 返回:
-    # {"status": "ok", "node_id": ..., "token": ...} 或
+    # Returns:
+    # {"status": "ok", "node_id": ..., "token": ...} or
     # {"status": "error", "detail": ...}
     #
     def handle_join_request(self, request_data: dict[str, Any]) -> dict[str, Any]:
@@ -186,15 +187,15 @@ class ManualJoinManager:
         if not node_id:
             return {"status": "error", "detail": "缺少 node_id"}
 
-        # 集群密钥验证
+        # Cluster secret verification
         if self._cluster_secret:
             req_secret = request_data.get("cluster_secret", "")
-            # P1-8 (审计 §3.3): 常量时间比较 (secrets.compare_digest) 防 timing attack, 不再 `!=`。
+            # P1-8 (audit §3.3): constant-time comparison (secrets.compare_digest) against timing attacks, no more `!=`.
             if not secrets.compare_digest(str(req_secret), str(self._cluster_secret)):
                 logger.warning(f"手动加入密钥验证失败: {node_id}")
                 return {"status": "error", "detail": "集群密钥验证失败"}
 
-        # 记录加入历史
+        # Record join history
         self._join_history.append(
             {
                 "node_id": node_id,
@@ -206,7 +207,7 @@ class ManualJoinManager:
             }
         )
 
-        # 清理历史
+        # Trim history
         if len(self._join_history) > self._max_history:
             self._join_history = self._join_history[-self._max_history :]
 

@@ -1,15 +1,16 @@
-# P1-F 跨机 KV 共享规模化压测 — 真端口跨进程 KV 迁移大规模。
+# P1-F cross-machine KV sharing scale stress — large-scale cross-process KV migration over real ports.
 #
-# 真链: N AgentServer 真端口 uvicorn.serve ←→ KVSharingManager 跨 HTTP
-# (/api/kv/warm 推送, /api/kv/transfer 拉取)。验:
-# - 大规模 warm_cache: M prompt × N node, 全成功 (0 丢失)
-# - 迁移延迟: p50 / p99 量测
-# - 预热开销: warm 总耗时 / 单 prompt 耗时
-# - 显存占用代理: total_size_bytes 累计 (合成数据, 非真显存)
+# Real chain: N AgentServers on real ports via uvicorn.serve <-> KVSharingManager over HTTP
+# (/api/kv/warm push, /api/kv/transfer pull). Verifies:
+# - Large-scale warm_cache: M prompts x N nodes, all succeed (0 losses)
+# - Migration latency: p50 / p99 measurement
+# - Warm overhead: total warm time / per-prompt time
+# - VRAM usage proxy: total_size_bytes accumulation (synthetic data, not real VRAM)
 #
-# 非容器: 进程内真 uvicorn 真端口真 socket (测规模 + 延迟 + 丢失, 非容器编排)。
-# 容器规模化见 TestKVContainerStress (skip-gate docker)。
-# 免真模型 — 合成 KVCacheEntry (KV 路由不触推理)。
+# Non-container: real uvicorn, real ports, real sockets in-process (measures scale + latency + loss, not container
+# orchestration).
+# For container scale see TestKVContainerStress (docker skip-gate).
+# No real model — synthetic KVCacheEntry (KV routes never touch inference).
 
 from __future__ import annotations
 
@@ -46,7 +47,7 @@ def _pct(values: list[float], p: float) -> float:
     return s[idx]
 
 
-# 按 URL 端口路由到对应 agent ASGI app。
+# Route by URL port to the corresponding agent ASGI app.
 class PortRoutingTransport(AsyncBaseTransport):
     def __init__(self, port_to_app: dict[int, Any]):
         self._port_to_app = port_to_app
@@ -71,7 +72,7 @@ class PortRoutingTransport(AsyncBaseTransport):
             await c.aclose()
 
 
-# N 真端口 agent, KVSharingManager 跨 HTTP 真路由。
+# N agents on real ports, KVSharingManager routed over real HTTP.
 class _KVCluster:
     def __init__(self, n: int = 3):
         self.n = n
@@ -109,7 +110,7 @@ class _KVCluster:
             self._serve_tasks.append(task)
             ok = await self._wait_health(agent.config.agent_port)
             assert ok, f"agent {agent.config.node_id} 未就绪"
-        # 跨节点 KV URL :11458 硬编码 → 重写为真实端口 (经路由 client)。
+        # Cross-node KV URLs hardcode :11458 -> rewritten to the real ports (via the routing client).
         self._wire_routing()
 
     def _wire_routing(self) -> None:
@@ -178,11 +179,11 @@ def _make_prompts(m: int) -> list[str]:
     return [f"prompt-{i}-prefix-content" for i in range(m)]
 
 
-# 跨机 KV 共享规模化压测 — 0 丢失 + 延迟量测。
+# Cross-machine KV sharing scale stress — 0 losses + latency measurement.
 class TestKVStress:
     @pytest.mark.asyncio
     async def test_warm_cache_scale_zero_loss(self, kv_cluster):
-        # M prompt × N node warm, 全成功 (0 丢失)。
+        # M prompts x N nodes warm, all succeed (0 losses).
         n = kv_cluster.n
         m = 20
         prompts = _make_prompts(m)
@@ -199,7 +200,7 @@ class TestKVStress:
 
     @pytest.mark.asyncio
     async def test_warm_cache_latency_p99(self, kv_cluster):
-        # 单 prompt warm 单节点, 重复测, 量 p50/p99。
+        # Single prompt warmed on a single node, repeated, measuring p50/p99.
         target = kv_cluster.node_ids[1]
         mgr = kv_cluster.servers[0].kv_manager
         latencies: list[float] = []
@@ -213,18 +214,18 @@ class TestKVStress:
         p50 = _pct(latencies, 0.5)
         p99 = _pct(latencies, 0.99)
         logger.info(f"warm 单次延迟: p50={p50 * 1000:.1f}ms p99={p99 * 1000:.1f}ms (n={len(latencies)})")
-        # 单次 warm 跨 HTTP 应 < 500ms (本地 ASGI 路由)。
+        # A single warm over HTTP should take < 500ms (local ASGI routing).
         assert p99 < 1.0, f"warm p99 过高: {p99:.3f}s"
 
     @pytest.mark.asyncio
     async def test_warm_then_transfer_zero_loss(self, kv_cluster):
-        # warm 到 node-0 → transfer 到 node-1/node-2, 验跨节点迁移不丢失。
+        # Warm to node-0 -> transfer to node-1/node-2, verifying cross-node migration loses nothing.
         mgr = kv_cluster.servers[0].kv_manager
         prompts = _make_prompts(10)
         r = await mgr.warm_cache(model_name="llama-1b", prompts=prompts, nodes=[kv_cluster.node_ids[0]])
         assert r["failed"] == 0
 
-        # 逐 prompt transfer node-0 → node-1, 量延迟。
+        # Transfer prompt by prompt node-0 -> node-1, measuring latency.
         latencies: list[float] = []
         lost = 0
         for i, p in enumerate(prompts):
@@ -246,7 +247,7 @@ class TestKVStress:
 
     @pytest.mark.asyncio
     async def test_kv_memory_accumulation(self, kv_cluster):
-        # 累计 total_size_bytes 代理显存占用 (合成数据)。
+        # Accumulate total_size_bytes as the VRAM usage proxy (synthetic data).
         mgr = kv_cluster.servers[0].kv_manager
         r = await mgr.warm_cache(model_name="llama-1b", prompts=_make_prompts(5), nodes=kv_cluster.node_ids)
         assert r["failed"] == 0

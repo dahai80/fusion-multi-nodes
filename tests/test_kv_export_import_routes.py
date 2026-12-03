@@ -1,11 +1,11 @@
-# GAP-7 (#33) S2 — agent export/import 路由端到端 (真 ASGI, 非 mock)。
+# GAP-7 (#33) S2 — agent export/import route end-to-end (real ASGI, no mocks).
 #
-# 覆盖:
-# - POST /api/kv/export: 源节点产含张量 bundle
-# - POST /api/kv/import: 目标节点存入, 张量字节完整 round-trip
-# - 未鉴权 401 (Bearer 缺)
-# - export 不存在 cache_id → 404
-# - 预算超限 → stored=0 (skip)
+# Covers:
+# - POST /api/kv/export: source node produces a bundle containing tensors
+# - POST /api/kv/import: target node stores it, tensor bytes round-trip intact
+# - Unauthenticated 401 (missing Bearer)
+# - export of a nonexistent cache_id -> 404
+# - Budget exceeded -> stored=0 (skip)
 
 from __future__ import annotations
 
@@ -102,7 +102,7 @@ def _make_agent_server(node_id: str, port: int, max_mb: float = 4096.0) -> Agent
 async def export_import_cluster():
     server_a = _make_agent_server("agent-a", AGENT_PORT_A)
     server_b = _make_agent_server("agent-b", AGENT_PORT_B)
-    # 预存源缓存 (无张量 — export_bundle 经合成后端产张量)
+    # Pre-store the source cache (no tensors — export_bundle produces them via the synthetic backend)
     server_a.kv_manager.store_local(_make_entry_with_tensor())
     transport = PortRoutingTransport({AGENT_PORT_A: server_a.app, AGENT_PORT_B: server_b.app})
     client = AsyncClient(transport=transport, base_url="http://test")
@@ -144,14 +144,14 @@ class TestKVExportImportRoutes:
 
     async def test_import_stores_tensor_round_trip(self, export_import_cluster):
         client, server_a, server_b = export_import_cluster
-        # 源导出
+        # Source export
         exp = await client.post(
             f"http://agent-a:{AGENT_PORT_A}/api/kv/export",
             json={"cache_id": "kv-export", "model_name": "llama-1b"},
             headers=AUTH_HEADERS,
         )
         bundle = exp.json()["bundle"]
-        # 目标导入
+        # Target import
         imp = await client.post(
             f"http://agent-b:{AGENT_PORT_B}/api/kv/import",
             json={"bundle": bundle},
@@ -159,7 +159,7 @@ class TestKVExportImportRoutes:
         )
         assert imp.status_code == 200, imp.text
         assert imp.json()["stored"] == 1
-        # 目标本地查回 — 张量字节存在
+        # Looked back up locally on the target — tensor bytes present
         restored = server_b.kv_manager.lookup_local_by_id("kv-export")
         assert restored is not None
         assert restored.shards[0].tensor is not None
@@ -174,7 +174,8 @@ class TestKVExportImportRoutes:
         assert resp.status_code == 401
 
     async def test_import_budget_reject_oversize(self):
-        # 目标预算 0 MB → 任何条目超限 → stored=0 (skip, 不静默存)。源端预算宽松能存。
+        # Target budget 0 MB -> every entry exceeds it -> stored=0 (skip, no silent store). The source has a generous
+        # budget and can store.
         server_a = _make_agent_server("agent-a", AGENT_PORT_A, max_mb=4096.0)
         server_a.kv_manager.store_local(_make_entry_with_tensor())
         server_b = _make_agent_server("agent-b", AGENT_PORT_B, max_mb=0.0)

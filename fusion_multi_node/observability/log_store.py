@@ -1,9 +1,9 @@
-# M8 日志存储与智能诊断 — 集中日志存储、导出、异常模式识别。
+# M8 log storage and smart diagnostics — centralized log storage, export, anomaly pattern recognition.
 #
-# - 日志集中存储（内存+磁盘）
-# - 多格式导出（JSON/CSV/文本）
-# - 智能故障诊断（异常模式检测、根因分析）
-# - 日志清理与轮转
+# - Centralized log storage (memory + disk)
+# - Multi-format export (JSON/CSV/text)
+# - Smart fault diagnosis (anomaly pattern detection, root cause analysis)
+# - Log cleanup and rotation
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
-# 存储的日志条目。
+# Stored log entry.
 @dataclass
 class StoredLog:
     timestamp: float
@@ -39,7 +39,7 @@ class StoredLog:
         return LogLevel.from_str(self.level)
 
 
-# 诊断结果。
+# Diagnosis result.
 @dataclass
 class DiagnosisResult:
     pattern: str
@@ -51,7 +51,7 @@ class DiagnosisResult:
     confidence: float = 0.0
 
 
-# 已知异常模式
+# Known fault patterns
 FAULT_PATTERNS = [
     {
         "name": "node_heartbeat_timeout",
@@ -98,7 +98,7 @@ FAULT_PATTERNS = [
 ]
 
 
-# 日志存储管理器。
+# Log store manager.
 class LogStore:
     def __init__(
         self,
@@ -246,9 +246,9 @@ class LogStore:
         }
 
 
-# 智能故障诊断器。
+# Smart fault diagnoser.
 #
-# 基于日志模式匹配和统计分析，识别异常模式并提供诊断建议。
+# Identifies anomaly patterns via log pattern matching and statistical analysis, and provides diagnosis suggestions.
 #
 class FaultDiagnoser:
     def __init__(self, custom_patterns: list[dict[str, str]] | None = None):

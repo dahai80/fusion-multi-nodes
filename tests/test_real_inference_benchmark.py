@@ -1,10 +1,13 @@
-# P1-12 (审计 §6.5): 真推理吞吐基准 — 单节点 vs 多节点 DATA 并行。
+# P1-12 (audit §6.5): real-inference throughput benchmark — single node vs multi-node DATA parallelism.
 #
-# skip-gate: 真 fusion-mlx 运行 + 小模型可加载 (同 test_data_parallelism_e2e.py),
-# 不满足则 skip (不假模型, 不 mock)。测单/多节点 DATA 并行吞吐 (task/s), 记基准值
-# (非断言绝对值 — 受机器负载波动), 断言多节点 > 单节点增益存在 (多节点不退化)。
+# skip-gate: real fusion-mlx running + small model loadable (same as test_data_parallelism_e2e.py),
+# otherwise skip (no fake model, no mock). Measures single/multi-node DATA-parallel throughput (task/s), records
+# baseline values
+# (no absolute assertions — machine load fluctuates), asserts a multi-node > single-node gain exists (multi-node does
+# not regress).
 #
-# 运行: ~/claude-home/fusion-mlx/start.sh start; 模型默认 mlx-community-Llama-3.2-1B-Instruct-4bit, api_key dahai168。
+# Run: ~/claude-home/fusion-mlx/start.sh start; default model mlx-community-Llama-3.2-1B-Instruct-4bit, api_key
+# dahai168.
 
 from __future__ import annotations
 
@@ -35,7 +38,7 @@ _MODEL_NAME = os.environ.get(
     "FUSION_BENCH_MODEL",
     "mlx-community-Llama-3.2-1B-Instruct-4bit",
 )
-_BENCH_PROMPTS = 6  # 每场景并发请求数 (小, 受真模型延迟, 控总时长)
+_BENCH_PROMPTS = 6  # concurrent requests per scenario (small, bound by real model latency, controls total duration)
 
 
 def _mlx_alive() -> bool:
@@ -122,7 +125,8 @@ def _bench_task(tid: str) -> ClusterTask:
     )
 
 
-# P1-12: 真模型单/多节点 DATA 并行吞吐基准 (记值, 断言多节点不退化)。
+# P1-12: real-model single/multi-node DATA-parallel throughput benchmark (records values, asserts multi-node does not
+# regress).
 @_skip_no_backend
 class TestRealInferenceBenchmark:
     @pytest.fixture
@@ -166,16 +170,18 @@ class TestRealInferenceBenchmark:
                 return
             await asyncio.sleep(0.05)
 
-    # 单节点 vs 双节点 DATA 并行吞吐 — 多节点不退化 (增益 ≥0.9× 单节点)。
+    # Single vs two-node DATA-parallel throughput — multi-node must not regress (gain >= 0.9x single).
     #
-    # 真模型延迟抖动大, 不卡绝对增益比 (理想 >1×), 仅断言多节点吞吐不低于单节点 0.9×
-    # (多节点不该因调度开销退化), 记录两基准值供回归对比。
+    # Real-model latency jitter is large, so no absolute gain ratio is asserted (ideal >1x); only asserts multi-node
+    # throughput
+    # is at least 0.9x single-node (scheduling overhead must not cause regression); records both baselines for
+    # regression comparison.
     #
     async def test_single_vs_multi_node_throughput(self, cluster):
         master = cluster["master"]
         transport = ASGITransport(app=cluster["master_app"])
         async with AsyncClient(transport=transport, base_url="http://test") as client:
-            # 单节点场景: 注册 1 节点, 本地强制派发到 agent-a
+            # single-node scenario: register 1 node, force-local dispatch to agent-a
             await client.post(
                 "/api/nodes/register",
                 json={
@@ -201,7 +207,7 @@ class TestRealInferenceBenchmark:
             single_completed = sum(1 for t in master.tasks.values() if t.status == TaskStatus.COMPLETED)
             single_failed = sum(1 for t in master.tasks.values() if t.status == TaskStatus.FAILED)
 
-            # 清场景任务, 注册第二节点
+            # clear scenario tasks, register the second node
             master.tasks.clear()
             await client.post(
                 "/api/nodes/register",
@@ -240,7 +246,7 @@ class TestRealInferenceBenchmark:
         assert multi_failed == 0, f"双节点有失败: {multi_failed}"
         assert single_completed == _BENCH_PROMPTS, f"单节点完成数不匹配: {single_completed}/{_BENCH_PROMPTS}"
         assert multi_completed == _BENCH_PROMPTS, f"双节点完成数不匹配: {multi_completed}/{_BENCH_PROMPTS}"
-        # 多节点不退化 (≥0.9× 单节点) — 真模型抖动留余量, 不卡绝对增益
+        # multi-node does not regress (>=0.9x single) — margin for real-model jitter, no absolute gain assertion
         assert multi_tput >= single_tput * 0.9, (
             f"多节点吞吐退化: multi={multi_tput:.2f} < single*0.9={single_tput * 0.9:.2f}"
         )

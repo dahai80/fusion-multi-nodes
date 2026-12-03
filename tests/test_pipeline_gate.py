@@ -1,4 +1,5 @@
-# #65: pipeline 模式门控 — pipeline_enabled=False 早拒; shard 角色过滤; 404 → upstream_missing → FAILED。
+# #65: pipeline mode gating — early reject when pipeline_enabled=False; shard role filtering; 404 → upstream_missing →
+# FAILED.
 
 from __future__ import annotations
 
@@ -47,7 +48,7 @@ async def client(app):
 
 @pytest.mark.asyncio
 async def test_pipeline_disabled_rejects_submit(client, master_server):
-    # pipeline_enabled=False → submit mode=pipeline 返 400 明确报错
+    # pipeline_enabled=False → submit mode=pipeline returns 400 with an explicit error
     resp = await client.post(
         "/api/tasks/submit",
         json={"name": "t", "mode": "pipeline", "model_name": "big-model"},
@@ -61,7 +62,8 @@ async def test_pipeline_disabled_rejects_submit(client, master_server):
 async def test_pipeline_enabled_passes_gate(client, master_server):
     master_server._cluster_config = _config(True)
     master_server.master._cluster_config = _config(True)
-    # pipeline 开 + 有节点 → 不在 submit 拦 (落到 assign_task 调度; 无 ONLINE 节点 → 503)
+    # pipeline on + nodes available → not blocked at submit (falls through to assign_task scheduling; no ONLINE node →
+    # 503)
     resp = await client.post(
         "/api/tasks/submit",
         json={"name": "t", "mode": "pipeline", "model_name": "big-model"},
@@ -72,7 +74,7 @@ async def test_pipeline_enabled_passes_gate(client, master_server):
 
 @pytest.mark.asyncio
 async def test_pipeline_shard_role_filter():
-    # #65: pipeline 模式 + pipeline_shard_roles=["heavy"] → 非 heavy 角色节点被排除
+    # #65: pipeline mode + pipeline_shard_roles=["heavy"] → non-heavy role nodes excluded
     master = ClusterMaster(heartbeat_timeout=60.0)
     master._cluster_config = _config(True)
     from fusion_multi_node.master import NodeInfo
@@ -103,7 +105,7 @@ async def test_pipeline_shard_role_filter():
 
 @pytest.mark.asyncio
 async def test_execute_pipeline_step_404_upstream_missing():
-    # agent 侧: /distributed/pipeline_step 404 → 返 upstream_missing:True
+    # agent side: /distributed/pipeline_step 404 → returns upstream_missing:True
     from fusion_multi_node.agent.node_agent import AgentConfig, FusionMLXBackend, NodeAgent
 
     config = AgentConfig(node_id="n1", fusion_mlx_port=11434)
@@ -124,7 +126,7 @@ async def test_execute_pipeline_step_404_upstream_missing():
 
 @pytest.mark.asyncio
 async def test_dispatch_pipeline_upstream_missing_finalizes_failed():
-    # master 侧: _dispatch_to_node 返 upstream_missing → _dispatch_pipeline 映射 FAILED (不可重试)
+    # master side: _dispatch_to_node returns upstream_missing → _dispatch_pipeline maps to FAILED (non-retryable)
     master = ClusterMaster(heartbeat_timeout=60.0)
     master._cluster_config = _config(True)
     from fusion_multi_node.master import NodeInfo

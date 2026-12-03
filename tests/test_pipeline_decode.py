@@ -1,11 +1,11 @@
-# H1 PIPELINE decode 单元测试 — mock httpx, 不依赖真 fusion-mlx。
+# H1 PIPELINE decode unit tests — mocked httpx, no dependency on a real fusion-mlx.
 #
-# 上游 fusion-mlx /distributed/decode 端点 (issue #630) 未落地 → 调用必 404。
-# 本测验覆盖:
-# 1. FusionMLXBackend.decode POST /distributed/decode 带 Bearer 鉴权头 (mock client)
-# 2. DistributedMLXBridge.pipeline_inference decode 404 → fallback decoded=False + 返隐藏状态
-# 3. pipeline_inference decode 200 → decoded=True 取 output
-# 4. pipeline_inference decode 异常 → fallback decoded=False (不 crash)
+# Upstream fusion-mlx /distributed/decode endpoint (issue #630) not implemented yet → calls always 404.
+# This test covers:
+# 1. FusionMLXBackend.decode POST /distributed/decode with Bearer auth header (mock client)
+# 2. DistributedMLXBridge.pipeline_inference decode 404 → fallback decoded=False + hidden states returned
+# 3. pipeline_inference decode 200 → decoded=True, output taken
+# 4. pipeline_inference decode exception → fallback decoded=False (no crash)
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ def _mock_resp(status_code: int, json_body: dict | None = None) -> MagicMock:
     return resp
 
 
-# FusionMLXBackend.decode — POST /distributed/decode 鉴权 + 返值。
+# FusionMLXBackend.decode — POST /distributed/decode auth + return value.
 class TestFusionMLXBackendDecode:
     @pytest.mark.asyncio
     async def test_decode_sends_bearer_auth(self):
@@ -52,7 +52,8 @@ class TestFusionMLXBackendDecode:
 
     @pytest.mark.asyncio
     async def test_decode_no_api_key_omits_auth(self, monkeypatch):
-        # client_key() env 链三态全清, 隔离本机 shell 常驻 FUSION_CLIENT_KEY。
+        # clear all three states of the client_key() env chain, isolating from a resident FUSION_CLIENT_KEY in the
+        # local shell.
         monkeypatch.delenv("FUSION_CLIENT_KEY", raising=False)
         monkeypatch.delenv("FUSION_MLX_API_KEY", raising=False)
         monkeypatch.delenv("MLX_API_KEY", raising=False)
@@ -80,10 +81,10 @@ class TestFusionMLXBackendDecode:
                 await backend.decode(shard_id="0", hidden_states="hs")
 
 
-# DistributedMLXBridge.pipeline_inference — decode 端点未就绪 fallback。
+# DistributedMLXBridge.pipeline_inference — fallback when the decode endpoint is not ready.
 #
-# node_chain 经 forward 链 (/distributed/pipeline_step) 跑通后, 末段调 decode。
-# #630 未落地 → 404/异常 → decoded=False, output=hidden_states (末段 forward 输出)。
+# After node_chain completes the forward chain (/distributed/pipeline_step), the last segment calls decode.
+# #630 not implemented → 404/exception → decoded=False, output=hidden_states (last segment's forward output).
 #
 class TestPipelineDecodeFallback:
     @pytest.mark.asyncio
@@ -92,9 +93,9 @@ class TestPipelineDecodeFallback:
         mock_client = AsyncMock()
         mock_client.is_closed = False
 
-        # forward 链: 单节点 pipeline_step 返 output=hidden_out
+        # forward chain: single-node pipeline_step returns output=hidden_out
         forward_resp = _mock_resp(200, {"output": "hidden_out"})
-        # decode: 404 (上游 #630 未落地)
+        # decode: 404 (upstream #630 not implemented)
         decode_resp_404 = _mock_resp(404)
         mock_client.post = AsyncMock(side_effect=[forward_resp, decode_resp_404])
 
@@ -162,7 +163,7 @@ class TestPipelineDecodeFallback:
         mock_client = AsyncMock()
         mock_client.is_closed = False
 
-        # 2 节点: forward 链 2 次 (各返 output) + decode 1 次 = 共 3 次 post
+        # 2 nodes: forward chain twice (each returns output) + decode once = 3 posts total
         forward_resp0 = _mock_resp(200, {"output": "hs_inter"})
         forward_resp1 = _mock_resp(200, {"output": "hs_final"})
         decode_resp = _mock_resp(200, {"output": "tok"})
@@ -178,6 +179,6 @@ class TestPipelineDecodeFallback:
 
         decode_call = mock_client.post.call_args_list[-1]
         body = decode_call.kwargs["json"]
-        assert body["shard_id"] == 1  # 末段 shard_id = len(node_chain)-1
+        assert body["shard_id"] == 1  # last segment shard_id = len(node_chain)-1
         assert body["hidden_states"] == "hs_final"
         assert body["max_tokens"] == 1
