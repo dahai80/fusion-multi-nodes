@@ -447,6 +447,11 @@ await master.assign_task(task)
 
 > Real-model E2E verified (Llama-3.2-1B-Instruct-4bit, 16 layers split [0,8]/[8,16],
 > see `tests/test_pipeline_e2e.py`). Requires fusion-mlx running + `mlx.fusion_mlx_api_key` configured.
+>
+> **#152 Engine credentials**: every node agent calls fusion-mlx `/v1/*` and `/distributed/*` —
+> when the engine has auth enabled, set `mlx.fusion_mlx_api_key` in the agent's `config.json`
+> (explicit config wins) or export `FUSION_CLIENT_KEY`. The agent probes the engine once at
+> startup and warns if auth is enabled but no key is configured, instead of failing mid-dispatch.
 
 ```python
 from fusion_multi_node.master import ClusterMaster, ClusterTask, NodeInfo, ParallelMode

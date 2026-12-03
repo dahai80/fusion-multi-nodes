@@ -109,7 +109,8 @@ class NodeApprovalManager:
         self._load()
 
     # #143: atomically persist all approval state. Failure logs a warning only —
-    # the approval hot path is unaffected.
+    # the approval hot path is unaffected. #151: callers merge from disk first (see
+    # _merge_from_disk), so this snapshot is a union across concurrent instances.
     def _save(self) -> None:
         try:
             self._persist_path.parent.mkdir(parents=True, exist_ok=True)
@@ -166,6 +167,43 @@ class NodeApprovalManager:
                 f"#143 审批状态已恢复: {len(self._approved)} approved / "
                 f"{len(self._pending)} pending / {len(self._rejected)} rejected"
             )
+            for nid, req in self._approved.items():
+                logger.info(f"#151 恢复已审批节点: {nid} (by {req.approved_by}, approved_at={int(req.approved_at)})")
+
+    # #151: merge-on-write — the on-disk file is a union source, not a snapshot to
+    # overwrite. Two master instances (e.g. 127.0.0.1 + 0.0.0.0 double start during an
+    # upgrade) each hold their own manager; a full-snapshot save from one used to erase
+    # approvals made by the other (approved node fell back to pending mid-run with no
+    # restart). Before any mutation, import approved/rejected entries from disk that this
+    # instance has never seen; in-memory state wins for known keys (never demote an
+    # in-memory approval/rejection).
+    def _merge_from_disk(self) -> None:
+        if not self._persist_path.exists():
+            return
+        try:
+            data = json.loads(self._persist_path.read_text())
+        except Exception as e:
+            logger.warning(f"#151 审批状态合并读盘失败 (跳过合并): {e}")
+            return
+        imported = 0
+        for key, target in (("approved", self._approved), ("rejected", self._rejected)):
+            for d in data.get(key, []) or []:
+                try:
+                    req = ApprovalRequest.from_dict(d)
+                    nid = req.node_id
+                    # Admin decisions are durable intent: adopt the other instance's
+                    # decision even over a local pending request; never demote an
+                    # in-memory approval/rejection.
+                    if not nid or nid in target or req.status.value != key:
+                        continue
+                    if nid in self._pending:
+                        del self._pending[nid]
+                    target[nid] = req
+                    imported += 1
+                except Exception:
+                    continue
+        if imported:
+            logger.info(f"#151 合并其他实例写入的审批状态: {imported} 条")
 
     def request_join(
         self,
@@ -176,6 +214,7 @@ class NodeApprovalManager:
         cluster_secret_hash: str = "",
         metadata: dict[str, Any] | None = None,
     ) -> ApprovalRequest:
+        self._merge_from_disk()
         if node_id in self._approved:
             logger.debug(f"节点已审批通过: {node_id}")
             return self._approved[node_id]
@@ -207,6 +246,7 @@ class NodeApprovalManager:
         return req
 
     def approve(self, node_id: str, approved_by: str = "admin") -> bool:
+        self._merge_from_disk()
         req = self._pending.pop(node_id, None)
         if not req:
             logger.warning(f"审批失败: 无待审批请求 {node_id}")
@@ -220,6 +260,7 @@ class NodeApprovalManager:
         return True
 
     def reject(self, node_id: str, reason: str = "") -> bool:
+        self._merge_from_disk()
         req = self._pending.pop(node_id, None)
         if not req:
             logger.warning(f"拒绝失败: 无待审批请求 {node_id}")
@@ -232,12 +273,15 @@ class NodeApprovalManager:
         return True
 
     def is_approved(self, node_id: str) -> bool:
+        self._merge_from_disk()
         return node_id in self._approved
 
     def get_pending(self) -> list[ApprovalRequest]:
+        self._merge_from_disk()
         return list(self._pending.values())
 
     def get_approved(self) -> list[ApprovalRequest]:
+        self._merge_from_disk()
         return list(self._approved.values())
 
     def revoke_approval(self, node_id: str) -> bool:

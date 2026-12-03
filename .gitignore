@@ -48,3 +48,4 @@ logs/
 
 .fusion-multi-node.*.pid
 .preview-stack/
+docs/*.docx

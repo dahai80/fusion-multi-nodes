@@ -450,6 +450,11 @@ await master.assign_task(task)
 
 > 真模型 E2E 已验证（Llama-3.2-1B-Instruct-4bit，16 层切分 [0,8]/[8,16]，
 > 见 `tests/test_pipeline_e2e.py`）。需 fusion-mlx 运行 + 配置 `mlx.fusion_mlx_api_key`。
+>
+> **#152 引擎凭据**：每个节点 agent 都要调 fusion-mlx 的 `/v1/*` 与 `/distributed/*` —
+> 引擎启用鉴权时，请在 agent 的 `config.json` 设置 `mlx.fusion_mlx_api_key`（显式配置优先）
+> 或导出 `FUSION_CLIENT_KEY`。agent 启动时探测一次引擎鉴权状态，未配置 key 即告警，
+> 不再等到派发中途才暴露 401。
 
 ```python
 from fusion_multi_node.master import ClusterMaster, ClusterTask, NodeInfo, ParallelMode
