@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.18
+version: 0.20.19
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,11 +23,11 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.18-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.19-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1617%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1623%20passed-brightgreen" alt="Tests">
 </p>
 
 ---
@@ -47,13 +47,22 @@ source_of_truth:
 > accepts `FUSION_MULTINODE_ROLE` (legacy `ROLE` still works, #127).
 > 1584 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
 
+> **🔧 v0.20.19 (2026-12-04) — Approval merge-on-read across master instances, engine-auth probe (#151, #152)**
+>
+> Root-caused #151 from live logs: two master instances alive concurrently (double start during
+> upgrade) each full-snapshot-saved `approvals.json`, erasing the other's approvals mid-run —
+> every entry point now merge-on-reads the file, admin decisions never demoted. #152: agent
+> probes fusion-mlx auth once at startup and warns on 401 with the exact config surface
+> (`mlx.fusion_mlx_api_key` / `FUSION_CLIENT_KEY`) instead of failing mid-dispatch. 1623
+> tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
+
 > **🔧 v0.20.18 (2026-12-03) — Pipeline token contract over HTTP (#148)**
 >
 > `mode=pipeline` submits over HTTP now carry engine-level `input_ids` on
 > `TaskSubmitRequest` — pipeline segment 0 requires token ids (the master
 > never tokenizes prompts), so submits without them failed upstream with a
 > 400. Submit-time validation (400 without a non-empty int list) and
-> forwarding via `task.params` to `_dispatch_pipeline` on shard 0. 1617
+> forwarding via `task.params` to `_dispatch_pipeline` on shard 0. 1623
 > tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
 
 > **🔧 v0.20.17 (2026-12-03) — Restart-safe cluster state, pipeline over HTTP, English comments (#143-#145)**
@@ -66,7 +75,7 @@ source_of_truth:
 > surface the filter summary on `task.error` instead of silent PENDING
 > (#144); pipeline e2e reads `hidden_size` from the model's `config.json`
 > instead of hardcoding 2048 (#145). Repo-wide comment sweep to English
-> (runtime strings stay Chinese). 1617 tests, ruff clean. See
+> (runtime strings stay Chinese). 1623 tests, ruff clean. See
 > [CHANGELOG](docs/CHANGELOG.md).
 
 > **🔧 v0.20.16 (2026-12-03) — Ops lifecycle, LAN reachability, heartbeat & HTTP pool self-heal (#136-#139)**

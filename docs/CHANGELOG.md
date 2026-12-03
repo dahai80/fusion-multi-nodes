@@ -7,7 +7,7 @@ doc_type: changelog
 title: {zh: "fusion-multi-node 完整更新日志", en: "fusion-multi-node Full Changelog"}
 audience: engineer
 status: draft
-version: 0.20.18
+version: 0.20.19
 updated: 2026-12-03
 owner: "@dahai"
 source_of_truth:
@@ -20,6 +20,26 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.20.19] - 2026-12-04 — Approval merge-on-read across master instances, engine-auth startup probe (#151, #152)
+
+### Fixed
+- **#151** — an approved node fell back to pending without a restart. Log forensics showed two
+  master instances alive concurrently (`127.0.0.1:11452` + `0.0.0.0:11452` double start during an
+  upgrade), each holding a `NodeApprovalManager` whose full-snapshot `approvals.json` save erased
+  the other's approvals (log: approved at one line, pending again later, no restart between).
+  Fix: merge-on-read — every public entry point (`request_join`/`approve`/`reject`/`revoke`/
+  `is_approved`/`get_pending`/`get_approved`) imports approved/rejected entries from disk that
+  this instance never saw before mutating; admin decisions are durable intent (a disk approval
+  adopts over a local pending; in-memory decisions are never demoted). Restore log now lists
+  each approved node id.
+- **#152** — `mlx.fusion_mlx_api_key` -> `FusionMLXBackend` wiring verified intact (since v0.10.0:
+  `to_node_agent_config()` maps it into the backend ctor with the `client_key()` env fallback).
+  Added the missing failure visibility: the agent probes `GET /v1/models` once at startup —
+  401 without a configured key warns with the exact config surface
+  (`mlx.fusion_mlx_api_key` / `FUSION_CLIENT_KEY`); 401 with a key warns about mismatch;
+  engine down skips silently. README/README_CN document agent engine credentials.
+  1623 tests, ruff clean.
 
 ## [0.20.18] - 2026-12-03 — Pipeline token contract over HTTP (#148)
 
