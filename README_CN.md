@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.17
+version: 0.20.18
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,16 +23,24 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.17-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.18-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1615%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1617%20passed-brightgreen" alt="Tests">
 </p>
 
 > 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.17。
 
 ---
+
+> **🔧 v0.20.18（2026-12-03）— HTTP pipeline token 契约（#148）**
+>
+> HTTP `mode=pipeline` 提交现携带引擎级 `input_ids`（`TaskSubmitRequest`）—
+> pipeline 第 0 段需要 token ids（master 不做 tokenize），缺省时上游必然
+> 400。提交期校验（非空整数列表，否则 400），经 `task.params` 转发至
+> `_dispatch_pipeline` 第 0 段。1617 项测试通过，ruff 无告警。详见
+> [CHANGELOG](docs/CHANGELOG.md)。
 
 > **🔧 v0.20.17（2026-12-03）— 重启安全集群状态 / HTTP 可用 pipeline / 注释英文化（#143-#145）**
 >
