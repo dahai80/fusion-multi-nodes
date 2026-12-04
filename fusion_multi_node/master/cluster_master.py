@@ -470,7 +470,13 @@ class ClusterMaster:
             existing = self.nodes.get(info.node_id)
             if existing is not None:
                 # Re-register = PATCH: keep Master-authoritative runtime fields; update only hardware-declared fields.
-                info.status = existing.status if existing.status != NodeStatus.OFFLINE else NodeStatus.ONLINE
+                # #168: FAULT resets on re-register like OFFLINE — a live agent proving itself must not
+                # stay latched in FAULT (dispatch starvation).
+                info.status = (
+                    existing.status
+                    if existing.status not in (NodeStatus.OFFLINE, NodeStatus.FAULT)
+                    else NodeStatus.ONLINE
+                )
                 info.last_heartbeat = now
                 info.active_tasks = existing.active_tasks
                 info.max_tasks = existing.max_tasks
@@ -1086,6 +1092,18 @@ class ClusterMaster:
                     elif node.active_tasks < node.max_tasks:
                         node.status = NodeStatus.ONLINE
                         logger.info(f"节点恢复空闲: {node.hostname}")
+                elif node.status == NodeStatus.FAULT:
+                    # #168: FAULT was latched forever (never touched here) and starved dispatch even
+                    # after the agent re-registered/heartbeated. A fresh heartbeat proves liveness —
+                    # recover to ONLINE (fault counts decay via the report_fault window). A stale
+                    # heartbeat transitions to OFFLINE like every other live state.
+                    if now - node.last_heartbeat < self.heartbeat_timeout:
+                        node.status = NodeStatus.ONLINE
+                        logger.info(f"#168 节点故障恢复: {node.hostname} (心跳新鲜, FAULT → ONLINE)")
+                    else:
+                        node.status = NodeStatus.OFFLINE
+                        offline_nodes.append(node.node_id)
+                        logger.warning(f"#168 节点故障转离线: {node.hostname} (心跳过期)")
         # P1-15: OFFLINE nodes' in-flight tasks switch to retry (take _tasks_lock outside _nodes_lock, no nesting).
         if not offline_nodes:
             return
@@ -2043,6 +2061,13 @@ class ClusterMaster:
                 logger.warning(
                     f"#72 过期 master 派发被节点 {nid} 拒 (fencing_rejected, 不重试): {r.get('error', '')[:120]}"
                 )
+            elif isinstance(r, dict) and r.get("cancelled"):
+                # #168: user-initiated cancel — the agent's in-flight task ends with
+                # {"error": "cancelled", "cancelled": True}. Not a node fault: no report_fault,
+                # no logic_fail, no transient retry (the task is cancelled master-side;
+                # _finalize_task skips non-RUNNING tasks so CANCELLED is preserved).
+                errors.append(f"{nid}: 已取消 (cancelled)")
+                logger.info(f"节点 {nid} 任务被用户取消 ({task.task_id}), 不计熔断: {r.get('error', '')[:120]}")
             elif isinstance(r, dict) and "error" in r:
                 # C9: agent internal error (OOM/bad model) returns 200+ok+error - visible to the circuit breaker
                 errors.append(f"{nid}: {r['error']}")
@@ -2199,6 +2224,12 @@ class ClusterMaster:
                     success=False,
                     error=f"流水线步骤 {nid}: 上游 /distributed/* 未实现 (fusion-mlx#621)",
                 )
+                return
+            if isinstance(r, dict) and r.get("cancelled"):
+                # #168: user cancel during a pipeline segment — not a node fault, no report_fault.
+                # Finalize non-retryably (skips when the task is already CANCELLED master-side).
+                await self._finalize_task(task, success=False, error=f"流水线步骤 {nid} 已取消 (cancelled)")
+                logger.info(f"流水线步骤 {nid} 被用户取消 ({task.task_id}), 不计熔断")
                 return
             if isinstance(r, dict) and "error" in r:
                 await self._finalize_task(task, success=False, error=f"流水线步骤 {nid}: {r['error']}")

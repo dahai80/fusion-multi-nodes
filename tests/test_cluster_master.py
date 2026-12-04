@@ -1165,7 +1165,7 @@ class TestP1FaultToleranceScheduling:
         assert task.exclude_nodes.count("dup") == 1, "exclude_nodes 不重复"
 
     # ──
-  # P1-21: exponential retry backoff + next_retry_at persistence ──
+    # P1-21: exponential retry backoff + next_retry_at persistence ──
 
     @pytest.mark.asyncio
     async def test_p1_21_backoff_exponential(self):
@@ -1953,3 +1953,105 @@ class TestIdempotencyPersistence:
         m2 = ClusterMaster()
         await m2._restore_tasks()
         assert await m2.try_idempotency("key-1") is None
+
+
+# ── #168: user cancel is not a node fault; latched FAULT recovers on fresh heartbeat/re-register ──
+
+
+class TestCancelNotFault:
+    def _online_node(self, node_id: str = "n1", port: int = 30091) -> NodeInfo:
+        return NodeInfo(
+            node_id=node_id,
+            hostname=node_id,
+            ip_address="10.0.0.1",
+            port=port,
+            status=NodeStatus.ONLINE,
+            available_memory_gb=48.0,
+            total_memory_gb=64.0,
+            last_heartbeat=time.time(),
+            max_tasks=4,
+        )
+
+    def _task(self, task_id: str = "t-cancel") -> ClusterTask:
+        return ClusterTask(
+            task_id=task_id,
+            name=task_id,
+            mode=ParallelMode.DATA,
+            model_name="qwen-1b",
+            task_type="inference",
+            params={"prompt": "hi", "messages": [], "max_tokens": 8},
+        )
+
+    @pytest.mark.asyncio
+    async def test_cancelled_dispatch_result_no_fault(self, monkeypatch):
+        master = ClusterMaster()
+        fault_calls = []
+
+        async def _fake_dispatch(client, task, nid, nodes, tok):
+            return {"error": "cancelled", "cancelled": True}
+
+        monkeypatch.setattr(master, "_dispatch_to_node", _fake_dispatch)
+
+        async def _spy_fault(node_id, fault_type="", message=""):
+            fault_calls.append((node_id, fault_type))
+
+        monkeypatch.setattr(master, "report_fault", _spy_fault)
+        task = self._task()
+        task.assigned_nodes = ["n1"]
+        task.status = TaskStatus.CANCELLED
+        master.tasks[task.task_id] = task
+        await master._dispatch_data(task, ["n1"], {"n1": self._online_node()}, "tok")
+        assert not fault_calls, "#168 cancelled 结果不应 report_fault"
+        assert "n1" not in master._banned_nodes, "#168 cancelled 不应 ban 节点"
+        assert task.status == TaskStatus.CANCELLED, "#168 cancelled 不应覆盖 CANCELLED 终态"
+
+    @pytest.mark.asyncio
+    async def test_cancelled_pipeline_step_no_fault(self, monkeypatch):
+        master = ClusterMaster()
+        fault_calls = []
+
+        async def _fake_dispatch(client, task, nid, nodes, tok, pipeline_step_params=None):
+            return {"error": "cancelled", "cancelled": True}
+
+        monkeypatch.setattr(master, "_dispatch_to_node", _fake_dispatch)
+
+        async def _spy_fault(node_id, fault_type="", message=""):
+            fault_calls.append((node_id, fault_type))
+
+        monkeypatch.setattr(master, "report_fault", _spy_fault)
+        task = self._task("t-cancel-pipe")
+        task.status = TaskStatus.CANCELLED
+        master.tasks[task.task_id] = task
+        await master._dispatch_pipeline(task, ["n1"], {"n1": self._online_node()}, "tok")
+        assert not fault_calls, "#168 流水线段 cancelled 不应 report_fault"
+        assert task.status == TaskStatus.CANCELLED, "#168 流水线 cancelled 不应覆盖终态"
+
+    @pytest.mark.asyncio
+    async def test_fault_recovers_on_fresh_heartbeat(self):
+        master = ClusterMaster()
+        node = self._online_node("n1")
+        node.status = NodeStatus.FAULT
+        master.nodes["n1"] = node
+        await master._refresh_node_statuses()
+        assert node.status == NodeStatus.ONLINE, "#168 FAULT + 心跳新鲜应恢复 ONLINE"
+
+    @pytest.mark.asyncio
+    async def test_fault_survives_stale_heartbeat(self):
+        master = ClusterMaster()
+        node = self._online_node("n1")
+        node.status = NodeStatus.FAULT
+        node.last_heartbeat = time.time() - 999
+        master.nodes["n1"] = node
+        await master._refresh_node_statuses()
+        assert node.status == NodeStatus.OFFLINE, "#168 FAULT + 心跳过期应转 OFFLINE"
+
+    @pytest.mark.asyncio
+    async def test_reregister_resets_fault(self):
+        master = ClusterMaster()
+        node = self._online_node("n1")
+        node.status = NodeStatus.FAULT
+        master.nodes["n1"] = node
+        fresh = self._online_node("n1")
+        ok = await master.register_node(fresh)
+        assert ok is True
+        assert master.nodes["n1"].status == NodeStatus.ONLINE, "#168 再注册应重置 FAULT → ONLINE"
