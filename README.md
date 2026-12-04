@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.22
+version: 0.20.23
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,11 +23,11 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.22-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.23-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1642%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1647%20passed-brightgreen" alt="Tests">
 </p>
 
 ---
@@ -46,6 +46,16 @@ source_of_truth:
 > plus token/config provenance logging for faster diagnosis (#130); `start.sh`
 > accepts `FUSION_MULTINODE_ROLE` (legacy `ROLE` still works, #127).
 > 1584 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
+
+> **🔧 v0.20.23 (2026-12-04) — User task cancel no longer marks the executing node FAULT (#168)**
+>
+> Cancelling a task dispatched to a busy node latched the node into `FAULT`
+> (`agent_internal_error: cancelled`) — the classification had no branch for the agent's
+> `{"cancelled": true}` result, so a healthy node got fault pressure and dispatch starved
+> it. Cancelled results are now classified as a normal terminal outcome (no fault, no
+> retry, `CANCELLED` state preserved), and latched `FAULT` recovers: fresh heartbeat or
+> re-register returns the node to `ONLINE`, stale heartbeat decays to `OFFLINE`. 1647
+> tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
 
 > **🔧 v0.20.22 (2026-12-04) — Config-gated loopback peers for same-machine clusters (#164)**
 >
