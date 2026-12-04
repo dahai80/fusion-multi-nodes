@@ -1928,7 +1928,9 @@ class ClusterMaster:
                 max_keepalive_connections=max_keepalive if max_keepalive > 0 else None,
             )
             logger.info(f"P1-13 派发 HTTP 连接池: max_connections={max_conn} max_keepalive={max_keepalive}")
-            self._dispatch_http = httpx.AsyncClient(timeout=300.0, limits=limits, **mtls_client_kwargs())
+            self._dispatch_http = httpx.AsyncClient(
+                trust_env=False, timeout=300.0, limits=limits, **mtls_client_kwargs()
+            )
         return self._dispatch_http
 
     def _is_http_pii_scrub_enabled(self) -> bool:
@@ -3758,7 +3760,7 @@ class ClusterMaster:
         # dragged down).
         def _post() -> None:
             try:
-                with httpx.Client(timeout=10.0) as client:
+                with httpx.Client(trust_env=False, timeout=10.0) as client:
                     resp = client.post(url, json=payload)
                     if resp.status_code >= 400:
                         logger.warning(f"告警 webhook 返回 {resp.status_code}: {resp.text[:200]}")

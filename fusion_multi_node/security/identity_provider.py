@@ -65,7 +65,9 @@ class IdentityProvider:
         url = f"{self._base_url}/api/v1/auth/verify"
         logger.info(f"#74 identity verify JWT ({url})")
         try:
-            resp = httpx.post(url, json={"token": token}, headers=self._headers(), timeout=self._timeout)
+            resp = httpx.post(
+                url, json={"token": token}, headers=self._headers(), timeout=self._timeout, trust_env=False
+            )
         except Exception as e:
             logger.critical(f"#74 identity 不可达 (fail-closed 拒): {e}")
             raise
@@ -96,7 +98,7 @@ class IdentityProvider:
 
         url = f"{self._base_url}/api/v1/admin/tenants/{tid}/quota"
         try:
-            resp = httpx.get(url, headers=self._headers(), timeout=self._timeout)
+            resp = httpx.get(url, headers=self._headers(), timeout=self._timeout, trust_env=False)
         except Exception as e:
             logger.warning(f"#74 identity 取配额失败 (退回本地): tid={tid} {e}")
             return None
@@ -127,7 +129,7 @@ class IdentityProvider:
         if user_id is not None:
             payload["user_id"] = user_id
         try:
-            resp = httpx.post(url, json=payload, headers=self._headers(), timeout=self._timeout)
+            resp = httpx.post(url, json=payload, headers=self._headers(), timeout=self._timeout, trust_env=False)
         except Exception as e:
             logger.warning(f"#74 identity 上报用量失败 (best-effort, 忽略): tid={tid} {e}")
             return

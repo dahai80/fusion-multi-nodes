@@ -162,7 +162,8 @@ class TestMtlsTransport:
             # 1) Client with the master-1 cert -> 200
             ctx = mtls_mod.client_ssl_context()
             assert ctx is not None
-            async with httpx.AsyncClient(verify=ctx, timeout=5.0) as client:
+            # trust_env=False: loopback TLS test must never route through an OS system proxy (#158)
+            async with httpx.AsyncClient(verify=ctx, timeout=5.0, trust_env=False) as client:
                 resp = await client.get(
                     f"https://127.0.0.1:{port}/api/health",
                     headers={"Authorization": "Bearer test-token"},
@@ -171,7 +172,7 @@ class TestMtlsTransport:
 
             # 2) Cert-less client -> TLS handshake failure (ConnectError / SSLError)
             with pytest.raises((httpx.ConnectError, Exception)) as ei:
-                async with httpx.AsyncClient(timeout=3.0) as bare:
+                async with httpx.AsyncClient(timeout=3.0, trust_env=False) as bare:
                     await bare.get(
                         f"https://127.0.0.1:{port}/api/health",
                         headers={"Authorization": "Bearer test-token"},
@@ -217,7 +218,7 @@ class TestMtlsTransport:
             rogue_ctx.load_verify_locations(rogue_ca)
             # The cluster side trusts the prov CA, not the rogue CA -> handshake fails
             with pytest.raises(Exception):
-                async with httpx.AsyncClient(verify=rogue_ctx, timeout=3.0) as client:
+                async with httpx.AsyncClient(verify=rogue_ctx, timeout=3.0, trust_env=False) as client:
                     await client.get(
                         f"https://127.0.0.1:{port}/api/health",
                         headers={"Authorization": "Bearer test-token"},

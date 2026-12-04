@@ -34,6 +34,7 @@ from fusion_multi_node.agent.rate_pacer import PacerConfig, RateLimitExhausted, 
 from fusion_multi_node.security.mtls import client_kwargs as mtls_client_kwargs
 from fusion_multi_node.security.mtls import scheme as mtls_scheme
 from fusion_multi_node.utils.auth import is_safe_path_segment
+from fusion_multi_node.utils.utils import warn_if_system_proxy
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +94,7 @@ class FusionMLXBackend(InferenceBackend):
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=self._timeout)
+            self._client = httpx.AsyncClient(trust_env=False, timeout=self._timeout)
         return self._client
 
     @property
@@ -611,7 +612,7 @@ class NodeAgent:
 
     def _probe_engine_auth_sync(self) -> None:
         try:
-            resp = httpx.get(f"{self._backend.base_url}/v1/models", timeout=3.0)
+            resp = httpx.get(f"{self._backend.base_url}/v1/models", timeout=3.0, trust_env=False)
         except Exception as e:
             logger.debug(f"#152 引擎未就绪, 跳过鉴权探测: {e}")
             return
@@ -635,7 +636,7 @@ class NodeAgent:
             # /v1/models must carry api_key Bearer — fusion-mlx with auth enabled always 401s without it (issue #60).
             _api_key = self.config.fusion_mlx_api_key or client_key()
             _headers = {"Authorization": f"Bearer {_api_key}"} if _api_key else {}
-            resp = httpx.get(f"{_mlx_url}/v1/models", timeout=3.0, headers=_headers)
+            resp = httpx.get(f"{_mlx_url}/v1/models", timeout=3.0, headers=_headers, trust_env=False)
             if resp.status_code == 200:
                 return "fusion-mlx running"
         except Exception:
@@ -691,6 +692,7 @@ class NodeAgent:
                 timeout=timeout,
                 headers=headers,
                 limits=httpx.Limits(keepalive_expiry=2.0),
+                trust_env=False,
                 **mtls_client_kwargs(),
             )
         return self._http_client
@@ -1296,6 +1298,8 @@ class NodeAgent:
     async def start(self, with_server: bool = True, auto_discover: bool = False) -> None:
         self._running = True
         logger.info(f"Node Agent 启动: {self.config.node_id}")
+        # #158: visibility for VPN/proxy tools — cluster clients are direct-connect regardless.
+        warn_if_system_proxy(logger)
         # #152: fail visibly on engine-auth mismatch — a fusion-mlx with auth enabled and
         # no key configured 401s on /v1/* and /distributed/*, surfacing only deep inside
         # dispatch errors. Probe once at startup; engine down → skip silently.

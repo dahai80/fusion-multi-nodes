@@ -260,7 +260,7 @@ async def _cleanup_shards() -> None:
     import httpx
 
     try:
-        async with httpx.AsyncClient(timeout=10.0) as c:
+        async with httpx.AsyncClient(trust_env=False, timeout=10.0) as c:
             r = await c.get(
                 f"{_MLX_URL}/distributed/shards",
                 headers={"Authorization": f"Bearer {_MLX_API_KEY}"},

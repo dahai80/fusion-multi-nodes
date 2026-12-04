@@ -52,7 +52,7 @@ def _free_port() -> int:
 
 async def _wait_health(url: str, headers: dict, timeout: float = 15.0) -> bool:
     deadline = time.monotonic() + timeout
-    async with httpx.AsyncClient(timeout=2.0) as c:
+    async with httpx.AsyncClient(trust_env=False, timeout=2.0) as c:
         while time.monotonic() < deadline:
             try:
                 r = await c.get(url, headers=headers)
@@ -181,7 +181,7 @@ class TestRealNetworkE2E:
     @pytest.mark.asyncio
     async def test_real_task_dispatch_cross_http(self, cluster):
         # submit task via master:11452 real HTTP → dispatched to agent's real HTTP /api/execute.
-        async with httpx.AsyncClient(timeout=15.0) as c:
+        async with httpx.AsyncClient(trust_env=False, timeout=15.0) as c:
             resp = await c.post(
                 f"http://127.0.0.1:{cluster.master_port}/api/tasks/submit",
                 json={
@@ -274,7 +274,7 @@ class TestRealNetworkE2E:
             assert reconnected, f"重连节点 {dropped_id} 未恢复 ONLINE"
 
             # dispatchable again — submit a task, agent-0 should receive it.
-            async with httpx.AsyncClient(timeout=15.0) as c:
+            async with httpx.AsyncClient(trust_env=False, timeout=15.0) as c:
                 resp = await c.post(
                     f"http://127.0.0.1:{cluster.master_port}/api/tasks/submit",
                     json={
@@ -356,7 +356,7 @@ class TestContainerE2E:
             deadline = time.monotonic() + 60.0
             registered = 0
             while time.monotonic() < deadline:
-                async with httpx.AsyncClient(timeout=5.0) as c:
+                async with httpx.AsyncClient(trust_env=False, timeout=5.0) as c:
                     try:
                         r = await c.get(
                             "http://127.0.0.1:11452/api/nodes",
@@ -372,7 +372,7 @@ class TestContainerE2E:
             assert registered >= 2, f"跨容器注册节点不足: 期望 2, 实际 {registered}"
 
             # cross-container dispatch (via host:11452 → in-container agent).
-            async with httpx.AsyncClient(timeout=30.0) as c:
+            async with httpx.AsyncClient(trust_env=False, timeout=30.0) as c:
                 resp = await c.post(
                     "http://127.0.0.1:11452/api/tasks/submit",
                     json={

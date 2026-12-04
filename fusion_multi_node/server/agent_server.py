@@ -403,7 +403,7 @@ class AgentServer:
             _probe_headers = {"Authorization": f"Bearer {_api_key}"} if _api_key else {}
             fusion_mlx_ok = False
             try:
-                async with httpx.AsyncClient(timeout=2.0) as c:
+                async with httpx.AsyncClient(trust_env=False, timeout=2.0) as c:
                     resp = await c.get(f"{backend_url}/v1/models", headers=_probe_headers)
                     fusion_mlx_ok = resp.status_code == 200
             except Exception as e:

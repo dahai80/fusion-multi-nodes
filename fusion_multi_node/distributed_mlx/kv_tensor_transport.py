@@ -136,7 +136,7 @@ class MLXKVTransport:
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=self._timeout, **mtls_client_kwargs())
+            self._client = httpx.AsyncClient(trust_env=False, timeout=self._timeout, **mtls_client_kwargs())
         return self._client
 
     def _headers(self) -> dict[str, str]:
