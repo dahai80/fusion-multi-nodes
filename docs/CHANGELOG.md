@@ -7,7 +7,7 @@ doc_type: changelog
 title: {zh: "fusion-multi-node 完整更新日志", en: "fusion-multi-node Full Changelog"}
 audience: engineer
 status: draft
-version: 0.20.25
+version: 0.20.26
 updated: 2026-12-04
 owner: "@dahai"
 source_of_truth:
@@ -20,6 +20,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.20.26] - 2026-12-04 — Pending-queue redrive: requeued tasks dispatch after nodes recover (#176)
+
+### Fixed
+- **#176** — a task requeued by the retry-exclusion select-fail path (#171 round 2) had no
+  redrive trigger once nodes recovered: `_pending_queue` only drained on node register / task
+  complete / cancel. The heartbeat offline→online transition did not drain and the retry loop
+  no longer owned the task, so it sat `PENDING` forever with all nodes online (live evidence:
+  `task_67131fa952f5`, both agents up, >7 min). Two fixes: (1) new `_redrive_pending_if_online()`
+  drains the queue when non-empty and ≥1 node is online, called from the 10s health check loop
+  as a self-healing safety net (covers heartbeat recovery, FAULT recovery, any missed external
+  trigger); (2) `_finalize_task` — the dispatch-backfill completion path — now drains the queue
+  too; it frees node quota on every outcome but was the one completion path without a drain.
+  1660 tests, ruff clean.
 
 ## [0.20.25] - 2026-12-04 — Retry exclude is single-use: recovered nodes dispatch again (#171 round 2)
 
