@@ -2240,3 +2240,79 @@ class TestRetryExcludeSingleUse:
         assert ok is True, "无候选 → 入 P1-H 队列等待 (返回 True)"
         assert task.retry_exclude_nodes == [], "#171 零候选 requeue 也要消费 retry exclude (节点恢复后可派发)"
         assert task.status == TaskStatus.PENDING
+
+
+class TestPendingQueueRedrive:
+    # #176: a task requeued by the retry-exclusion select-fail path had no redrive trigger once
+    # nodes recovered — health loop now drains the queue when non-empty + a node is online, and
+    # the dispatch-backfill completion path (_finalize_task) drains too.
+
+    def _online_node(self, node_id: str, port: int) -> NodeInfo:
+        return NodeInfo(
+            node_id=node_id,
+            hostname=node_id,
+            ip_address="10.0.0.1",
+            port=port,
+            status=NodeStatus.ONLINE,
+            available_memory_gb=48.0,
+            total_memory_gb=64.0,
+            last_heartbeat=time.time(),
+            max_tasks=4,
+        )
+
+    def _task(self, task_id: str, mode=ParallelMode.DATA) -> ClusterTask:
+        return ClusterTask(
+            task_id=task_id,
+            name=task_id,
+            mode=mode,
+            model_name="qwen-1b",
+            task_type="inference",
+            params={"prompt": "hi", "messages": [], "max_tokens": 8},
+        )
+
+    @pytest.mark.asyncio
+    async def test_redrive_dispatches_when_node_online(self):
+        master = ClusterMaster()
+        master.nodes["n1"] = self._online_node("n1", 1)
+        task = self._task("t-redrive")
+        task.status = TaskStatus.PENDING
+        master._enqueue_pending(task)
+        assert len(master._pending_queue) == 1
+        await master._redrive_pending_if_online()
+        assert task.status == TaskStatus.RUNNING, f"#176 在线节点 + 队列非空应重驱派发: {task.status}"
+        assert master._pending_queue == []
+
+    @pytest.mark.asyncio
+    async def test_redrive_noop_when_no_node_online(self):
+        master = ClusterMaster()
+        task = self._task("t-wait")
+        task.status = TaskStatus.PENDING
+        master._enqueue_pending(task)
+        await master._redrive_pending_if_online()
+        assert task.status == TaskStatus.PENDING, "#176 无在线节点不得派发"
+        assert len(master._pending_queue) == 1, "无在线节点任务留在队列等自愈"
+
+    @pytest.mark.asyncio
+    async def test_redrive_noop_when_queue_empty(self):
+        master = ClusterMaster()
+        master.nodes["n1"] = self._online_node("n1", 1)
+        await master._redrive_pending_if_online()
+        assert master._pending_queue == []
+
+    @pytest.mark.asyncio
+    async def test_finalize_drains_pending_queue(self):
+        master = ClusterMaster()
+        master.nodes["n1"] = self._online_node("n1", 1)
+        running = self._task("t-running")
+        running.status = TaskStatus.RUNNING
+        running.assigned_nodes = ["n1"]
+        master.nodes["n1"].active_tasks = 1
+        master.tasks[running.task_id] = running
+        queued = self._task("t-queued")
+        queued.status = TaskStatus.PENDING
+        master._enqueue_pending(queued)
+        # dispatch-backfill completion frees quota — the drain must fire here too (previously missing)
+        await master._finalize_task(running, success=True, error="")
+        assert running.status == TaskStatus.COMPLETED
+        assert queued.status == TaskStatus.RUNNING, "#176 回填完成路径应触发队列排空"
+        assert master._pending_queue == []
