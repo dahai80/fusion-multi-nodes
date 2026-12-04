@@ -7,7 +7,7 @@ doc_type: changelog
 title: {zh: "fusion-multi-node 完整更新日志", en: "fusion-multi-node Full Changelog"}
 audience: engineer
 status: draft
-version: 0.20.24
+version: 0.20.25
 updated: 2026-12-04
 owner: "@dahai"
 source_of_truth:
@@ -20,6 +20,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.20.25] - 2026-12-04 — Retry exclude is single-use: recovered nodes dispatch again (#171 round 2)
+
+### Fixed
+- **#171 (round 2)** — live verification of v0.20.24 found a residual starvation path:
+  `retry_exclude_nodes` was only recomputed inside `_enqueue_retry`. When `select_nodes`
+  returned zero candidates because of the retry exclusion itself (both agents down at the
+  failed attempt, both recovered since), the #144 requeue re-enqueued the task with the stale
+  exclusion still attached — every subsequent drain repeated the same failing selection and
+  the task stayed `PENDING` forever with all nodes online. `assign_task` now treats the retry
+  exclude as single-use: capture it, clear it immediately after the `select_nodes` attempt
+  (whatever the outcome), and use the captured set for the TOCTOU re-pick — the next drain
+  with recovered nodes dispatches. H3 persistence already skips the field. 1656 tests,
+  ruff clean.
 
 ## [0.20.24] - 2026-12-04 — Bounded retry exclude: one transient 429 no longer starves a pipeline task (#171)
 
