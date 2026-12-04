@@ -7,7 +7,7 @@ doc_type: changelog
 title: {zh: "fusion-multi-node 完整更新日志", en: "fusion-multi-node Full Changelog"}
 audience: engineer
 status: draft
-version: 0.20.20
+version: 0.20.21
 updated: 2026-12-03
 owner: "@dahai"
 source_of_truth:
@@ -20,6 +20,28 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.20.21] - 2026-12-04 — Direct-connect cluster traffic, heartbeat 404 re-register, agent rate limit knob (#158-#161)
+
+### Fixed
+- **#158** — with a macOS system proxy active (VPN tools are common), httpx `trust_env=True`
+  (default) routed every loopback cluster request — agent→master, master→agent,
+  agent→fusion-mlx — through the proxy, which returned 502 empty-body. All 22 internal httpx
+  clients now run `trust_env=False` (cluster traffic is loopback/LAN-only by design and always
+  direct-connect); startup logs a warning when an OS/env proxy is detected. Real-socket test
+  clients pinned too — on a proxy-enabled machine the suite went from 7 setup errors + a flaky
+  mTLS loopback failure to fully green.
+- **#160** — after a master restart, heartbeats for a node the new master has never seen 404
+  forever (the #128 registration retry loop only runs before the first successful
+  registration); the node stayed offline until an agent restart. `send_heartbeat` now treats
+  404 as registration loss: reset the fail streak, warn, re-enter the registration retry loop
+  (no-op when one is already running). With the #151 persisted approval state the node returns
+  to online without operator action; non-404 rejections keep fail-streak semantics.
+- **#161** — the agent-side per-IP rate limit was hardcoded 30 req/60s; all master-dispatched
+  traffic arrives from one client IP, so dispatch fan-out / load tests exhausted the budget
+  mid-run. Mirror of the #153 master fix: `security.agent_rate_limit_max_requests` (default 30,
+  **0 disables**) and `security.agent_rate_limit_window_seconds` (default 60.0) with validators,
+  mapped through `AgentConfig` into `AgentServer`. 1637 tests, ruff clean.
 
 ## [0.20.20] - 2026-12-04 — Master rate limit configurable (#153)
 

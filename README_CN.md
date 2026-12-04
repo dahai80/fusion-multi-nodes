@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.20
+version: 0.20.21
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,16 +23,24 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.20-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.21-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1627%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1637%20passed-brightgreen" alt="Tests">
 </p>
 
 > 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.17。
 
 ---
+
+> **🔧 v0.20.21（2026-12-04）— 集群流量直连 / 心跳 404 重注册 / agent 限流可配置（#158-#161）**
+>
+> macOS 系统代理不再打断集群：全部内部 httpx 客户端 `trust_env=False`（本就仅回环/LAN），
+> 启动时检测到代理即告警（#158）。master 重启后心跳 404 现回退注册路径，不再永久失败
+> （#160）。agent 侧限流镜像 #153 master 旋钮：`security.agent_rate_limit_max_requests`
+> （0 = 关闭）— 单 IP 的 master 派发突发不再 429（#161）。1637 项测试通过，ruff 无告警。
+> 详见 [CHANGELOG](docs/CHANGELOG.md)。
 
 > **🔧 v0.20.20（2026-12-04）— Master 限流可配置（#153）**
 >
