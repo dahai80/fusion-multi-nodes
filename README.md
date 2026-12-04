@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.20
+version: 0.20.21
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,11 +23,11 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.20-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.21-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1627%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1637%20passed-brightgreen" alt="Tests">
 </p>
 
 ---
@@ -47,12 +47,21 @@ source_of_truth:
 > accepts `FUSION_MULTINODE_ROLE` (legacy `ROLE` still works, #127).
 > 1584 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
 
+> **🔧 v0.20.21 (2026-12-04) — Direct-connect cluster traffic, heartbeat 404 re-register, agent rate-limit knob (#158-#161)**
+>
+> A macOS system proxy no longer breaks the cluster: all internal httpx clients run
+> `trust_env=False` (loopback/LAN-only by design), with a startup warning when a proxy is
+> detected (#158). Heartbeat 404 after a master restart now falls back to the registration
+> path instead of failing forever (#160). The agent-side rate limit mirrors the #153 master
+> knob: `security.agent_rate_limit_max_requests` (0 disables) — single-IP master-dispatched
+> bursts no longer 429 (#161). 1637 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
+
 > **🔧 v0.20.20 (2026-12-04) — Master rate limit configurable (#153)**
 >
 > The hardcoded 120 req/60s/IP master rate limit is now configurable via
 > `security.rate_limit_max_requests` (0 disables) / `security.rate_limit_window_seconds` —
 > benchmark and batch clients no longer trip 429 mid-run at the cluster-internal default.
-> 1627 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
+> 1637 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
 
 > **🔧 v0.20.19 (2026-12-04) — Approval merge-on-read across master instances, engine-auth probe (#151, #152)**
 >
@@ -82,7 +91,7 @@ source_of_truth:
 > surface the filter summary on `task.error` instead of silent PENDING
 > (#144); pipeline e2e reads `hidden_size` from the model's `config.json`
 > instead of hardcoding 2048 (#145). Repo-wide comment sweep to English
-> (runtime strings stay Chinese). 1627 tests, ruff clean. See
+> (runtime strings stay Chinese). 1637 tests, ruff clean. See
 > [CHANGELOG](docs/CHANGELOG.md).
 
 > **🔧 v0.20.16 (2026-12-03) — Ops lifecycle, LAN reachability, heartbeat & HTTP pool self-heal (#136-#139)**
