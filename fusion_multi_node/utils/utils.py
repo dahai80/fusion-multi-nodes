@@ -104,3 +104,18 @@ def build_url(host: str, port: int, path: str, scheme: str = "http") -> str:
         path = "/" + path
     encoded = "/".join(quote(seg, safe="") for seg in path.split("/"))
     return f"{scheme}://{host}:{port}{encoded}"
+
+
+# #158: warn once at startup when an OS-level or env proxy is visible — cluster traffic is
+# loopback/LAN-only and all internal httpx clients run with trust_env=False (direct connection),
+# so the proxy itself is not used, but operators should know a VPN/proxy tool is active when
+# diagnosing reachability.
+def warn_if_system_proxy(logger_: logging.Logger) -> None:
+    try:
+        import urllib.request
+
+        proxies = urllib.request.getproxies()
+    except Exception:
+        return
+    if proxies:
+        logger_.warning(f"#158 检测到系统/环境代理: {proxies} — 集群内部流量已强制直连 (trust_env=False)")

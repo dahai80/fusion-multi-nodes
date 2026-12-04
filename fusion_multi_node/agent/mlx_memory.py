@@ -27,7 +27,7 @@ async def fetch_mlx_memory(base_url: str, api_key: str = "", timeout: float = 2.
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
             resp = await client.get(url, headers=headers)
             if resp.status_code != 200:
                 logger.debug(f"fetch_mlx_memory 非 200: status={resp.status_code} url={url}")
@@ -68,7 +68,7 @@ def fetch_mlx_memory_sync(base_url: str, api_key: str = "", timeout: float = 2.0
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     try:
-        with httpx.Client(timeout=timeout) as client:
+        with httpx.Client(trust_env=False, timeout=timeout) as client:
             resp = client.get(url, headers=headers)
             if resp.status_code != 200:
                 logger.debug(f"fetch_mlx_memory_sync 非 200: status={resp.status_code} url={url}")

@@ -75,7 +75,7 @@ class DistributedMLXBridge:
 
     async def _get_http_client(self, timeout: float = 300.0) -> httpx.AsyncClient:
         if self._http_client is None or self._http_client.is_closed:
-            self._http_client = httpx.AsyncClient(timeout=timeout)
+            self._http_client = httpx.AsyncClient(trust_env=False, timeout=timeout)
         return self._http_client
 
     async def close(self) -> None:

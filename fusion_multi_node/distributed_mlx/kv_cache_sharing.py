@@ -162,7 +162,7 @@ class KVSharingManager:
 
     async def _get_http_client(self, timeout: float = 30.0) -> httpx.AsyncClient:
         if self._http_client is None or self._http_client.is_closed:
-            self._http_client = httpx.AsyncClient(timeout=timeout, **mtls_client_kwargs())
+            self._http_client = httpx.AsyncClient(trust_env=False, timeout=timeout, **mtls_client_kwargs())
         return self._http_client
 
     # Auth headers for cross-node KV HTTP calls — Bearer shared cluster token.

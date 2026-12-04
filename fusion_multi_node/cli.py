@@ -449,7 +449,7 @@ async def _master_http(method: str, path: str, json_body: dict | None = None) ->
     token = load_or_create_token()
     headers = {"Authorization": f"Bearer {token}"}
     url = f"http://{host}:{port}{path}"
-    async with httpx.AsyncClient(timeout=10.0, headers=headers) as client:
+    async with httpx.AsyncClient(trust_env=False, timeout=10.0, headers=headers) as client:
         if method == "GET":
             resp = await client.get(url)
         else:

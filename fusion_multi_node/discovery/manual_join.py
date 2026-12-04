@@ -66,7 +66,7 @@ class ManualJoinClient:
         if self._client is None or self._client.is_closed:
             # P1-9 (audit §3.3): pass cert-verification kwargs when mTLS is on (fail-closed, mtls.client_kwargs),
             # no longer a bare httpx.AsyncClient without cert verification (i.e. https with no certs).
-            self._client = httpx.AsyncClient(timeout=self._timeout, **mtls_client_kwargs())
+            self._client = httpx.AsyncClient(trust_env=False, timeout=self._timeout, **mtls_client_kwargs())
         return self._client
 
     # Join the cluster via direct IP connection.

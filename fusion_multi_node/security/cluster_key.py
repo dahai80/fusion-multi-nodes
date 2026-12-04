@@ -116,7 +116,7 @@ async def post_confirm(
     payload["mac"] = mac_payload(key, canonical_json(payload))
     url = build_safe_url("http", master_host, master_port, "/api/confirm")
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(trust_env=False, timeout=5.0) as client:
             resp = await client.post(url, json=payload, headers={"Authorization": f"Bearer {cluster_token}"})
             if resp.status_code == 200:
                 return resp.json()

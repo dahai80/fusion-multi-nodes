@@ -571,6 +571,13 @@ class MasterServer:
                 logger.info(f"节点自动审批模式已启用: {auto_patterns}")
         except Exception:
             self._approval_manager = None
+        # #158: visibility for VPN/proxy tools — master dispatch clients are direct-connect regardless.
+        try:
+            from fusion_multi_node.utils.utils import warn_if_system_proxy
+
+            warn_if_system_proxy(logger)
+        except Exception:
+            pass
         # E1: ClusterSyncManager constructed once in __init__, wired into the start()/stop() lifecycle.
         # no longer lazy-initialized in routes (no write side effects on GET + no first-request race + no dead
         # un-started instance).
@@ -776,7 +783,7 @@ class MasterServer:
                         raise HTTPException(status_code=400, detail=f"不安全对端主机: {source_host!r}")
                     if not is_safe_path_segment(model_name):
                         raise HTTPException(status_code=400, detail=f"非法 model_name: {model_name!r}")
-                    client = httpx.AsyncClient(timeout=30.0, **mtls_client_kwargs())
+                    client = httpx.AsyncClient(trust_env=False, timeout=30.0, **mtls_client_kwargs())
                     url = build_safe_url(mtls_scheme(), source_host, source_port, f"/api/models/{model_name}/manifest")
                     resp = await client.get(url)
                     remote_manifest = ModelManifest.from_dict(resp.json())
@@ -2035,7 +2042,7 @@ class MasterServer:
 
             notified = []
             if targets:
-                async with httpx.AsyncClient(timeout=5.0, **mtls_client_kwargs()) as client:
+                async with httpx.AsyncClient(trust_env=False, timeout=5.0, **mtls_client_kwargs()) as client:
                     results = await asyncio.gather(*[_notify(client, nid, node) for nid, node in targets])
                     notified = [r for r in results if r]
             return {"status": "cancelled", "task_id": task_id, "notified_nodes": notified}

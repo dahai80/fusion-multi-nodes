@@ -141,7 +141,7 @@ class _KVCluster:
 
     async def _wait_health(self, port: int, timeout: float = 15.0) -> bool:
         deadline = time.monotonic() + timeout
-        async with httpx.AsyncClient(timeout=2.0) as c:
+        async with httpx.AsyncClient(trust_env=False, timeout=2.0) as c:
             while time.monotonic() < deadline:
                 try:
                     r = await c.get(

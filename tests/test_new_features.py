@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import tempfile
 import time
+from unittest.mock import patch
 
 import pytest
 
@@ -2760,3 +2761,41 @@ class TestApprovalPersistence:
         assert req.status.value == "pending"
         assert m.approve("n1") is True
         assert m.is_approved("n1") is True
+
+
+class TestSystemProxyWarning:
+    # #158: startup visibility for OS/env proxies — cluster clients run trust_env=False (direct),
+    # the warning only tells the operator a proxy tool is active.
+
+    def test_warns_when_proxy_detected(self, caplog):
+        import logging
+
+        from fusion_multi_node.utils.utils import warn_if_system_proxy
+
+        lg = logging.getLogger("test_proxy_warn")
+        with patch("urllib.request.getproxies", return_value={"http": "127.0.0.1:7897"}):
+            with caplog.at_level(logging.WARNING, logger="test_proxy_warn"):
+                warn_if_system_proxy(lg)
+        assert any("trust_env=False" in r.message for r in caplog.records)
+
+    def test_silent_when_no_proxy(self, caplog):
+        import logging
+
+        from fusion_multi_node.utils.utils import warn_if_system_proxy
+
+        lg = logging.getLogger("test_proxy_silent")
+        with patch("urllib.request.getproxies", return_value={}):
+            with caplog.at_level(logging.WARNING, logger="test_proxy_silent"):
+                warn_if_system_proxy(lg)
+        assert not any("trust_env=False" in r.message for r in caplog.records)
+
+    def test_silent_when_getproxies_raises(self, caplog):
+        import logging
+
+        from fusion_multi_node.utils.utils import warn_if_system_proxy
+
+        lg = logging.getLogger("test_proxy_raise")
+        with patch("urllib.request.getproxies", side_effect=OSError("boom")):
+            with caplog.at_level(logging.WARNING, logger="test_proxy_raise"):
+                warn_if_system_proxy(lg)
+        assert not any("trust_env=False" in r.message for r in caplog.records)
