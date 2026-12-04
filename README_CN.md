@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.24
+version: 0.20.25
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,16 +23,24 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.24-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.25-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1654%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1656%20passed-brightgreen" alt="Tests">
 </p>
 
-> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.24。
+> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.25。
 
 ---
+
+> **🔧 v0.20.25（2026-12-04）— 重试排除单次使用：节点恢复后可再次派发（#171 第二轮）**
+>
+> v0.20.24 实测发现残留：当 `select_nodes` 因重试排除本身返回零候选（失败瞬间双 agent
+> 宕机，之后双双恢复），#144 requeue 会一直带着陈旧排除重试 — 任务在全部节点在线时仍
+> 永久 `PENDING`。`assign_task` 现对每次选择尝试消费 `retry_exclude_nodes`（先捕获、
+> 选择后即清、TOCTOU 补选用捕获集），下一轮 drain 节点恢复即可派发。1656 项测试通过，
+> ruff 无告警。详见 [CHANGELOG](docs/CHANGELOG.md)。
 
 > **🔧 v0.20.24（2026-12-04）— 有界重试排除：一次瞬时 429 不再饿死流水线任务（#171）**
 >

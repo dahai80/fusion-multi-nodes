@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.24
+version: 0.20.25
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,11 +23,11 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.24-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.25-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1654%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1656%20passed-brightgreen" alt="Tests">
 </p>
 
 ---
@@ -46,6 +46,15 @@ source_of_truth:
 > plus token/config provenance logging for faster diagnosis (#130); `start.sh`
 > accepts `FUSION_MULTINODE_ROLE` (legacy `ROLE` still works, #127).
 > 1584 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
+
+> **🔧 v0.20.25 (2026-12-04) — Retry exclude is single-use: recovered nodes dispatch again (#171 round 2)**
+>
+> Live verification of v0.20.24 found a residual: when `select_nodes` returned zero candidates
+> because of the retry exclusion itself (both agents down at the failed attempt, both recovered
+> since), the #144 requeue kept re-applying the stale exclusion — the task stayed `PENDING`
+> forever with all nodes online. `assign_task` now consumes `retry_exclude_nodes` on every
+> selection attempt (capture, clear, use the captured set for the TOCTOU re-pick), so the next
+> drain with recovered nodes dispatches. 1656 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
 
 > **🔧 v0.20.24 (2026-12-04) — Bounded retry exclude: one transient 429 no longer starves a pipeline task (#171)**
 >
