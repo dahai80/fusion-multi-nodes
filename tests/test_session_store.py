@@ -428,7 +428,9 @@ class TestPinSchedulingUnit:
             assigned_nodes=["n1", "n2"],
         )
         master._enqueue_retry(task)
-        # pinned node not merged into exclude (retry can still dispatch back to n1), n2 merged normally
-        assert "n1" not in task.exclude_nodes
-        assert "n2" in task.exclude_nodes
+        # pinned node not excluded (retry can still dispatch back to n1), n2 recorded as the bounded
+        # retry exclude (#171: user/operator exclude_nodes stays untouched)
+        assert "n1" not in task.retry_exclude_nodes
+        assert "n2" in task.retry_exclude_nodes
+        assert task.exclude_nodes == []
         assert task.status == TaskStatus.PENDING

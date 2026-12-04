@@ -155,6 +155,14 @@ class ClusterTask:
     # Issue #31 retry node avoidance: hard blacklist; scheduling never dispatches to listed nodes
     # (failed nodes carried into retries to break loops)
     exclude_nodes: list[str] = field(default_factory=list)
+    # #171: bounded retry avoidance — nodes that failed the LAST attempt only. Recomputed at every
+    # retry (never cumulative, never persisted), so a transient failure on one node of a multi-node
+    # task cannot starve it forever. User/operator excludes stay in exclude_nodes untouched.
+    retry_exclude_nodes: list[str] = field(default_factory=list)
+    # #171: transient per-attempt signal — the failed-node set attached by the dispatch paths when
+    # finalizing; consumed (and cleared) by _enqueue_retry. None = no per-attempt info (dispatch
+    # paths always send a list, possibly empty = "nothing failed, exclude nobody").
+    _last_failed_nodes: list[str] | None = None
     # Issue #63 active-active: owning master (owner dispatches, peers only mirror); empty in single-master mode
     owner_master: str = ""
     # Issue #84 sandbox delegation hard pin - agent-studio `sandbox: multi-node:<node>` via
@@ -603,7 +611,11 @@ class ClusterMaster:
 
     # ── H3 Task Persistence + Startup Recovery ──
 
-    _PERSIST_SKIP_FIELDS = {"spec"}  # spec rebuilt from model_* fields, not serialized directly
+    # spec rebuilt from model_* fields, not serialized directly;
+    # #171: retry_exclude_nodes is deliberately NOT persisted — a restored task must be dispatchable
+    # (the stale retry exclude from before a master restart must not starve it); _last_failed_nodes
+    # is a transient per-attempt signal.
+    _PERSIST_SKIP_FIELDS = {"spec", "retry_exclude_nodes", "_last_failed_nodes"}
 
     def _task_to_dict(self, task: ClusterTask) -> dict[str, Any]:
         d = asdict(task)
@@ -1062,9 +1074,9 @@ class ClusterMaster:
 
     # Unified state transitions - called only from _health_check_loop, never on read paths.
     #
-    # P1-15 (audit §4.8): when a node goes OFFLINE, trigger fast retry for its in-flight RUNNING tasks - node merged
-    # into
-    # task.exclude_nodes (P1-14) + switch to PENDING + _enqueue_retry, avoiding the full 300s timeout wait.
+    # P1-15 (audit §4.8): when a node goes OFFLINE, trigger fast retry for its in-flight RUNNING tasks - offline
+    # assigned nodes attached as the #171 bounded retry exclude + switch to PENDING + _enqueue_retry, avoiding the
+    # full 300s timeout wait.
     # Rate limited: one refresh batches per node (all just-OFFLINE nodes handled together, no repeated migration
     # flapping).
     # task.exclude_nodes (P1-14) + switch to PENDING + _enqueue_retry, avoiding the full 300s timeout wait.
@@ -1118,14 +1130,10 @@ class ClusterMaster:
             if not affected:
                 return
             for task in affected:
-                # Merge the source (OFFLINE) nodes into exclude_nodes (same path as P1-14 retry), clear assigned_nodes,
-                # go through _enqueue_retry (backoff + retry budget; not direct assign to avoid lock nesting).
-                # via _enqueue_retry (backoff + retry budget; not direct assign to avoid lock nesting).
-                seen = set(task.exclude_nodes)
-                for nid in task.assigned_nodes:
-                    if nid in offline_set and nid not in seen:
-                        task.exclude_nodes.append(nid)
-                        seen.add(nid)
+                # #171: attach only the OFFLINE assigned nodes as the failed set for this attempt
+                # (bounded retry exclude via _enqueue_retry), clear assigned_nodes, go through
+                # _enqueue_retry (backoff + retry budget; not direct assign to avoid lock nesting).
+                task._last_failed_nodes = [nid for nid in task.assigned_nodes if nid in offline_set]
                 task.assigned_nodes = []
                 task.status = TaskStatus.MIGRATED  # transient marker; _enqueue_retry flips to PENDING
                 self._enqueue_retry(task)
@@ -1762,7 +1770,7 @@ class ClusterMaster:
                 count=len(task.model_shards) or 1,
                 required_capability=task.required_capability,
                 preferred_node_id=task.preferred_node_id,
-                exclude_nodes=task.exclude_nodes,
+                exclude_nodes=[*task.exclude_nodes, *task.retry_exclude_nodes],
                 task_tier=task.tier,
                 shard_roles=_shard_roles,
                 pinned_node_id=task.pinned_node_id,
@@ -1782,6 +1790,7 @@ class ClusterMaster:
                     f"无满足过滤条件的节点 (在线 {len(self.nodes)}, 需要 {len(task.model_shards) or 1}, "
                     f"mode={task.mode.value}, tier={task.tier}, "
                     f"capability={task.required_capability!r}, exclude={task.exclude_nodes}, "
+                    f"retry_exclude={task.retry_exclude_nodes}, "
                     f"pinned={task.pinned_node_id!r}) — 已入队等待, 节点上线且满足过滤条件后自动派发"
                 )
                 task.error = diag
@@ -1823,6 +1832,7 @@ class ClusterMaster:
                     excluded = {n.node_id for n in confirmed}
                     # #31: re-pick also honors the retry node blacklist, no fallback to failed nodes
                     excluded.update(task.exclude_nodes)
+                    excluded.update(task.retry_exclude_nodes)
                     extra = self._select_free_nodes_locked(
                         mode=task.mode,
                         required_memory_gb=required_mem,
@@ -1875,19 +1885,18 @@ class ClusterMaster:
             logger.error(f"任务重试放弃: {task.name} ({task.task_id})")
             self._emit_task_event(task, "failed", error=task.error)
             return
-        # P1-14 (audit §5.3): before retry, merge dispatched assigned_nodes into exclude_nodes (dedup),
-        # avoiding re-dispatch to the original failed node (works with P1-1 crash recovery, aligned with the #31 retry
-        # blacklist).
-        if task.assigned_nodes:
-            seen = set(task.exclude_nodes)
-            # #84: hard-pinned tasks do not merge the pinned node into exclude (otherwise the retry has no node to
-            # dispatch)
-            for nid in task.assigned_nodes:
-                if nid == task.pinned_node_id:
-                    continue
-                if nid not in seen:
-                    task.exclude_nodes.append(nid)
-                    seen.add(nid)
+        # #171: bounded retry avoidance — exclude only the nodes that failed the LAST attempt
+        # (replaced, never accumulated). Blanket-merging all assigned_nodes into exclude_nodes
+        # starved multi-node tasks: a 2-shard pipeline with one transient 429 kept zero candidates
+        # forever (PENDING + H3-restored with the stale exclude). User/operator excludes stay in
+        # exclude_nodes untouched; #84: hard-pinned tasks never exclude the pinned node.
+        if task._last_failed_nodes is not None:
+            failed = list(dict.fromkeys(task._last_failed_nodes))
+        else:
+            # No per-attempt info (e.g. timeout path): fall back to the dispatched node set.
+            failed = list(dict.fromkeys(task.assigned_nodes))
+        task._last_failed_nodes = None
+        task.retry_exclude_nodes = [nid for nid in failed if nid != task.pinned_node_id]
         task._retry_count = retry_count + 1
         task.status = TaskStatus.PENDING
         task.assigned_nodes = []
@@ -1903,7 +1912,7 @@ class ClusterMaster:
         self._pending_retry.append(task)
         logger.info(
             f"任务入重试队列: {task.name} ({task.task_id}), 第 {task._retry_count} 次重试, "
-            f"退避 {backoff:.0f}s, exclude={task.exclude_nodes}"
+            f"退避 {backoff:.0f}s, retry_exclude={task.retry_exclude_nodes}, exclude={task.exclude_nodes}"
         )
         self._emit_task_event(task, "retry")
 
@@ -2024,12 +2033,17 @@ class ClusterMaster:
         errors = []
         transient_fail = False
         logic_fail = False
+        # #171: per-attempt failed-node set — only transport-level exceptions count as node failures
+        # for the bounded retry exclude; rate_limited/overload nodes are healthy (transient backoff,
+        # node stays eligible) and cancelled is not a fault at all.
+        failed_nids: list[str] = []
         for nid, r in zip(node_ids, results):
             if isinstance(r, Exception):
                 # Transport-level failure - _dispatch_to_node already report_fault'ed (before raise); here only
                 # aggregate
                 errors.append(f"{nid}: {type(r).__name__}: {r}")
                 transient_fail = True
+                failed_nids.append(nid)
             elif isinstance(r, dict) and r.get("rate_limited"):
                 # GAP-6: fusion-mlx 429 rate limiting (client backoff budget exhausted) = transient failure, retryable;
                 # not into logic_fail (no banning healthy nodes), no circuit-breaker fault accumulation.
@@ -2127,6 +2141,7 @@ class ClusterMaster:
                 error="; ".join(errors),
                 result={"outputs": outputs, "errors": errors, "node_count": len(node_ids)},
                 retryable=retryable,
+                failed_nodes=failed_nids,
             )
 
     # PIPELINE real layer-sharding chain - hooks upstream fusion-mlx /distributed/* (#621).
@@ -2184,19 +2199,36 @@ class ClusterMaster:
             }
             r = await self._dispatch_to_node(client, task, nid, nodes_snap, token, pipeline_step_params=step_params)
             if isinstance(r, Exception):
-                await self._finalize_task(task, success=False, error=f"流水线步骤 {nid} 失败: {r}", retryable=True)
+                await self._finalize_task(
+                    task,
+                    success=False,
+                    error=f"流水线步骤 {nid} 失败: {r}",
+                    retryable=True,
+                    # #171: pipeline re-dispatch needs the FULL node set — excluding any node of a
+                    # minimal cluster makes the task permanently undeliverable. A down node is
+                    # already skipped by select_nodes (offline / stale heartbeat).
+                    failed_nodes=[],
+                )
                 return
             if isinstance(r, dict) and r.get("rate_limited"):
                 # GAP-6: pipeline segment rate limiting = transient retryable, no node ban.
                 self._rate_limited_total += 1  # P1-24: rate-limited dispatch counter exposed via Prometheus
                 await self._finalize_task(
-                    task, success=False, error=f"流水线步骤 {nid} 限流: {r.get('error', '')}", retryable=True
+                    task,
+                    success=False,
+                    error=f"流水线步骤 {nid} 限流: {r.get('error', '')}",
+                    retryable=True,
+                    failed_nodes=[],  # #171: 429 node is healthy — pipeline retry keeps the full node set
                 )
                 return
             if isinstance(r, dict) and r.get("overload"):
                 # P1-18: pipeline segment node tasks full = transient retryable, no node ban.
                 await self._finalize_task(
-                    task, success=False, error=f"流水线步骤 {nid} 节点任务已满: {r.get('error', '')}", retryable=True
+                    task,
+                    success=False,
+                    error=f"流水线步骤 {nid} 节点任务已满: {r.get('error', '')}",
+                    retryable=True,
+                    failed_nodes=[],  # #171: full node set on retry
                 )
                 return
             if isinstance(r, dict) and (r.get("dedup_blocked") or r.get("sandbox_blocked")):
@@ -2404,7 +2436,13 @@ class ClusterMaster:
         result: dict[str, Any] | None = None,
         retryable: bool = False,
         partial: bool = False,
+        failed_nodes: list[str] | None = None,
     ) -> None:
+        # #171: dispatch paths attach the per-attempt failed-node set here; _enqueue_retry consumes
+        # it as the bounded retry exclude. None = caller has no per-node info (legacy blanket
+        # fallback to assigned_nodes applies).
+        if failed_nodes is not None:
+            task._last_failed_nodes = list(dict.fromkeys(failed_nodes))
         # P1-11: inside the lock only snapshot; persisting (fsync) moved outside the lock (audit §4.2).
         _snapshot: list[dict[str, Any]] | None = None
         # #74: collect terminal info for out-of-lock usage reporting (best-effort on fusion-identity opt-in, does not
