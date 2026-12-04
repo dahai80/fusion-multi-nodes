@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.25
+version: 0.20.26
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,16 +23,24 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.25-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.26-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1656%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1660%20passed-brightgreen" alt="Tests">
 </p>
 
-> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.25。
+> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.26。
 
 ---
+
+> **🔧 v0.20.26（2026-12-04）— 待派发队列自愈重驱：节点恢复后 requeue 任务可派发（#176）**
+>
+> #171 第二轮修复的 select-fail requeue 路径，节点恢复后没有重驱触发点：`_pending_queue` 只在
+> 节点注册/任务完成/取消时排空，心跳离线→在线不触发，重试循环也不再持有任务 — 任务在全部节点
+> 在线时仍永久 `PENDING`。现健康检查循环每轮在队列非空且有在线节点时排空队列（自愈兜底），
+> 派发回填完成路径（`_finalize_task`）也补上排空。1660 项测试通过，ruff 无告警。详见
+> [CHANGELOG](docs/CHANGELOG.md)。
 
 > **🔧 v0.20.25（2026-12-04）— 重试排除单次使用：节点恢复后可再次派发（#171 第二轮）**
 >

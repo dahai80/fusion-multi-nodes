@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.25
+version: 0.20.26
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,11 +23,11 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.25-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.26-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1656%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1660%20passed-brightgreen" alt="Tests">
 </p>
 
 ---
@@ -46,6 +46,14 @@ source_of_truth:
 > plus token/config provenance logging for faster diagnosis (#130); `start.sh`
 > accepts `FUSION_MULTINODE_ROLE` (legacy `ROLE` still works, #127).
 > 1584 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
+
+> **🔧 v0.20.26 (2026-12-04) — Pending-queue redrive: requeued tasks dispatch after nodes recover (#176)**
+>
+> A task requeued by the retry-exclusion select-fail path (#171 round 2) had no redrive trigger
+> once nodes recovered — the pending queue only drained on node register / task complete /
+> cancel, so it sat `PENDING` forever with all nodes online. The health check loop now drains
+> the queue every cycle when it is non-empty and a node is online (self-healing), and the
+> dispatch-backfill completion path drains too. 1660 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
 
 > **🔧 v0.20.25 (2026-12-04) — Retry exclude is single-use: recovered nodes dispatch again (#171 round 2)**
 >
