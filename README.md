@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.23
+version: 0.20.24
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,11 +23,11 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.23-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.24-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1647%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1654%20passed-brightgreen" alt="Tests">
 </p>
 
 ---
@@ -46,6 +46,16 @@ source_of_truth:
 > plus token/config provenance logging for faster diagnosis (#130); `start.sh`
 > accepts `FUSION_MULTINODE_ROLE` (legacy `ROLE` still works, #127).
 > 1584 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
+
+> **🔧 v0.20.24 (2026-12-04) — Bounded retry exclude: one transient 429 no longer starves a pipeline task (#171)**
+>
+> Retry merged ALL assigned nodes into `exclude_nodes`, so a 2-shard pipeline whose first
+> attempt hit a transient 429 on one node kept zero candidates forever (PENDING, H3-restored
+> with the stale exclude across master restarts). Retry now excludes only the nodes that
+> failed the LAST attempt (`retry_exclude_nodes`, recomputed each retry, never persisted):
+> DATA skips healthy rate-limited/overloaded nodes, PIPELINE keeps the full node set, and
+> user/operator excludes are never touched. 1654 tests, ruff clean.
+> See [CHANGELOG](docs/CHANGELOG.md).
 
 > **🔧 v0.20.23 (2026-12-04) — User task cancel no longer marks the executing node FAULT (#168)**
 >

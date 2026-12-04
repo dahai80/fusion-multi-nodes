@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.23
+version: 0.20.24
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,16 +23,24 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.23-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.24-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1647%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1654%20passed-brightgreen" alt="Tests">
 </p>
 
-> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.23。
+> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.24。
 
 ---
+
+> **🔧 v0.20.24（2026-12-04）— 有界重试排除：一次瞬时 429 不再饿死流水线任务（#171）**
+>
+> 重试把全部 assigned_nodes 并入 `exclude_nodes`，2 分片流水线首派发只要有一个节点瞬时
+> 429 就永远无候选（PENDING，且 H3 带着陈旧 exclude 跨 master 重启恢复）。重试现只排除
+> 上一轮真正失败的节点（`retry_exclude_nodes`，每轮重算、不落盘）：DATA 跳过健康的限流/
+> 过载节点，PIPELINE 保留完整节点组，用户/运维排除永不被触碰。1654 项测试通过，ruff
+> 无告警。详见 [CHANGELOG](docs/CHANGELOG.md)。
 
 > **🔧 v0.20.23（2026-12-04）— 用户取消任务不再把执行节点打成 FAULT（#168）**
 >

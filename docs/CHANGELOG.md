@@ -7,7 +7,7 @@ doc_type: changelog
 title: {zh: "fusion-multi-node 完整更新日志", en: "fusion-multi-node Full Changelog"}
 audience: engineer
 status: draft
-version: 0.20.23
+version: 0.20.24
 updated: 2026-12-04
 owner: "@dahai"
 source_of_truth:
@@ -20,6 +20,21 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.20.24] - 2026-12-04 — Bounded retry exclude: one transient 429 no longer starves a pipeline task (#171)
+
+### Fixed
+- **#171** — `_enqueue_retry` blanket-merged ALL `assigned_nodes` into `exclude_nodes`, so a
+  2-shard pipeline whose first dispatch attempt hit a transient 429 on ONE node kept zero
+  candidates forever (PENDING, H3-restored with the stale exclude across master restarts;
+  only a manual cancel cleared it). New bounded per-attempt retry exclude:
+  `ClusterTask.retry_exclude_nodes` is recomputed at every retry (replaced, never accumulated,
+  **not persisted** — a restored task is always dispatchable), while user/operator
+  `exclude_nodes` is never touched by the retry logic (#84 pinned-node skip kept). Dispatch
+  paths attach the per-attempt failed-node set via `_finalize_task(failed_nodes=...)`: DATA
+  counts only transport-level exceptions as node failures (rate_limited/overload nodes are
+  healthy; cancelled is not a fault), PIPELINE keeps the full node set on retryable failures,
+  and the P1-15 offline migration attaches only the offline nodes. 1654 tests, ruff clean.
 
 ## [0.20.23] - 2026-12-04 — User task cancel no longer marks the executing node FAULT (#168)
 
