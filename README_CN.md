@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.22
+version: 0.20.23
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,16 +23,24 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.22-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.23-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1642%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1647%20passed-brightgreen" alt="Tests">
 </p>
 
-> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.22。
+> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.23。
 
 ---
+
+> **🔧 v0.20.23（2026-12-04）— 用户取消任务不再把执行节点打成 FAULT（#168）**
+>
+> 取消派发到忙碌节点的任务会把节点 latch 进 `FAULT`（`agent_internal_error: cancelled`）
+> — 派发结果分类没有 `{"cancelled": true}` 分支，健康节点被记故障压力后派发饥饿。取消结果
+> 现归类为正常终态（不计故障、不重试、保留 `CANCELLED` 状态）；latch 的 `FAULT` 可恢复：
+> 心跳新鲜或再注册即回 `ONLINE`，心跳过期转 `OFFLINE`。1647 项测试通过，ruff 无告警。
+> 详见 [CHANGELOG](docs/CHANGELOG.md)。
 
 > **🔧 v0.20.22（2026-12-04）— 同机多节点回环对端可配置放行（#164）**
 >

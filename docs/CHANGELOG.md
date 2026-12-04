@@ -7,7 +7,7 @@ doc_type: changelog
 title: {zh: "fusion-multi-node 完整更新日志", en: "fusion-multi-node Full Changelog"}
 audience: engineer
 status: draft
-version: 0.20.22
+version: 0.20.23
 updated: 2026-12-04
 owner: "@dahai"
 source_of_truth:
@@ -20,6 +20,23 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.20.23] - 2026-12-04 — User task cancel no longer marks the executing node FAULT (#168)
+
+### Fixed
+- **#168** — cancelling a user task (`POST /api/tasks/{id}/cancel`) marked the node executing
+  it `FAULT`: the agent's in-flight task ends with `{"error": "cancelled", "cancelled": True}`,
+  and master's dispatch-result classification had no `cancelled` branch, so it fell into the
+  generic `"error" in r` branch → `logic_fail` + `report_fault(node, "agent_internal_error")`.
+  The healthy node latched `FAULT` and dispatch starved it (a subsequent pipeline task queued
+  forever with `可用节点不足`). Cancelled results are now classified as a normal terminal
+  outcome in `_dispatch_data` / `_dispatch_pipeline` (no `report_fault`, no `logic_fail`, no
+  retry; `_finalize_task` preserves the `CANCELLED` state set by `cancel_task`).
+- **FAULT latch recovery** — `_refresh_node_statuses` never touched `FAULT`, so a latched node
+  stayed faulted until a master restart even while heartbeating. FAULT nodes now recover to
+  `ONLINE` on a fresh heartbeat, decay to `OFFLINE` on a stale heartbeat (standard in-flight
+  retry path), and `register_node` resets `FAULT` → `ONLINE` on re-register (like `OFFLINE`).
+  1647 tests, ruff clean.
 
 ## [0.20.22] - 2026-12-04 — Config-gated loopback peers for same-machine clusters (#164)
 
