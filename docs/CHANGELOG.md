@@ -7,8 +7,8 @@ doc_type: changelog
 title: {zh: "fusion-multi-node 完整更新日志", en: "fusion-multi-node Full Changelog"}
 audience: engineer
 status: draft
-version: 0.20.21
-updated: 2026-12-03
+version: 0.20.22
+updated: 2026-12-04
 owner: "@dahai"
 source_of_truth:
   - docs/CHANGELOG.md
@@ -20,6 +20,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.20.22] - 2026-12-04 — Config-gated loopback peers for same-machine clusters (#164)
+
+### Fixed
+- **#164** — the outbound SSRF guard (`is_safe_peer_host`) rejected loopback IPs
+  unconditionally, so a same-machine multi-node cluster (all nodes registering on
+  `127.0.0.1`) could never receive dispatch: every task failed with
+  `节点 ... ip 127.0.0.1 非安全对端, 拒绝派发`. New `security.allow_loopback_peers` config
+  knob (default `false` — fail-closed behavior unchanged): when enabled, the guard accepts
+  `127.0.0.0/8`, `::1` and the `localhost` hostname (including DNS-resolution results).
+  Link-local, multicast, unspecified, reserved IPs and cloud metadata hostnames stay blocked
+  in every mode. The flag lives in `utils.auth` (`set_allow_loopback_peers` /
+  `allow_loopback_peers`), wired at startup from `ClusterConfig` in `MasterServer`,
+  `ClusterMaster.start(config=)` and `NodeAgent.start` (new `AgentConfig.allow_loopback_peers`
+  mapped in `to_node_agent_config`), and re-applied on `POST /api/v1/config/reload`.
+  1642 tests, ruff clean.
 
 ## [0.20.21] - 2026-12-04 — Direct-connect cluster traffic, heartbeat 404 re-register, agent rate limit knob (#158-#161)
 
