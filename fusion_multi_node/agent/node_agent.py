@@ -737,6 +737,14 @@ class NodeAgent:
                 if self._hb_fail_streak > 0:
                     logger.info(f"心跳恢复: 此前连续失败 {self._hb_fail_streak} 次, 已重新连上 Master")
                 self._hb_fail_streak = 0
+            elif resp.status_code == 404:
+                # #160: 404 = the master does not know this node (node state lost to a master
+                # restart/prune). Heartbeat retry can never recover — fall back to the
+                # registration path (idempotent, approval-backed via the #151 persisted state).
+                self._hb_fail_streak = 0
+                logger.warning("#160 心跳 404: Master 不认识本节点 (重启/清理导致节点状态丢失) — 重新进入注册流程")
+                await self._trigger_reregister()
+                return False
             else:
                 self._hb_fail_streak += 1
                 if self._hb_fail_streak == 1:
@@ -1368,6 +1376,13 @@ class NodeAgent:
     # 128: registration retry loop — exponential backoff 2/4/8/.../60s, exits on success;
     # cancelled with stop() on shutdown.
     # initial_delay param lets tests shorten the backoff (production default 2.0s).
+    # #160: re-enter the registration path when the master no longer knows this node.
+    # No-op if a registration loop is already running (start() retry or a prior trigger).
+    async def _trigger_reregister(self) -> None:
+        if self._registration_task is not None and not self._registration_task.done():
+            return
+        self._registration_task = asyncio.create_task(self._registration_retry_loop(initial_delay=0.0))
+
     async def _registration_retry_loop(self, initial_delay: float = 2.0) -> None:
         delay = initial_delay
         while self._running:
