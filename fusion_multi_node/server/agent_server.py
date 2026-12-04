@@ -67,6 +67,9 @@ class InMemoryRateLimiter:
         self._last_time_cleanup: float = time.time()
 
     def is_allowed(self, key: str) -> bool:
+        # #153: max_requests <= 0 disables the limit entirely (config knob off-switch).
+        if self._max <= 0:
+            return True
         now = time.time()
         timestamps = self._counts[key]
         cutoff = now - self._window

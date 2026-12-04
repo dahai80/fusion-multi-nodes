@@ -1048,6 +1048,50 @@ class TestMasterRateLimit:
             assert 429 in codes
             assert codes.count(200) == 5
 
+    # #153: rate-limit knobs from config.json — above limit 429, below pass, 0 disables.
+    @pytest.mark.asyncio
+    async def test_config_knob_sized_limit(self):
+        from fusion_multi_node.config.config import ClusterConfig
+
+        cfg = ClusterConfig()
+        cfg.set("security.rate_limit_max_requests", 2)
+        cfg.set("security.rate_limit_window_seconds", 60.0)
+        master = ClusterMaster()
+        server = MasterServer(master=master, shared_token=TEST_TOKEN, config=cfg)
+        server._approval_manager = None
+        assert server._rate_limiter._max == 2
+        transport = ASGITransport(app=server.app)
+        async with AsyncClient(transport=transport, base_url="http://test") as c:
+            codes = []
+            for _ in range(4):
+                r = await c.get("/api/nodes", headers=AUTH_HEADERS)
+                codes.append(r.status_code)
+            assert codes.count(200) == 2
+            assert codes.count(429) == 2
+
+    @pytest.mark.asyncio
+    async def test_config_knob_zero_disables(self):
+        from fusion_multi_node.config.config import ClusterConfig
+
+        cfg = ClusterConfig()
+        cfg.set("security.rate_limit_max_requests", 0)
+        master = ClusterMaster()
+        server = MasterServer(master=master, shared_token=TEST_TOKEN, config=cfg)
+        server._approval_manager = None
+        transport = ASGITransport(app=server.app)
+        async with AsyncClient(transport=transport, base_url="http://test") as c:
+            codes = []
+            for _ in range(10):
+                r = await c.get("/api/nodes", headers=AUTH_HEADERS)
+                codes.append(r.status_code)
+            assert all(code == 200 for code in codes)
+
+    def test_no_config_keeps_default_120_60(self):
+        master = ClusterMaster()
+        server = MasterServer(master=master, shared_token=TEST_TOKEN)
+        assert server._rate_limiter._max == 120
+        assert server._rate_limiter._window == 60.0
+
     @pytest.mark.asyncio
     async def test_health_exempt_from_ratelimit(self, client):
         # Health check endpoint is exempt from rate limiting — high-frequency access never 429s.

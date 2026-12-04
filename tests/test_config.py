@@ -140,6 +140,20 @@ class TestConfigValidationE4:
         with pytest.raises(ConfigValidationError):
             config.set("cluster.agent_port", 0)
 
+    def test_set_rejects_bad_rate_limit_knobs(self):
+        # #153: rate-limit knobs validated — max must be non-negative int, window non-negative float
+        config = ClusterConfig()
+        with pytest.raises(ConfigValidationError):
+            config.set("security.rate_limit_max_requests", "abc")
+        with pytest.raises(ConfigValidationError):
+            config.set("security.rate_limit_max_requests", -1)
+        with pytest.raises(ConfigValidationError):
+            config.set("security.rate_limit_max_requests", True)
+        with pytest.raises(ConfigValidationError):
+            config.set("security.rate_limit_window_seconds", "60")
+        config.set("security.rate_limit_max_requests", 0)
+        config.set("security.rate_limit_window_seconds", 30.0)
+
     def test_set_rejects_negative_timeout(self):
         config = ClusterConfig()
         with pytest.raises(ConfigValidationError):
