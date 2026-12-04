@@ -1632,6 +1632,21 @@ class ClusterMaster:
                 # a new submit).
                 self._enqueue_pending(task, force=True)
 
+    # #176: self-healing pending-queue redrive. The queue only drained on node register / task
+    # complete / cancel before — a task requeued by the retry-exclusion select-fail path had NO
+    # trigger once nodes recovered (heartbeat offline→online did not drain, retry loop no longer
+    # owned the task) and sat PENDING forever. The health loop calls this every cycle: drain when
+    # the queue is non-empty and at least one node is online.
+    async def _redrive_pending_if_online(self) -> None:
+        if not self._pending_queue:
+            return
+        async with self._nodes_lock:
+            online = any(n.status == NodeStatus.ONLINE for n in self.nodes.values())
+        if not online:
+            return
+        logger.info(f"#176 待派发队列自愈重驱: {len(self._pending_queue)} 个任务, 有在线节点")
+        await self._drain_pending_locked()
+
     # Complete a task.
     async def complete_task(self, task_id: str, error: str = "") -> None:
         async with self._nodes_lock:
@@ -2507,6 +2522,10 @@ class ClusterMaster:
         # #74: report usage to fusion-identity (opt-in). Out-of-lock best-effort; failure only logs.
         if _usage_report is not None:
             self._report_usage_best_effort(*_usage_report)
+        # #176: dispatch-backfill frees node quota on every outcome (terminal or retry) — drain the
+        # pending queue too. register/cancel/complete already drained; this completion path did not,
+        # so a requeued task could wait for the next external trigger.
+        await self._drain_pending_locked()
 
     # #74: report usage to fusion-identity (opt-in). Out-of-lock best-effort; failure only logs, no raise.
     def _report_usage_best_effort(self, user: str, model_name: str, success: bool) -> None:
@@ -4196,6 +4215,9 @@ class ClusterMaster:
                     # could miss the recovery window. Here expiry triggers a GET /api/health probe: OK -> unban, failure
                     # -> re-ban.
                     await self._probe_banned_nodes()
+                    # #176: pending-queue self-healing redrive — a select-fail requeued task has no
+                    # other trigger once nodes recover; the health loop is the safety net.
+                    await self._redrive_pending_if_online()
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
