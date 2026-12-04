@@ -271,6 +271,10 @@ class AgentConfig:
     # P3: fusion-mlx /distributed/* auth api_key (distinct from cluster cluster_token).
     # Empty = /distributed routes 401; production fills fusion-mlx settings.auth.api_key, tests use env.
     fusion_mlx_api_key: str = ""
+    # #161: agent-side per-IP rate limit (master is the only real client; bursts from dispatch
+    # fan-out must not exhaust the budget). 0 disables the limit.
+    rate_limit_max_requests: int = 30
+    rate_limit_window_seconds: float = 60.0
     heartbeat_interval: float = 3.0
     report_interval: float = 15.0
     cluster_token: str = ""

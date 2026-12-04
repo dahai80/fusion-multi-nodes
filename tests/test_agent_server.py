@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from fusion_multi_node.agent import AgentConfig
+from fusion_multi_node.agent import AgentConfig, NodeAgent
 from fusion_multi_node.distributed_mlx import KVCacheEntry, KVShard
 from fusion_multi_node.server.agent_server import AgentServer
 
@@ -786,3 +786,45 @@ class TestScheduleRoutes:
         assert removed.status_code == 200
         again = await client.delete("/api/schedules/sched-a", headers=AUTH_HEADERS)
         assert again.status_code == 404
+
+
+class TestAgentRateLimitConfig:
+    # #161: agent-side per-IP rate limit mirrors the #153 master fix — knobs ride in via
+    # AgentConfig (config.json security.agent_rate_limit_*), 0 disables.
+
+    @pytest.mark.asyncio
+    async def test_config_knob_sized_limit(self):
+        agent = NodeAgent(AgentConfig(node_id="n1", rate_limit_max_requests=2))
+        server = AgentServer(agent=agent, shared_token=TEST_TOKEN)
+        assert server._rate_limiter._max == 2
+        transport = ASGITransport(app=server.app)
+        async with AsyncClient(transport=transport, base_url="http://test") as c:
+            codes = []
+            for _ in range(4):
+                r = await c.get("/api/kv/stats", headers=AUTH_HEADERS)
+                codes.append(r.status_code)
+            assert codes.count(200) == 2
+            assert codes.count(429) == 2
+
+    @pytest.mark.asyncio
+    async def test_config_knob_zero_disables(self):
+        agent = NodeAgent(AgentConfig(node_id="n1", rate_limit_max_requests=0))
+        server = AgentServer(agent=agent, shared_token=TEST_TOKEN)
+        transport = ASGITransport(app=server.app)
+        async with AsyncClient(transport=transport, base_url="http://test") as c:
+            codes = []
+            for _ in range(10):
+                r = await c.get("/api/kv/stats", headers=AUTH_HEADERS)
+                codes.append(r.status_code)
+            assert all(code == 200 for code in codes)
+
+    def test_default_keeps_30_60(self):
+        agent = NodeAgent()
+        server = AgentServer(agent=agent, shared_token=TEST_TOKEN)
+        assert server._rate_limiter._max == 30
+        assert server._rate_limiter._window == 60.0
+
+    def test_magicmock_config_falls_back_to_defaults(self):
+        # test doubles carry a bare MagicMock config — must not crash limiter construction
+        server = AgentServer(agent=MagicMock(), shared_token=TEST_TOKEN)
+        assert server._rate_limiter._max == 30

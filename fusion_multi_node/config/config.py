@@ -89,6 +89,9 @@ _FIELD_VALIDATORS: dict[str, Any] = {
     # #153: master rate-limit knobs (max 0 = disabled)
     "security.rate_limit_max_requests": _validate_nonneg_int,
     "security.rate_limit_window_seconds": _validate_nonneg_float,
+    # #161: agent-side rate-limit knobs (max 0 = disabled)
+    "security.agent_rate_limit_max_requests": _validate_nonneg_int,
+    "security.agent_rate_limit_window_seconds": _validate_nonneg_float,
     "security.mtls.enabled": _validate_bool,
     "security.mtls.ca_cert": _validate_str,
     "security.mtls.node_cert": _validate_str,
@@ -217,6 +220,11 @@ class ClusterConfig:
             # at that default, so expose the knob (0 disables the limit entirely).
             "rate_limit_max_requests": 120,
             "rate_limit_window_seconds": 60.0,
+            # #161: agent-side mirror of the master knob — all master-dispatched traffic arrives
+            # from a single client IP (the master), so bursty fan-out/load tests exhaust 30/min.
+            # 0 disables the limit entirely.
+            "agent_rate_limit_max_requests": 30,
+            "agent_rate_limit_window_seconds": 60.0,
             # v0.14.0 item 4: mTLS node mutual-trust config section (default off; enterprise production must enable
             # explicitly).
             # At startup mtls.configure_from_config() writes this section back to env (env-first for backward compat
@@ -463,6 +471,9 @@ class ClusterConfig:
             fusion_desk_port=self.get("mlx.fusion_desk_port"),
             fusion_mlx_port=self.get("mlx.fusion_mlx_port"),
             fusion_mlx_api_key=self.get("mlx.fusion_mlx_api_key", ""),
+            # #161: agent-side rate-limit knobs (config.json security section)
+            rate_limit_max_requests=int(self.get("security.agent_rate_limit_max_requests", 30)),
+            rate_limit_window_seconds=float(self.get("security.agent_rate_limit_window_seconds", 60.0)),
             heartbeat_interval=float(self.get("cluster.heartbeat_interval", 3.0)),
             report_interval=float(self.get("cluster.report_interval", 15.0)),
             node_role=self.get("node.role", "general"),

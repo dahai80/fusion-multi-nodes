@@ -272,7 +272,18 @@ class AgentServer:
             # §6.3).
             self.kv_manager = KVSharingManager(cluster_token=self._shared_token)
         self.app = FastAPI(title="Fusion Multi-Node Agent", version=_VERSION)
-        self._rate_limiter = InMemoryRateLimiter()
+        # #161: knobs ride in via AgentConfig (config.json security.agent_rate_limit_*) —
+        # master-dispatched bursts share one client IP and must not exhaust 30/min. 0 disables.
+        # Type-check defensively: test doubles may carry a bare MagicMock config.
+        _rl_raw = getattr(self.agent.config, "rate_limit_max_requests", 30)
+        _window_raw = getattr(self.agent.config, "rate_limit_window_seconds", 60.0)
+        _rl_ok = isinstance(_rl_raw, int) and not isinstance(_rl_raw, bool)
+        _window_ok = isinstance(_window_raw, (int, float)) and not isinstance(_window_raw, bool)
+        if _rl_ok and _window_ok:
+            _rl, _rl_window = _rl_raw, float(_window_raw)
+        else:
+            _rl, _rl_window = 30, 60.0
+        self._rate_limiter = InMemoryRateLimiter(max_requests=_rl, window_seconds=_rl_window)
         # GAP-8: audit log — records auth failures/permission denials and other security actions, append-only JSONL.
         # Must be instantiated before BearerAuthMiddleware — the middleware references it via the audit_logger argument.
         from fusion_multi_node.security.audit_log import get_audit_logger

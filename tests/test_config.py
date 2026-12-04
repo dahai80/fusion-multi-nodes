@@ -153,6 +153,15 @@ class TestConfigValidationE4:
             config.set("security.rate_limit_window_seconds", "60")
         config.set("security.rate_limit_max_requests", 0)
         config.set("security.rate_limit_window_seconds", 30.0)
+        # #161: agent-side knobs validated the same way
+        with pytest.raises(ConfigValidationError):
+            config.set("security.agent_rate_limit_max_requests", "abc")
+        with pytest.raises(ConfigValidationError):
+            config.set("security.agent_rate_limit_max_requests", -1)
+        with pytest.raises(ConfigValidationError):
+            config.set("security.agent_rate_limit_window_seconds", "60")
+        config.set("security.agent_rate_limit_max_requests", 0)
+        config.set("security.agent_rate_limit_window_seconds", 30.0)
 
     def test_set_rejects_negative_timeout(self):
         config = ClusterConfig()
