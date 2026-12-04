@@ -7,7 +7,7 @@ doc_type: changelog
 title: {zh: "fusion-multi-node 完整更新日志", en: "fusion-multi-node Full Changelog"}
 audience: engineer
 status: draft
-version: 0.20.19
+version: 0.20.20
 updated: 2026-12-03
 owner: "@dahai"
 source_of_truth:
@@ -20,6 +20,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.20.20] - 2026-12-04 — Master rate limit configurable (#153)
+
+### Fixed
+- **#153** — the master's per-IP rate limit was hardcoded 120 req/60s with no knob; a single
+  benchmark or batch client through `/v1/chat/completions` tripped 429 mid-run. New config keys
+  `security.rate_limit_max_requests` (default 120, **0 disables the limit**) and
+  `security.rate_limit_window_seconds` (default 60.0) with field validators; `MasterServer`
+  reads both from the injected `ClusterConfig` at limiter construction — no injection keeps the
+  previous defaults. 1627 tests, ruff clean.
 
 ## [0.20.19] - 2026-12-04 — Approval merge-on-read across master instances, engine-auth startup probe (#151, #152)
 

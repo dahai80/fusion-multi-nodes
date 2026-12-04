@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.19
+version: 0.20.20
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,16 +23,22 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.19-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.20-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1623%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1627%20passed-brightgreen" alt="Tests">
 </p>
 
 > 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.17。
 
 ---
+
+> **🔧 v0.20.20（2026-12-04）— Master 限流可配置（#153）**
+>
+> 硬编码 120 req/60s/IP 的 master 限流现可经 `security.rate_limit_max_requests`（0 = 关闭）/
+> `security.rate_limit_window_seconds` 配置 — 压测/批量客户端不再误触 429。1627 项测试通过，
+> ruff 无告警。详见 [CHANGELOG](docs/CHANGELOG.md)。
 
 > **🔧 v0.20.19（2026-12-04）— 跨 master 实例审批 merge-on-read / 引擎鉴权启动探测（#151, #152）**
 >
