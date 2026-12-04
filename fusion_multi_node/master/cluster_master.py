@@ -1763,6 +1763,13 @@ class ClusterMaster:
         _shard_roles = None
         if task.mode == ParallelMode.PIPELINE and self._cluster_config is not None:
             _shard_roles = self._cluster_config.get("parallel.pipeline_shard_roles", ["heavy"]) or ["heavy"]
+        # #171 round 2: single-use semantics — the retry exclusion applies to exactly ONE selection
+        # attempt. Capture it, then clear it right after select_nodes returns whatever the outcome:
+        # a zero-candidate requeue (both agents down at the failed attempt, both recovered since)
+        # used to re-apply the stale exclusion on every drain, leaving the task PENDING forever with
+        # all nodes online.
+        _retry_exclude = list(task.retry_exclude_nodes)
+        task.retry_exclude_nodes = []
         try:
             nodes = await self.select_nodes(
                 task.mode,
@@ -1770,7 +1777,7 @@ class ClusterMaster:
                 count=len(task.model_shards) or 1,
                 required_capability=task.required_capability,
                 preferred_node_id=task.preferred_node_id,
-                exclude_nodes=[*task.exclude_nodes, *task.retry_exclude_nodes],
+                exclude_nodes=[*task.exclude_nodes, *_retry_exclude],
                 task_tier=task.tier,
                 shard_roles=_shard_roles,
                 pinned_node_id=task.pinned_node_id,
@@ -1790,7 +1797,7 @@ class ClusterMaster:
                     f"无满足过滤条件的节点 (在线 {len(self.nodes)}, 需要 {len(task.model_shards) or 1}, "
                     f"mode={task.mode.value}, tier={task.tier}, "
                     f"capability={task.required_capability!r}, exclude={task.exclude_nodes}, "
-                    f"retry_exclude={task.retry_exclude_nodes}, "
+                    f"retry_exclude={_retry_exclude} (已消费, 下轮不再排除), "
                     f"pinned={task.pinned_node_id!r}) — 已入队等待, 节点上线且满足过滤条件后自动派发"
                 )
                 task.error = diag
@@ -1832,7 +1839,7 @@ class ClusterMaster:
                     excluded = {n.node_id for n in confirmed}
                     # #31: re-pick also honors the retry node blacklist, no fallback to failed nodes
                     excluded.update(task.exclude_nodes)
-                    excluded.update(task.retry_exclude_nodes)
+                    excluded.update(_retry_exclude)
                     extra = self._select_free_nodes_locked(
                         mode=task.mode,
                         required_memory_gb=required_mem,

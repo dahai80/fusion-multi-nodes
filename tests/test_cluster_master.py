@@ -2182,3 +2182,61 @@ class TestBoundedRetryExclude:
         d = master._task_to_dict(task)
         assert "retry_exclude_nodes" not in d, "#171 retry exclude 不落盘 (恢复任务必须可派发)"
         assert "_last_failed_nodes" not in d, "#171 瞬态失败集不落盘"
+
+
+# ── #171 round 2: retry exclude is single-use — consumed on every selection attempt ──
+
+
+class TestRetryExcludeSingleUse:
+    def _online_node(self, node_id: str, port: int) -> NodeInfo:
+        return NodeInfo(
+            node_id=node_id,
+            hostname=node_id,
+            ip_address="10.0.0.1",
+            port=port,
+            status=NodeStatus.ONLINE,
+            available_memory_gb=48.0,
+            total_memory_gb=64.0,
+            last_heartbeat=time.time(),
+            max_tasks=4,
+        )
+
+    def _task(self, task_id: str, mode=ParallelMode.DATA) -> ClusterTask:
+        return ClusterTask(
+            task_id=task_id,
+            name=task_id,
+            mode=mode,
+            model_name="qwen-1b",
+            task_type="inference",
+            params={"prompt": "hi", "messages": [], "max_tokens": 8},
+        )
+
+    @pytest.mark.asyncio
+    async def test_stale_exclude_does_not_block_recovered_drain(self):
+        master = ClusterMaster()
+        master.nodes["n1"] = self._online_node("n1", 1)
+        master.nodes["n2"] = self._online_node("n2", 2)
+        task = self._task("t-recover")
+        task.status = TaskStatus.PENDING
+        task.assigned_nodes = ["n1", "n2"]
+        # both nodes were excluded at the failed attempt (e.g. both agents down), both recovered since
+        task.retry_exclude_nodes = ["n1", "n2"]
+        ok = await master.assign_task(task)
+        assert ok is True
+        assert task.retry_exclude_nodes == [], "#171 retry exclude 单次使用: 第一次选择即消费"
+        # second drain (the retry-loop cadence) no longer sees the stale exclusion and dispatches
+        ok2 = await master.assign_task(task)
+        assert ok2 is True, "#171 消费后的下一轮 drain 不得再被卡死 (修前永久 PENDING)"
+        assert task.status == TaskStatus.RUNNING, f"应重新派发 RUNNING: {task.status}"
+
+    @pytest.mark.asyncio
+    async def test_zero_candidate_requeue_consumes_exclude(self):
+        master = ClusterMaster()
+        task = self._task("t-consume")
+        task.status = TaskStatus.PENDING
+        task.assigned_nodes = ["n1", "n2"]
+        task.retry_exclude_nodes = ["n1", "n2"]
+        ok = await master.assign_task(task)
+        assert ok is True, "无候选 → 入 P1-H 队列等待 (返回 True)"
+        assert task.retry_exclude_nodes == [], "#171 零候选 requeue 也要消费 retry exclude (节点恢复后可派发)"
+        assert task.status == TaskStatus.PENDING
