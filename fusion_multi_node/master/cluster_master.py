@@ -46,6 +46,7 @@ from fusion_multi_node.utils.auth import (
     is_registerable_host,
     is_safe_peer_host,
     load_or_create_token,
+    set_allow_loopback_peers,
 )
 
 if TYPE_CHECKING:
@@ -3787,6 +3788,10 @@ class ClusterMaster:
     ) -> None:
         self._cluster_config = config
         self._running = True
+        # #164: direct ClusterMaster.start(config=) callers get the same loopback-peer relaxation
+        # wiring as MasterServer (default off = fail-closed unchanged).
+        if config is not None:
+            set_allow_loopback_peers(bool(config.get("security.allow_loopback_peers", False)))
         logger.info(f"Cluster Master 启动: {self.host}:{self.port}")
         logger.info(f"节点发现端口: {self.discovery_port}")
 

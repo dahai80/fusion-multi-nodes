@@ -33,7 +33,7 @@ from fusion_multi_node.agent.mlx_memory import fetch_mlx_memory
 from fusion_multi_node.agent.rate_pacer import PacerConfig, RateLimitExhausted, dispatch_with_pacing
 from fusion_multi_node.security.mtls import client_kwargs as mtls_client_kwargs
 from fusion_multi_node.security.mtls import scheme as mtls_scheme
-from fusion_multi_node.utils.auth import is_safe_path_segment
+from fusion_multi_node.utils.auth import is_safe_path_segment, set_allow_loopback_peers
 from fusion_multi_node.utils.utils import warn_if_system_proxy
 
 logger = logging.getLogger(__name__)
@@ -275,6 +275,9 @@ class AgentConfig:
     # fan-out must not exhaust the budget). 0 disables the limit.
     rate_limit_max_requests: int = 30
     rate_limit_window_seconds: float = 60.0
+    # #164: allow loopback peers (127.0.0.1/::1) through the outbound SSRF guard — same-machine
+    # multi-node clusters register peers on 127.0.0.1. Default off (fail-closed unchanged).
+    allow_loopback_peers: bool = False
     heartbeat_interval: float = 3.0
     report_interval: float = 15.0
     cluster_token: str = ""
@@ -1312,6 +1315,10 @@ class NodeAgent:
         logger.info(f"Node Agent 启动: {self.config.node_id}")
         # #158: visibility for VPN/proxy tools — cluster clients are direct-connect regardless.
         warn_if_system_proxy(logger)
+        # #164: same-machine multi-node clusters dispatch to 127.0.0.1 peers — relax the SSRF
+        # loopback rejection only when explicitly configured (default stays fail-closed).
+        if getattr(self.config, "allow_loopback_peers", False):
+            set_allow_loopback_peers(True)
         # #152: fail visibly on engine-auth mismatch — a fusion-mlx with auth enabled and
         # no key configured 401s on /v1/* and /distributed/*, surfacing only deep inside
         # dispatch errors. Probe once at startup; engine down → skip silently.

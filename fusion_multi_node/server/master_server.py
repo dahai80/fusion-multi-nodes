@@ -40,6 +40,7 @@ from fusion_multi_node.utils.auth import (
     is_safe_path_segment,
     is_safe_peer_host,
     load_or_create_token,
+    set_allow_loopback_peers,
 )
 
 if TYPE_CHECKING:
@@ -550,6 +551,9 @@ class MasterServer:
         if self._cluster_config is not None:
             _rl_max = int(self._cluster_config.get("security.rate_limit_max_requests", 120))
             _rl_window = float(self._cluster_config.get("security.rate_limit_window_seconds", 60.0))
+            # #164: same-machine multi-node clusters — relax the SSRF loopback rejection per config
+            # (default off = fail-closed unchanged).
+            set_allow_loopback_peers(bool(self._cluster_config.get("security.allow_loopback_peers", False)))
         self._rate_limiter = InMemoryRateLimiter(max_requests=_rl_max, window_seconds=_rl_window)
         self.app.add_middleware(RateLimitMiddleware, limiter=self._rate_limiter)
         self._permission_manager = PermissionManager()
@@ -2882,6 +2886,10 @@ class MasterServer:
                 f"max_pending_queue={max_pending} idempotency_ttl={idem_ttl} "
                 f"drain_threshold={drain_thr}"
             )
+            # #164: loopback-peer allowance is runtime-tunable — re-apply on hot reload.
+            _allow_lo = bool(cfg.get("security.allow_loopback_peers", False))
+            set_allow_loopback_peers(_allow_lo)
+            logger.info(f"#164 配置热加载: allow_loopback_peers={_allow_lo}")
             return {
                 "status": "ok",
                 "reloaded": [
@@ -2889,6 +2897,7 @@ class MasterServer:
                     "scheduling.max_pending_queue",
                     "scheduling.idempotency_ttl_seconds",
                     "drain.long_task_threshold_seconds",
+                    "security.allow_loopback_peers",
                 ],
                 "restart_required": ["cluster.master_host", "cluster.master_port", "ha_config", "mdns"],
                 "config_path": cfg.config_path,
