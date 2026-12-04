@@ -36,5 +36,5 @@
 # leader `_build_state_sync_payload` includes epoch+confirm, standby takes max epoch to prevent rollback) —
 # fixes restart reset-to-zero / HA failover starting from 0.
 
-__version__ = "0.20.19"
+__version__ = "0.20.20"
 __app_name__ = "Fusion-Multi-Node"
