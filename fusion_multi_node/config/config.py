@@ -86,6 +86,9 @@ _FIELD_VALIDATORS: dict[str, Any] = {
     "scheduling.idempotency_ttl_seconds": _validate_nonneg_float,
     "drain.long_task_threshold_seconds": _validate_nonneg_float,
     "security.http_pii_scrub": _validate_bool,
+    # #153: master rate-limit knobs (max 0 = disabled)
+    "security.rate_limit_max_requests": _validate_nonneg_int,
+    "security.rate_limit_window_seconds": _validate_nonneg_float,
     "security.mtls.enabled": _validate_bool,
     "security.mtls.ca_cert": _validate_str,
     "security.mtls.node_cert": _validate_str,
@@ -209,6 +212,11 @@ class ClusterConfig:
         # When on, DataScrubber.scrub applies to dispatch payload prompt/messages + chat proxy + warm_cache prompt.
         "security": {
             "http_pii_scrub": False,
+            # #153: master global per-IP rate limit (InMemoryRateLimiter) — 120 req/60s sized for
+            # cluster-internal traffic; benchmark/batch clients via /v1/chat/completions trip 429
+            # at that default, so expose the knob (0 disables the limit entirely).
+            "rate_limit_max_requests": 120,
+            "rate_limit_window_seconds": 60.0,
             # v0.14.0 item 4: mTLS node mutual-trust config section (default off; enterprise production must enable
             # explicitly).
             # At startup mtls.configure_from_config() writes this section back to env (env-first for backward compat

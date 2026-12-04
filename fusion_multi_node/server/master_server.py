@@ -543,7 +543,14 @@ class MasterServer:
         # health/metrics/Prometheus scraping/SSE are high-frequency or long-lived; exempt to avoid false kills.
         from fusion_multi_node.server.agent_server import InMemoryRateLimiter, RateLimitMiddleware
 
-        self._rate_limiter = InMemoryRateLimiter(max_requests=120, window_seconds=60.0)
+        # #153: knobs from config.json (security.rate_limit_max_requests / rate_limit_window_seconds);
+        # injected ClusterConfig wins, no injection keeps the 120/60s defaults. max_requests=0 disables.
+        _rl_max = 120
+        _rl_window = 60.0
+        if self._cluster_config is not None:
+            _rl_max = int(self._cluster_config.get("security.rate_limit_max_requests", 120))
+            _rl_window = float(self._cluster_config.get("security.rate_limit_window_seconds", 60.0))
+        self._rate_limiter = InMemoryRateLimiter(max_requests=_rl_max, window_seconds=_rl_window)
         self.app.add_middleware(RateLimitMiddleware, limiter=self._rate_limiter)
         self._permission_manager = PermissionManager()
         self._permission_manager.assign_role("master", NodeRole.MASTER, "system")
