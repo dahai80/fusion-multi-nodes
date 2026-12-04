@@ -92,6 +92,8 @@ _FIELD_VALIDATORS: dict[str, Any] = {
     # #161: agent-side rate-limit knobs (max 0 = disabled)
     "security.agent_rate_limit_max_requests": _validate_nonneg_int,
     "security.agent_rate_limit_window_seconds": _validate_nonneg_float,
+    # #164: loopback-peer allowance for same-machine clusters (see utils.auth)
+    "security.allow_loopback_peers": _validate_bool,
     "security.mtls.enabled": _validate_bool,
     "security.mtls.ca_cert": _validate_str,
     "security.mtls.node_cert": _validate_str,
@@ -225,6 +227,10 @@ class ClusterConfig:
             # 0 disables the limit entirely.
             "agent_rate_limit_max_requests": 30,
             "agent_rate_limit_window_seconds": 60.0,
+            # #164: allow loopback peers (127.0.0.0/8, ::1, "localhost") through the outbound SSRF
+            # guard — needed for same-machine multi-node clusters where all nodes register on
+            # 127.0.0.1. Default off (fail-closed unchanged).
+            "allow_loopback_peers": False,
             # v0.14.0 item 4: mTLS node mutual-trust config section (default off; enterprise production must enable
             # explicitly).
             # At startup mtls.configure_from_config() writes this section back to env (env-first for backward compat
@@ -474,10 +480,12 @@ class ClusterConfig:
             # #161: agent-side rate-limit knobs (config.json security section)
             rate_limit_max_requests=int(self.get("security.agent_rate_limit_max_requests", 30)),
             rate_limit_window_seconds=float(self.get("security.agent_rate_limit_window_seconds", 60.0)),
+            # #164: loopback-peer allowance propagated to the agent process (same-machine clusters)
+            allow_loopback_peers=bool(self.get("security.allow_loopback_peers", False)),
             heartbeat_interval=float(self.get("cluster.heartbeat_interval", 3.0)),
             report_interval=float(self.get("cluster.report_interval", 15.0)),
             node_role=self.get("node.role", "general"),
-            #125: map config.json node.node_id into AgentConfig (was always empty → a random id per startup).
+            # 125: map config.json node.node_id into AgentConfig (was always empty → a random id per startup).
             node_id=self.get("node.node_id", ""),
         )
 

@@ -9,6 +9,7 @@ from .auth import (
     load_or_create_token,
     sanitize_node_url_part,
     save_token,
+    set_allow_loopback_peers,
     validate_node_id,
 )
 from .network_topology import LinkInfo, LinkType, NetworkPath, NetworkTopologyDetector
@@ -29,6 +30,7 @@ __all__ = [
     "load_or_create_token",
     "sanitize_node_url_part",
     "save_token",
+    "set_allow_loopback_peers",
     "setup_logger",
     "validate_node_id",
 ]

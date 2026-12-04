@@ -81,9 +81,31 @@ def is_safe_path_segment(value: str) -> bool:
     return bool(re.match(r"^[a-zA-Z0-9_.\-]+$", value))
 
 
+# #164: loopback peers are rejected unconditionally by default (fail-closed). Same-machine
+# multi-node clusters (all nodes on 127.0.0.1) are a legitimate deployment, so the rejection
+# can be relaxed per deployment via security.allow_loopback_peers (config.json) — wired to
+# this module flag at server/agent startup. Only loopback is relaxed; link-local, multicast,
+# unspecified, reserved IPs and metadata hostnames stay blocked in every mode.
+_allow_loopback_peers = False
+
+
+def set_allow_loopback_peers(value: bool) -> None:
+    global _allow_loopback_peers
+    _allow_loopback_peers = bool(value)
+    if _allow_loopback_peers:
+        logger.info("#164 允许回环对端 (127.0.0.0/8, ::1) — 同机多节点部署模式")
+    else:
+        logger.info("#164 回环对端保持默认拒绝 (fail-closed)")
+
+
+def allow_loopback_peers() -> bool:
+    return _allow_loopback_peers
+
+
 # Outbound peer-host SSRF guard — rejects loopback/link-local/unspecified/multicast + metadata hostnames.
 #
 # Note: private networks (RFC1918) are allowed; cluster nodes run on a LAN.
+# #164: loopback rejection is gated on _allow_loopback_peers (see set_allow_loopback_peers).
 #
 def is_safe_peer_host(host: str) -> bool:
     if not host or not isinstance(host, str):
@@ -103,12 +125,18 @@ def is_safe_peer_host(host: str) -> bool:
     except ValueError:
         ip = None
     if ip is not None:
+        # #164: loopback rejection is config-gated; every other restricted class stays unconditional.
+        if ip.is_loopback and _allow_loopback_peers:
+            return True
         if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
             logger.warning(f"SSRF 拦截: 受限 IP {host!r}")
             return False
         return True
     # Domain: reject localhost and embedded-IP representations
     if host.lower() == "localhost":
+        # #164: same relaxation as the loopback IP branch — "localhost" resolves to 127.0.0.1.
+        if _allow_loopback_peers:
+            return True
         logger.warning(f"SSRF 拦截: localhost 主机名 {host!r}")
         return False
     if not re.match(r"^[a-zA-Z0-9._\-]+$", host):
@@ -124,6 +152,8 @@ def is_safe_peer_host(host: str) -> bool:
         try:
             ip = ipaddress.ip_address(addr)
         except ValueError:
+            continue
+        if ip.is_loopback and _allow_loopback_peers:
             continue
         if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
             logger.warning(f"SSRF 拦截: 主机名 {host!r} 解析到受限 IP {addr!r}")

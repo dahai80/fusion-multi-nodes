@@ -2799,3 +2799,79 @@ class TestSystemProxyWarning:
             with caplog.at_level(logging.WARNING, logger="test_proxy_raise"):
                 warn_if_system_proxy(lg)
         assert not any("trust_env=False" in r.message for r in caplog.records)
+
+
+# ── #164: loopback-peer SSRF guard relaxation (same-machine multi-node clusters) ──
+
+
+class TestLoopbackPeerGuard:
+    @pytest.fixture(autouse=True)
+    def _reset_flag(self):
+        from fusion_multi_node.utils import auth as auth_mod
+
+        auth_mod.set_allow_loopback_peers(False)
+        yield
+        auth_mod.set_allow_loopback_peers(False)
+
+    def test_default_rejects_loopback(self):
+        from fusion_multi_node.utils.auth import allow_loopback_peers, is_safe_peer_host
+
+        assert not allow_loopback_peers()
+        assert not is_safe_peer_host("127.0.0.1")
+        assert not is_safe_peer_host("127.5.5.5")
+        assert not is_safe_peer_host("::1")
+        assert not is_safe_peer_host("localhost")
+        # unrelated restricted classes still rejected
+        assert not is_safe_peer_host("169.254.169.254")
+        assert not is_safe_peer_host("0.0.0.0")
+        # private LAN IP still allowed
+        assert is_safe_peer_host("192.168.1.5")
+
+    def test_enabled_allows_loopback_only(self):
+        from fusion_multi_node.utils import auth as auth_mod
+        from fusion_multi_node.utils.auth import allow_loopback_peers, is_safe_peer_host
+
+        auth_mod.set_allow_loopback_peers(True)
+        assert allow_loopback_peers()
+        assert is_safe_peer_host("127.0.0.1")
+        assert is_safe_peer_host("127.5.5.5")
+        assert is_safe_peer_host("::1")
+        assert is_safe_peer_host("localhost")
+        # every other restricted class stays blocked in relaxed mode
+        assert not is_safe_peer_host("169.254.169.254")
+        assert not is_safe_peer_host("0.0.0.0")
+        assert not is_safe_peer_host("224.0.0.1")
+        assert not is_safe_peer_host("metadata.google.internal")
+        assert not is_safe_peer_host("192.168.1.5@evil.com")
+
+    def test_config_default_and_mapping(self, tmp_path):
+        from fusion_multi_node.config.config import ClusterConfig
+
+        cfg = ClusterConfig(config_path=str(tmp_path / "config.json"))
+        assert cfg.get("security.allow_loopback_peers", None) is False
+        agent_cfg = cfg.to_node_agent_config()
+        assert agent_cfg.allow_loopback_peers is False
+        cfg.set("security.allow_loopback_peers", True)
+        assert cfg.to_node_agent_config().allow_loopback_peers is True
+
+    def test_config_validator_rejects_non_bool(self, tmp_path):
+        from fusion_multi_node.config.config import ClusterConfig, ConfigValidationError
+
+        cfg = ClusterConfig(config_path=str(tmp_path / "config.json"))
+        with pytest.raises(ConfigValidationError):
+            cfg.set("security.allow_loopback_peers", "yes")
+        with pytest.raises(ConfigValidationError):
+            cfg.set("security.allow_loopback_peers", 1)
+
+    def test_master_server_wiring(self, tmp_path):
+        from fusion_multi_node.config.config import ClusterConfig
+        from fusion_multi_node.server.master_server import MasterServer
+        from fusion_multi_node.utils import auth as auth_mod
+
+        cfg = ClusterConfig(config_path=str(tmp_path / "config.json"))
+        cfg.set("security.allow_loopback_peers", True)
+        try:
+            MasterServer(config=cfg)
+            assert auth_mod.allow_loopback_peers() is True
+        finally:
+            auth_mod.set_allow_loopback_peers(False)
