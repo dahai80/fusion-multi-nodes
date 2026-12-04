@@ -1141,7 +1141,7 @@ class TestP1FaultToleranceScheduling:
         assert t.started_at == 0.0
         assert "n-old" in t.exclude_nodes and "n-existing" in t.exclude_nodes, "assigned 并入既有 exclude 不丢"
 
-    # ── P1-14: timeout retry adds exclude_nodes + backoff ──
+    # ── P1-14: timeout retry adds a bounded retry exclude + backoff ──
 
     @pytest.mark.asyncio
     async def test_p1_14_retry_merges_exclude(self):
@@ -1151,7 +1151,8 @@ class TestP1FaultToleranceScheduling:
         task.exclude_nodes = []
         master._enqueue_retry(task)
         assert task.status == TaskStatus.PENDING
-        assert "bad-1" in task.exclude_nodes, "重试应把 assigned_nodes 并入 exclude"
+        assert task.retry_exclude_nodes == ["bad-1"], "#171 重试应把 assigned_nodes 记为本轮 bounded retry exclude"
+        assert task.exclude_nodes == [], "#171 retry exclude 不再并入 exclude_nodes (用户排除保持原样)"
         assert task.assigned_nodes == [], "重试清 assigned_nodes"
         assert task.next_retry_at > 0.0, "P1-21 退避: next_retry_at 已设"
 
@@ -1159,10 +1160,11 @@ class TestP1FaultToleranceScheduling:
     async def test_p1_14_retry_dedup_exclude(self):
         master = ClusterMaster()
         task = self._task("t-dedup")
-        task.assigned_nodes = ["dup"]
-        task.exclude_nodes = ["dup", "other"]
+        task._last_failed_nodes = ["dup", "dup", "other"]
+        task.assigned_nodes = []
         master._enqueue_retry(task)
-        assert task.exclude_nodes.count("dup") == 1, "exclude_nodes 不重复"
+        assert task.retry_exclude_nodes.count("dup") == 1, "#171 retry exclude 不重复"
+        assert task.retry_exclude_nodes == ["dup", "other"]
 
     # ──
     # P1-21: exponential retry backoff + next_retry_at persistence ──
@@ -1318,7 +1320,7 @@ class TestP1FaultToleranceScheduling:
             node.last_heartbeat = 0.0  # Heartbeat timeout -> refresh logic marks OFFLINE
         await master._refresh_node_statuses()
         assert node.status == NodeStatus.OFFLINE, "心跳超时应标 OFFLINE"
-        assert "n1" in task.exclude_nodes, "OFFLINE 节点应并入 task.exclude_nodes"
+        assert "n1" in task.retry_exclude_nodes, "#171 OFFLINE 节点应记为本轮 bounded retry exclude"
         assert task.status in (TaskStatus.PENDING, TaskStatus.MIGRATED), f"在途任务应转 PENDING/MIGRATED: {task.status}"
 
     # ── P1-13: explicit httpx.Limits configuration ──
@@ -2055,3 +2057,128 @@ class TestCancelNotFault:
         ok = await master.register_node(fresh)
         assert ok is True
         assert master.nodes["n1"].status == NodeStatus.ONLINE, "#168 再注册应重置 FAULT → ONLINE"
+
+
+# ── #171: bounded retry exclude — one transient failure must not starve a multi-node task ──
+
+
+class TestBoundedRetryExclude:
+    def _online_node(self, node_id: str, port: int) -> NodeInfo:
+        return NodeInfo(
+            node_id=node_id,
+            hostname=node_id,
+            ip_address="10.0.0.1",
+            port=port,
+            status=NodeStatus.ONLINE,
+            available_memory_gb=48.0,
+            total_memory_gb=64.0,
+            last_heartbeat=time.time(),
+            max_tasks=4,
+        )
+
+    def _task(self, task_id: str, mode=ParallelMode.DATA) -> ClusterTask:
+        return ClusterTask(
+            task_id=task_id,
+            name=task_id,
+            mode=mode,
+            model_name="qwen-1b",
+            task_type="inference",
+            params={"prompt": "hi", "messages": [], "max_tokens": 8},
+        )
+
+    @pytest.mark.asyncio
+    async def test_pipeline_429_retry_keeps_full_node_set(self, monkeypatch):
+        master = ClusterMaster()
+
+        async def _fake_dispatch(client, task, nid, nodes, tok, pipeline_step_params=None):
+            return {"error": "rate limited", "rate_limited": True}
+
+        monkeypatch.setattr(master, "_dispatch_to_node", _fake_dispatch)
+        task = self._task("t-pp-429", ParallelMode.PIPELINE)
+        task.model_shards = [{}, {}]
+        task.assigned_nodes = ["n1", "n2"]
+        task.status = TaskStatus.RUNNING
+        master.tasks[task.task_id] = task
+        _snap = {"n1": self._online_node("n1", 1), "n2": self._online_node("n2", 2)}
+        await master._dispatch_pipeline(task, ["n1", "n2"], _snap, "tok")
+        assert task.retry_exclude_nodes == [], "#171 pipeline 429 重试不得排除任何节点 (2 节点集群会永久无候选)"
+        assert task.status == TaskStatus.PENDING, "429 可重试 → PENDING"
+
+    @pytest.mark.asyncio
+    async def test_data_429_only_retry_excludes_nothing(self, monkeypatch):
+        master = ClusterMaster()
+
+        async def _fake_dispatch(client, task, nid, nodes, tok):
+            return {"error": "rate limited", "rate_limited": True}
+
+        monkeypatch.setattr(master, "_dispatch_to_node", _fake_dispatch)
+        task = self._task("t-data-429")
+        task.assigned_nodes = ["n1", "n2"]
+        task.status = TaskStatus.RUNNING
+        master.tasks[task.task_id] = task
+        _snap = {"n1": self._online_node("n1", 1), "n2": self._online_node("n2", 2)}
+        await master._dispatch_data(task, ["n1", "n2"], _snap, "tok")
+        assert task.retry_exclude_nodes == [], "#171 rate_limited 节点健康, 重试不排除"
+
+    @pytest.mark.asyncio
+    async def test_data_exception_retry_excludes_failed_only(self, monkeypatch):
+        master = ClusterMaster()
+
+        async def _fake_dispatch(client, task, nid, nodes, tok):
+            if nid == "n1":
+                raise ConnectionError("boom")
+            return {"error": "rate limited", "rate_limited": True}
+
+        monkeypatch.setattr(master, "_dispatch_to_node", _fake_dispatch)
+        task = self._task("t-data-exc")
+        task.assigned_nodes = ["n1", "n2"]
+        task.status = TaskStatus.RUNNING
+        master.tasks[task.task_id] = task
+        _snap = {"n1": self._online_node("n1", 1), "n2": self._online_node("n2", 2)}
+        await master._dispatch_data(task, ["n1", "n2"], _snap, "tok")
+        assert task.retry_exclude_nodes == ["n1"], "#171 只排除真正失败的节点 (传输异常), 429 节点不排"
+
+    @pytest.mark.asyncio
+    async def test_retry_exclude_bounded_to_last_attempt(self):
+        master = ClusterMaster()
+        master._max_retry_attempts = 5
+        task = self._task("t-bound")
+        task.assigned_nodes = ["n1"]
+        master._enqueue_retry(task)
+        assert task.retry_exclude_nodes == ["n1"]
+        task2 = task
+        task2.assigned_nodes = ["n2"]
+        master._enqueue_retry(task2)
+        assert task2.retry_exclude_nodes == ["n2"], "#171 retry exclude 只保留最近一轮失败, 不累积"
+
+    @pytest.mark.asyncio
+    async def test_user_exclude_untouched_by_retry(self):
+        master = ClusterMaster()
+        task = self._task("t-user-exc")
+        task.exclude_nodes = ["operator-banned"]
+        task.assigned_nodes = ["n1"]
+        master._enqueue_retry(task)
+        assert task.exclude_nodes == ["operator-banned"], "#171 用户/运维排除不被重试逻辑改动"
+
+    @pytest.mark.asyncio
+    async def test_offline_migration_excludes_only_offline_nodes(self):
+        master = ClusterMaster()
+        n1 = self._online_node("n1", 1)
+        n1.last_heartbeat = time.time() - 999
+        master.nodes["n1"] = n1
+        master.nodes["n2"] = self._online_node("n2", 2)
+        task = self._task("t-off")
+        task.assigned_nodes = ["n1", "n2"]
+        task.status = TaskStatus.RUNNING
+        master.tasks[task.task_id] = task
+        await master._refresh_node_statuses()
+        assert task.retry_exclude_nodes == ["n1"], "#171 离线迁移只排除离线节点, 健康节点不排"
+
+    def test_retry_exclude_not_persisted(self):
+        master = ClusterMaster()
+        task = self._task("t-persist")
+        task.retry_exclude_nodes = ["n1"]
+        task._last_failed_nodes = ["n1"]
+        d = master._task_to_dict(task)
+        assert "retry_exclude_nodes" not in d, "#171 retry exclude 不落盘 (恢复任务必须可派发)"
+        assert "_last_failed_nodes" not in d, "#171 瞬态失败集不落盘"
