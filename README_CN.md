@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.21
+version: 0.20.22
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,16 +23,25 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.21-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.22-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1637%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1642%20passed-brightgreen" alt="Tests">
 </p>
 
-> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.17。
+> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.22。
 
 ---
+
+> **🔧 v0.20.22（2026-12-04）— 同机多节点回环对端可配置放行（#164）**
+>
+> 出站 SSRF 守卫此前无条件拒绝回环 IP，同机多节点集群（全部节点注册在 `127.0.0.1`）永远
+> 无法接收派发（"ip 127.0.0.1 非安全对端"）。新增 `security.allow_loopback_peers` 旋钮
+> （默认 `false`，fail-closed 不变）：开启后守卫放行 `127.0.0.0/8`、`::1` 与 `localhost`
+> — link-local、组播、保留 IP 与云元数据主机名在任何模式下仍拒绝。master/agent 启动时经
+> `ClusterConfig` 接线，配置热加载同步生效。1642 项测试通过，ruff 无告警。
+> 详见 [CHANGELOG](docs/CHANGELOG.md)。
 
 > **🔧 v0.20.21（2026-12-04）— 集群流量直连 / 心跳 404 重注册 / agent 限流可配置（#158-#161）**
 >
