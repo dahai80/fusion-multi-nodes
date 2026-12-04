@@ -929,3 +929,55 @@ class TestEngineAuthProbe:
                 await agent._probe_engine_auth()
         # unrelated fusion_core client_key warning may propagate — only the probe must stay silent
         assert not any("#152" in r.message for r in caplog.records)
+
+
+class TestHeartbeat404Reregister:
+    # #160: heartbeat 404 = master lost node state (restart/prune) — fall back to the
+    # registration path instead of failing forever until an agent restart.
+
+    def _agent_404(self):
+        agent = NodeAgent()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 404
+        return agent, _make_mock_client(mock_resp)
+
+    @pytest.mark.asyncio
+    async def test_404_triggers_reregister(self, caplog):
+        import logging
+
+        agent, mock_ac_class = self._agent_404()
+        # patches stay active while the registration task runs — otherwise the loop would
+        # fall through to the real report_hardware and hit the network
+        with patch("httpx.AsyncClient", mock_ac_class):
+            with patch.object(NodeAgent, "report_hardware", new=AsyncMock(return_value=True)) as rh:
+                with caplog.at_level(logging.WARNING, logger="fusion_multi_node.agent.node_agent"):
+                    ok = await agent.send_heartbeat()
+                    assert ok is False
+                    assert agent._hb_fail_streak == 0
+                    assert agent._registration_task is not None
+                    agent._running = True  # the retry loop only runs while _running (start() sets it)
+                    await agent._registration_task
+        assert rh.await_count >= 1
+        assert any("重新进入注册流程" in r.message for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_404_no_duplicate_registration_loop(self):
+        agent, mock_ac_class = self._agent_404()
+        existing = asyncio.create_task(asyncio.sleep(3600))
+        agent._registration_task = existing
+        with patch("httpx.AsyncClient", mock_ac_class):
+            ok = await agent.send_heartbeat()
+        assert ok is False
+        assert agent._registration_task is existing
+        existing.cancel()
+
+    @pytest.mark.asyncio
+    async def test_403_keeps_fail_streak_no_reregister(self):
+        agent = NodeAgent()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 403
+        with patch("httpx.AsyncClient", _make_mock_client(mock_resp)):
+            ok = await agent.send_heartbeat()
+        assert ok is False
+        assert agent._hb_fail_streak == 1
+        assert agent._registration_task is None
