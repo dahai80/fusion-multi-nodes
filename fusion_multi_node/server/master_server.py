@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.responses import JSONResponse, StreamingResponse
 
 from fusion_multi_node.master import (
@@ -121,6 +121,8 @@ class NodeRegisterRequest(BaseModel):
     drivers: list[str] = []
     # #82: resident node declaration (agents with FUSION_NODE_RESIDENT=1 report true).
     resident: bool = False
+    # #179: models this node can serve (agent-reported fusion-mlx /v1/models ids).
+    models: list[str] = []
 
 
 class HeartbeatRequest(BaseModel):
@@ -130,6 +132,8 @@ class HeartbeatRequest(BaseModel):
     active_tasks: int | None = None
     # #73: local fusion-sv supervisor available (reported via heartbeat).
     supervisor_available: bool | None = None
+    # #179: served-model list refresh (agent-side 60s cache).
+    models: list[str] | None = None
 
 
 class FaultReportRequest(BaseModel):
@@ -218,11 +222,25 @@ class UserRoleUpdateRequest(BaseModel):
 class ChatCompletionsProxyRequest(BaseModel):
     # F3 (#27): master /v1/chat/completions proxy body — forwarded to agent /api/v1/chat/completions.
     # fields align with the OpenAI chat format; extra passes sampling params (top_p/top_k/...) through.
+    # #179 contract v1: the supported OpenAI field set is explicit below and unknown fields are
+    # rejected (extra="forbid" → 422) — never silently dropped. New fields extend this model and
+    # bump the X-Fusion-Chat-Contract response header version.
+    model_config = ConfigDict(extra="forbid")
+
     model: str
     messages: list[dict[str, Any]] = []
     temperature: float = 0.7
     max_tokens: int = 4096
     stream: bool = False
+    # #179: supported OpenAI/gateway passthrough fields (forwarded to the agent, then fusion-mlx).
+    tools: Any = None
+    tool_choice: Any = None
+    stop: Any = None
+    response_format: Any = None
+    grammar: Any = None
+    grammar_backend: Any = None
+    adapters: Any = None
+    stream_options: Any = None
     extra: dict[str, Any] = {}
 
 
@@ -941,6 +959,7 @@ class MasterServer:
                 supervisor_available=req.supervisor_available,
                 drivers=req.drivers,
                 resident=req.resident,
+                models=list(dict.fromkeys(req.models)),
                 last_heartbeat=time.time(),
             )
             allowed = await self.master.register_node(node)
@@ -1074,6 +1093,7 @@ class MasterServer:
                 available_memory_gb=req.available_memory_gb,
                 active_tasks=req.active_tasks,
                 supervisor_available=req.supervisor_available,
+                models=req.models,
             )
             if not ok:
                 raise HTTPException(status_code=404, detail=f"节点 {req.node_id} 未注册")
@@ -1886,10 +1906,11 @@ class MasterServer:
             stream_released = False
             try:
                 # node selection: DATA single node, reuses existing routing strategy (load/locality-first/ban
-                # filtering).
-                nodes = await self.master.select_nodes(ParallelMode.DATA, count=1)
+                # filtering). #179: model-aware — only nodes reporting the requested model stay candidates;
+                # zero candidates = explicit model-unavailable response before any generation.
+                nodes = await self.master.select_nodes(ParallelMode.DATA, count=1, model_name=req.model)
                 if not nodes:
-                    raise HTTPException(status_code=503, detail="无可用推理节点")
+                    raise HTTPException(status_code=503, detail=f"模型 {req.model} 无可用节点 (模型感知选择)")
                 node = nodes[0]
                 # outbound SSRF guard — build_safe_url + is_safe_peer_host (same as dispatch).
                 if not is_safe_peer_host(node.ip_address):
@@ -1912,6 +1933,21 @@ class MasterServer:
                     "stream": req.stream,
                     "extra": req.extra,
                 }
+                # #179: contract-v1 passthrough fields — non-None values forwarded via extra (agent
+                # ALLOWED_EXTRA_KEYS admits them; fusion-mlx consumes the OpenAI fields natively).
+                for field_name in (
+                    "tools",
+                    "tool_choice",
+                    "stop",
+                    "response_format",
+                    "grammar",
+                    "grammar_backend",
+                    "adapters",
+                    "stream_options",
+                ):
+                    value = getattr(req, field_name)
+                    if value is not None:
+                        payload["extra"][field_name] = value
                 # P1-3 (audit §3.7): chat proxy path optional PII scrubbing (config security.http_pii_scrub, default
                 # off).
                 if self.master._is_http_pii_scrub_enabled():
@@ -1951,14 +1987,19 @@ class MasterServer:
                                 await self.master.release_chat_slot(user_actor)
 
                     stream_released = True  # streaming slot released by _relay, outer finally skips
-                    return StreamingResponse(_relay(), media_type="text/event-stream")
+                    return StreamingResponse(
+                        _relay(),
+                        media_type="text/event-stream",
+                        headers={"X-Fusion-Chat-Contract": "v1"},
+                    )
                 # non-streaming: fetch the agent response synchronously, return native OpenAI format directly.
                 resp = await client.post(url, json=payload, headers=headers, timeout=120.0)
                 if resp.status_code == 429:
                     raise HTTPException(status_code=429, detail="推理后端限流, 稍后重试")
                 if resp.status_code != 200:
                     raise HTTPException(status_code=502, detail=f"agent 推理失败: {resp.status_code} {resp.text[:200]}")
-                return resp.json()
+                # #179: contract version header on every proxied response.
+                return JSONResponse(content=resp.json(), headers={"X-Fusion-Chat-Contract": "v1"})
             except HTTPException:
                 raise
             except Exception as e:
@@ -1969,6 +2010,18 @@ class MasterServer:
                 # finally (skip to avoid double).
                 if user_actor and not stream_released:
                     await self.master.release_chat_slot(user_actor)
+
+        # #179: cluster model inventory — OpenAI-format aggregation over nodes' reported model lists.
+        # Gateway uses this for /v1/models aggregation and model-aware routing decisions.
+        @app.get("/v1/models")
+        async def cluster_models_inventory(request: Request):
+            _enforce_user_rbac(request, "/v1/models", "GET")
+            models = self.master.cluster_models()
+            now = int(time.time())
+            return {
+                "object": "list",
+                "data": [{"id": m, "object": "model", "created": now, "owned_by": "fusion-multi-node"} for m in models],
+            }
 
         @app.post("/api/tasks/{task_id}/cancel")
         async def cancel_task(task_id: str, req: TaskCancelRequest, request: Request):
@@ -2495,6 +2548,7 @@ class MasterServer:
                 supervisor_available=req.supervisor_available,
                 drivers=req.drivers,
                 resident=req.resident,
+                models=list(dict.fromkeys(req.models)),
                 last_heartbeat=time.time(),
             )
             allowed = await self.master.register_node(node)

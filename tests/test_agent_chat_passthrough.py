@@ -166,3 +166,36 @@ class TestAgentChatPassthrough:
                 headers=AUTH_HEADERS,
             )
         assert resp.status_code == 400, resp.text
+
+
+# #179: contract-v1 passthrough — first-class fields merge into backend kwargs, filtered extra keeps
+# unknown keys out (agent is internal; the master proxy does the explicit rejection).
+def test_contract_extra_merges_first_class_fields():
+    from fusion_multi_node.server.agent_server import ChatCompletionsRequest
+
+    req = ChatCompletionsRequest(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "f"}}],
+        tool_choice="auto",
+        stop=["END"],
+        response_format={"type": "json_object"},
+        stream_options={"include_usage": True},
+        extra={"top_p": 0.9, "junk": "dropped"},
+    )
+    merged = req.contract_extra()
+    assert merged["tools"] == [{"type": "function", "function": {"name": "f"}}]
+    assert merged["tool_choice"] == "auto"
+    assert merged["stop"] == ["END"]
+    assert merged["response_format"] == {"type": "json_object"}
+    assert merged["stream_options"] == {"include_usage": True}
+    assert merged["top_p"] == 0.9
+    assert "junk" not in merged
+
+
+def test_contract_extra_none_fields_omitted():
+    from fusion_multi_node.server.agent_server import ChatCompletionsRequest
+
+    req = ChatCompletionsRequest(model="m", messages=[])
+    merged = req.contract_extra()
+    assert merged == {}, "None 契约字段不得进入 backend payload"

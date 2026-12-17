@@ -38,7 +38,23 @@ except Exception:
     _VERSION = "0.2.0"
 
 ALLOWED_TASK_TYPES = {"inference", "embedding", "plugin", "model_sync", "pipeline_step", "test"}
-ALLOWED_EXTRA_KEYS = {"temperature", "top_p", "top_k", "repeat_penalty", "seed"}
+ALLOWED_EXTRA_KEYS = {
+    "temperature",
+    "top_p",
+    "top_k",
+    "repeat_penalty",
+    "seed",
+    # #179: contract-v1 passthrough fields (master forwards them via extra; fusion-mlx consumes
+    # the OpenAI fields natively). Non-None first-class request fields merge into this path too.
+    "tools",
+    "tool_choice",
+    "stop",
+    "response_format",
+    "grammar",
+    "grammar_backend",
+    "adapters",
+    "stream_options",
+}
 # P3 pipeline_step fields passed through via extra (model_id/layer_range/hidden_states/input_ids/...).
 # hidden_states is a b64.npy string (upstream /distributed/* activation format).
 PIPELINE_EXTRA_KEYS = {
@@ -180,12 +196,41 @@ class ScheduleRegisterRequest(BaseModel):
 class ChatCompletionsRequest(BaseModel):
     # F3 (#27): OpenAI-compatible chat passthrough body. Forwarded to fusion-mlx /v1/chat/completions,
     # via FusionMLXBackend.chat (429 backoff + api_key Bearer), not through the task pipeline.
+    # #179: contract-v1 field parity with the master proxy — first-class passthrough fields merge
+    # into the backend payload; `extra` stays filtered (internal route, master already rejects
+    # unknown fields explicitly).
     model: str
     messages: list[dict[str, Any]] = []
     temperature: float = 0.7
     max_tokens: int = 4096
     stream: bool = False
+    tools: Any = None
+    tool_choice: Any = None
+    stop: Any = None
+    response_format: Any = None
+    grammar: Any = None
+    grammar_backend: Any = None
+    adapters: Any = None
+    stream_options: Any = None
     extra: dict[str, Any] = {}
+
+    def contract_extra(self) -> dict[str, Any]:
+        # #179: merge filtered extra + non-None contract-v1 fields into one backend kwargs dict.
+        merged = {k: v for k, v in self.extra.items() if k in ALLOWED_EXTRA_KEYS}
+        for field_name in (
+            "tools",
+            "tool_choice",
+            "stop",
+            "response_format",
+            "grammar",
+            "grammar_backend",
+            "adapters",
+            "stream_options",
+        ):
+            value = getattr(self, field_name)
+            if value is not None:
+                merged[field_name] = value
+        return merged
 
 
 class KGLookupRequest(BaseModel):
@@ -576,7 +621,7 @@ class AgentServer:
                 "messages": req.messages,
                 "temperature": req.temperature,
                 "max_tokens": req.max_tokens,
-                **{k: v for k, v in req.extra.items() if k in ALLOWED_EXTRA_KEYS},
+                **req.contract_extra(),
             }
             if req.stream:
                 payload["stream"] = True
@@ -602,7 +647,7 @@ class AgentServer:
                     messages=req.messages,
                     temperature=req.temperature,
                     max_tokens=req.max_tokens,
-                    **{k: v for k, v in req.extra.items() if k in ALLOWED_EXTRA_KEYS},
+                    **req.contract_extra(),
                 )
             except RateLimitExhausted as e:
                 logger.warning(f"chat 透传限流未恢复: {e}")

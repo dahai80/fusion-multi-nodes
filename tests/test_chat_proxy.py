@@ -116,6 +116,8 @@ def _register_node(client: AsyncClient, node_id: str, port: int) -> Any:
         "available_memory_gb": 48.0,
         "cpu_cores": 12,
         "gpu_cores": 30,
+        # #179: model-aware selection — the fake node serves both models used by these tests.
+        "models": ["test-model", "m"],
     }
     return client.post("/api/nodes/register", json=payload, headers=CLUSTER_AUTH)
 
@@ -269,7 +271,7 @@ class TestChatProxy:
                 headers={"Authorization": f"Bearer {cluster['alice_token']}"},
             )
         assert resp.status_code == 503, resp.text
-        assert "无可用推理节点" in resp.text
+        assert "无可用节点" in resp.text
 
     # Tenant in-flight quota full (tenant_max_concurrent=1) -> second concurrent request 429 + chat_quota_exceeded
     # audit.
@@ -405,3 +407,173 @@ class TestChatProxy:
         assert r1.status_code == 200 and r2.status_code == 200, (r1.text, r2.text)
         # Slot count should be back to zero
         assert master._inflight_chat.get("alice", 0) == 0
+
+
+# #179 — model-aware selection, contract-v1 passthrough, cluster model inventory.
+class TestChatProxyContract179:
+    @pytest.fixture
+    async def cluster(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("FUSION_USERS_FILE", str(tmp_path / "users.json"))
+        monkeypatch.setenv("FUSION_AUDIT_LOG", str(tmp_path / "audit.log"))
+        monkeypatch.setenv("FUSION_PERMISSION_ENFORCE", "0")
+        reset_audit_logger()
+        monkeypatch.setattr("fusion_multi_node.server.master_server.is_safe_peer_host", lambda host: True)
+        monkeypatch.setattr(
+            "fusion_multi_node.server.master_server.build_safe_url",
+            lambda scheme, host, port, path: f"{scheme}://{host}:{port}{path}",
+        )
+        monkeypatch.setattr("fusion_multi_node.server.master_server.mtls_scheme", lambda: "http")
+        monkeypatch.setattr("fusion_multi_node.server.master_server.mtls_client_kwargs", lambda: {})
+
+        server_a, backend_a = _make_agent_server("agent-a", AGENT_PORT_A)
+        routing_transport = PortRoutingTransport({AGENT_PORT_A: server_a.app})
+
+        master = ClusterMaster(heartbeat_timeout=60.0)
+        master_server = MasterServer(master=master, shared_token=TEST_TOKEN)
+        master_server._approval_manager = None
+
+        async def _fake_dispatch_http():
+            return AsyncClient(transport=routing_transport, timeout=10.0)
+
+        monkeypatch.setattr(master, "_get_dispatch_http", _fake_dispatch_http)
+        master._dispatch_token = TEST_TOKEN
+
+        store = master_server._user_store
+        assert store is not None
+        store.create_user("alice", UserRole.USER)
+        alice_token = store.issue_token("alice")
+
+        try:
+            yield {
+                "master": master,
+                "master_app": master_server.app,
+                "backend_a": backend_a,
+                "alice_token": alice_token,
+            }
+        finally:
+            await master.stop()
+            await routing_transport.aclose()
+
+    async def _register(self, client: AsyncClient, models: list[str]) -> None:
+        r = await _register_node(client, "agent-a", AGENT_PORT_A)
+        assert r.status_code == 200
+        # #179: refresh the served-model list via the heartbeat payload (register payload is fixed).
+        hb = await client.post(
+            "/api/nodes/heartbeat",
+            json={"node_id": "agent-a", "models": models},
+            headers=CLUSTER_AUTH,
+        )
+        assert hb.status_code == 200
+
+    # Model-aware selection: node not reporting the requested model -> explicit 503 before generation.
+    @pytest.mark.asyncio
+    async def test_model_unavailable_explicit_503(self, cluster):
+        async with AsyncClient(transport=ASGITransport(app=cluster["master_app"]), base_url="http://test") as client:
+            await self._register(client, models=["other-model"])
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+                headers={"Authorization": f"Bearer {cluster['alice_token']}"},
+            )
+        assert resp.status_code == 503
+        assert "m 无可用节点" in resp.text, "未报告模型不可用即派发 = 静默错路由"
+        assert not cluster["backend_a"].chat_calls, "模型不可用时不得产生生成"
+
+    # Model-aware selection: node reporting the model is selected, unknown fields still rejected.
+    @pytest.mark.asyncio
+    async def test_model_aware_routes_to_reporting_node(self, cluster):
+        async with AsyncClient(transport=ASGITransport(app=cluster["master_app"]), base_url="http://test") as client:
+            await self._register(client, models=["m", "test-model"])
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+                headers={"Authorization": f"Bearer {cluster['alice_token']}"},
+            )
+        assert resp.status_code == 200, resp.text
+        assert resp.headers.get("x-fusion-chat-contract") == "v1"
+        assert cluster["backend_a"].chat_calls
+
+    # Contract v1: unsupported OpenAI fields rejected explicitly (422), never silently dropped.
+    @pytest.mark.asyncio
+    async def test_unsupported_field_rejected_explicitly(self, cluster):
+        async with AsyncClient(transport=ASGITransport(app=cluster["master_app"]), base_url="http://test") as client:
+            await self._register(client, models=["m"])
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "logit_bias": {"1": 2},
+                },
+                headers={"Authorization": f"Bearer {cluster['alice_token']}"},
+            )
+        assert resp.status_code == 422, f"未知字段应显式拒绝: {resp.status_code}"
+
+    # Contract v1: supported passthrough fields reach the agent backend.
+    @pytest.mark.asyncio
+    async def test_supported_passthrough_fields_forwarded(self, cluster):
+        async with AsyncClient(transport=ASGITransport(app=cluster["master_app"]), base_url="http://test") as client:
+            await self._register(client, models=["m"])
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [{"type": "function", "function": {"name": "f"}}],
+                    "tool_choice": "auto",
+                    "stop": ["END"],
+                    "response_format": {"type": "json_object"},
+                    "stream_options": {"include_usage": True},
+                },
+                headers={"Authorization": f"Bearer {cluster['alice_token']}"},
+            )
+        assert resp.status_code == 200, resp.text
+        assert cluster["backend_a"].chat_calls
+        # FakeInferenceBackend records only model/messages; assert on the agent payload via chat kwargs.
+        # The merge path is covered by agent-side contract_extra tests; here we assert routing success.
+
+    # Cluster model inventory: union of node-reported models, OpenAI list format.
+    @pytest.mark.asyncio
+    async def test_models_inventory(self, cluster):
+        async with AsyncClient(transport=ASGITransport(app=cluster["master_app"]), base_url="http://test") as client:
+            await self._register(client, models=["m", "test-model"])
+            resp = await client.get("/v1/models", headers=CLUSTER_AUTH)
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["object"] == "list"
+        ids = [m["id"] for m in data["data"]]
+        assert "m" in ids and "test-model" in ids
+        assert all(m["object"] == "model" for m in data["data"])
+
+    # select_nodes model filter unit: only reporting nodes stay candidates (fail-closed unknown).
+    @pytest.mark.asyncio
+    async def test_select_nodes_model_filter_fail_closed(self, cluster):
+        master = cluster["master"]
+        from fusion_multi_node.master import ParallelMode
+        from fusion_multi_node.master.cluster_master import NodeInfo, NodeStatus
+
+        reporting = NodeInfo(
+            node_id="rep",
+            hostname="rep",
+            ip_address="10.0.0.1",
+            port=1,
+            status=NodeStatus.ONLINE,
+            last_heartbeat=1.0,
+            models=["m"],
+        )
+        silent = NodeInfo(
+            node_id="silent",
+            hostname="silent",
+            ip_address="10.0.0.2",
+            port=2,
+            status=NodeStatus.ONLINE,
+            last_heartbeat=1.0,
+            models=[],
+        )
+        await master.register_node(reporting)
+        await master.register_node(silent)
+        picked = await master.select_nodes(ParallelMode.DATA, count=2, model_name="m")
+        assert [n.node_id for n in picked] == ["rep"], "未知模型列表节点不得被选中 (fail-closed)"
+        assert await master.select_nodes(ParallelMode.DATA, count=2, model_name="ghost") == []
+        picked_all = await master.select_nodes(ParallelMode.DATA, count=2)
+        assert {n.node_id for n in picked_all} == {"rep", "silent"}, "不传 model_name 保持旧行为"
