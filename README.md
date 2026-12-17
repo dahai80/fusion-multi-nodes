@@ -1021,6 +1021,13 @@ Default config at `~/.fusion/multi-node/config.json`:
 
 **`session_store.dir`** (#84): storage directory for the shared session store. Empty = env `FUSION_MULTINODE_SESSION_STORE_DIR` > default `~/.fusion/multi-node/session-store`.
 
+**`security.trusted_identity_headers`** (#180, default `false`): trusted identity headers for internal callers of `POST /v1/chat/completions`. The gateway authenticates the external caller and calls the Master with the cluster shared token; to attribute those calls to a tenant quota, it injects `X-Fusion-Tenant: <tenant-id>`. The header is trusted **because the call already holds the cluster shared token** (internal-service auth) — arbitrary client-supplied identity never reaches the Master. Contract:
+
+- `false` (default): cluster-token calls keep unlimited chat quota (backward compatible). User-token calls always attribute to the authenticated user.
+- `true` (strict): cluster-token calls **must** carry a valid `X-Fusion-Tenant` header (safe path-segment value) or are rejected `403` — no accidental quota bypass by internal callers. The per-tenant in-flight slot (`scheduling.tenant_max_concurrent`) is acquired and released on every attributed call, including streaming (release on client disconnect, upstream error, and stream cancellation). Runtime-tunable via `POST /api/v1/config/reload`.
+
+**Chat proxy contract** (#179): `POST /v1/chat/completions` is a versioned request contract (`X-Fusion-Chat-Contract: v1` response header). The supported OpenAI field set is explicit — `messages`, `temperature`, `max_tokens`, `stream`, `tools`, `tool_choice`, `stop`, `response_format`, `grammar`, `grammar_backend`, `adapters`, `stream_options`, plus `extra` for sampling params (`top_p`, `top_k`, ...). Unknown fields are rejected with `422`, never silently dropped. Selection is model-aware: only nodes reporting the requested model (via fusion-mlx `/v1/models`) are candidates — an unreported model returns an explicit `503` model-unavailable response before any generation. `GET /v1/models` exposes the cluster model inventory (OpenAI list format) for gateway `/v1/models` aggregation.
+
 
 ---
 

@@ -1000,6 +1000,13 @@ export FUSION_NODE_TEST_EXEC=1
 
 **端口迁移**：v0.6.5 旧端口（master 9753 / discovery 9754 / agent 9755 / mcp 9756 / fusion_mlx 8000）在配置加载时自动迁移到当前默认值，误设的 `master_host=0.0.0.0` 回退为 `127.0.0.1`；迁移结果写回 `config.json`。`ClusterConfig` 加载用深拷贝，故 `set()` 不污染类级 `DEFAULT_CONFIG`。
 
+**`security.trusted_identity_headers`**（#180，默认 `false`）：内部调用方（fusion-gateway）访问 `POST /v1/chat/completions` 的受信任身份头。网关认证外部调用者后，用集群共享令牌调用 Master，并注入 `X-Fusion-Tenant: <租户ID>` 头做配额归属。该头**因调用已持集群共享令牌而受信任**（内部服务认证）— 客户端自-supplied 身份永远到不了 Master。契约：
+
+- `false`（默认）：集群令牌调用保持无限推理配额（向后兼容）。用户令牌调用始终归属认证用户。
+- `true`（严格）：集群令牌调用**必须**携带合法 `X-Fusion-Tenant` 头（安全路径段值），否则 `403` 拒绝 — 内部调用方无法意外绕过配额。归属调用的在途槽位（`scheduling.tenant_max_concurrent`）在每次请求获取/释放，含流式（客户端断连、上游错误、流取消均正确释放）。可经 `POST /api/v1/config/reload` 热加载。
+
+**chat 代理契约**（#179）：`POST /v1/chat/completions` 为版本化请求契约（响应头 `X-Fusion-Chat-Contract: v1`）。支持的 OpenAI 字段集显式列出 — `messages`、`temperature`、`max_tokens`、`stream`、`tools`、`tool_choice`、`stop`、`response_format`、`grammar`、`grammar_backend`、`adapters`、`stream_options`，及 `extra`（采样参数 `top_p`/`top_k` 等）。未知字段 `422` 显式拒绝，绝不静默丢弃。选择模型感知：仅报告了请求模型的节点（经 fusion-mlx `/v1/models`）为候选 — 未报告模型在生成前显式返回 `503` 模型不可用。`GET /v1/models` 暴露集群模型清单（OpenAI list 格式），供网关 `/v1/models` 聚合。
+
 ---
 
 ## 🧪 测试

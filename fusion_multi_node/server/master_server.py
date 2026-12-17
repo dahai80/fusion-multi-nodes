@@ -572,6 +572,13 @@ class MasterServer:
             # #164: same-machine multi-node clusters — relax the SSRF loopback rejection per config
             # (default off = fail-closed unchanged).
             set_allow_loopback_peers(bool(self._cluster_config.get("security.allow_loopback_peers", False)))
+        # #180: trusted identity headers — cluster-token chat calls must carry X-Fusion-Tenant for
+        # quota attribution (default off = cluster tokens keep unlimited quota, backward compat).
+        self._trusted_identity_headers = (
+            bool(self._cluster_config.get("security.trusted_identity_headers", False))
+            if self._cluster_config is not None
+            else False
+        )
         self._rate_limiter = InMemoryRateLimiter(max_requests=_rl_max, window_seconds=_rl_window)
         self.app.add_middleware(RateLimitMiddleware, limiter=self._rate_limiter)
         self._permission_manager = PermissionManager()
@@ -1886,17 +1893,32 @@ class MasterServer:
         @app.post("/v1/chat/completions")
         async def chat_completions_proxy(req: ChatCompletionsProxyRequest, request: Request):
             user_actor = _enforce_user_rbac(request, "/v1/chat/completions", "POST")
-            # tenant in-flight quota: gates user tokens only (cluster tokens have no tenant, unlimited). 0=unlimited,
+            # #180: quota attribution. User tokens attribute to themselves; cluster tokens (gateway
+            # delegation, fusion-gateway#119) attribute to the X-Fusion-Tenant identity header — but
+            # only when security.trusted_identity_headers is on. The header is trusted BECAUSE the
+            # call already holds the cluster shared token (internal-service auth); arbitrary client
+            # identity never reaches this path. Gate on + missing/invalid header → 403 (no accidental
+            # quota bypass). Gate off → cluster tokens keep unlimited quota (backward compat).
+            quota_user = user_actor
+            if not quota_user and self._trusted_identity_headers:
+                tenant = request.headers.get("x-fusion-tenant", "").strip()
+                if not tenant or not is_safe_path_segment(tenant):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="受信任身份头已启用: 内部推理调用须携带合法 X-Fusion-Tenant 头",
+                    )
+                quota_user = f"tenant:{tenant}"
+            # tenant in-flight quota: gates attributed callers (user tokens / gateway tenants). 0=unlimited,
             # pass through.
-            if user_actor:
-                if not await self.master.acquire_chat_slot(user_actor):
+            if quota_user:
+                if not await self.master.acquire_chat_slot(quota_user):
                     self._audit.log(
-                        actor=user_actor,
+                        actor=quota_user,
                         action="chat_quota_exceeded",
                         path="/v1/chat/completions",
                         method="POST",
                         result="denied",
-                        detail=f"租户在途推理配额满: user={user_actor}",
+                        detail=f"租户在途推理配额满: user={quota_user}",
                     )
                     raise HTTPException(status_code=429, detail="租户推理并发配额已满, 稍后重试")
 
@@ -1963,7 +1985,7 @@ class MasterServer:
                     method="POST",
                     node_id=node.node_id,
                     result="ok",
-                    detail=f"model={req.model} stream={req.stream}",
+                    detail=f"model={req.model} stream={req.stream} quota_user={quota_user or 'unlimited'}",
                 )
                 logger.info(
                     f"chat 代理转发: user={user_actor!r} → node={node.node_id} model={req.model} stream={req.stream}"
@@ -1983,8 +2005,8 @@ class MasterServer:
                             logger.error(f"chat 流式代理失败: {e}")
                             yield b'data: {"error":"internal"}\n\n'
                         finally:
-                            if user_actor:
-                                await self.master.release_chat_slot(user_actor)
+                            if quota_user:
+                                await self.master.release_chat_slot(quota_user)
 
                     stream_released = True  # streaming slot released by _relay, outer finally skips
                     return StreamingResponse(
@@ -2008,8 +2030,8 @@ class MasterServer:
             finally:
                 # non-streaming/errors (incl. 503/502) release the slot; streaming slot already released in _relay
                 # finally (skip to avoid double).
-                if user_actor and not stream_released:
-                    await self.master.release_chat_slot(user_actor)
+                if quota_user and not stream_released:
+                    await self.master.release_chat_slot(quota_user)
 
         # #179: cluster model inventory — OpenAI-format aggregation over nodes' reported model lists.
         # Gateway uses this for /v1/models aggregation and model-aware routing decisions.
@@ -2944,6 +2966,9 @@ class MasterServer:
             _allow_lo = bool(cfg.get("security.allow_loopback_peers", False))
             set_allow_loopback_peers(_allow_lo)
             logger.info(f"#164 配置热加载: allow_loopback_peers={_allow_lo}")
+            # #180: trusted identity headers is runtime-tunable — re-apply on hot reload.
+            self._trusted_identity_headers = bool(cfg.get("security.trusted_identity_headers", False))
+            logger.info(f"#180 配置热加载: trusted_identity_headers={self._trusted_identity_headers}")
             return {
                 "status": "ok",
                 "reloaded": [
@@ -2952,6 +2977,7 @@ class MasterServer:
                     "scheduling.idempotency_ttl_seconds",
                     "drain.long_task_threshold_seconds",
                     "security.allow_loopback_peers",
+                    "security.trusted_identity_headers",
                 ],
                 "restart_required": ["cluster.master_host", "cluster.master_port", "ha_config", "mdns"],
                 "config_path": cfg.config_path,
