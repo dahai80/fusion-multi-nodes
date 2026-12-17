@@ -119,6 +119,9 @@ class NodeInfo:
     # Issue #79 node driver/capability list (agent-reported; select_nodes matches required_capability against tags ∪
     # drivers)
     drivers: list[str] = field(default_factory=list)
+    # #179: models this node can serve (agent reports fusion-mlx /v1/models ids at register + heartbeat).
+    # Empty = unknown (older agent) — model-aware selection treats unknown as not serving (fail-closed).
+    models: list[str] = field(default_factory=list)
     # Issue #82: resident node - overnight resident machine (FUSION_NODE_RESIDENT=1), hosts scheduled tasks + session
     # handoff.
     # Driver list includes "resident"; tasks bind to resident nodes via required_capability="resident".
@@ -911,6 +914,7 @@ class ClusterMaster:
         available_memory_gb: float | None = None,
         active_tasks: int | None = None,
         supervisor_available: bool | None = None,
+        models: list[str] | None = None,
     ) -> bool:
         async with self._nodes_lock:
             node = self.nodes.get(node_id)
@@ -925,6 +929,9 @@ class ClusterMaster:
                 node.active_tasks = active_tasks
             if supervisor_available is not None:
                 node.supervisor_available = supervisor_available
+            if models is not None:
+                # #179: refresh the served-model list on every heartbeat (60s agent-side cache).
+                node.models = list(dict.fromkeys(models))
             if node.status == NodeStatus.OFFLINE:
                 node.status = NodeStatus.ONLINE
                 logger.info(f"节点恢复上线: {node_id}")
@@ -1330,6 +1337,7 @@ class ClusterMaster:
         task_tier: str = "general",
         shard_roles: list[str] | None = None,
         pinned_node_id: str = "",
+        model_name: str = "",
     ) -> list[NodeInfo]:
         candidates = await self.get_online_nodes()
 
@@ -1339,6 +1347,15 @@ class ClusterMaster:
 
         # Issue #63: draining nodes take no new tasks
         candidates = [n for n in candidates if not n.draining]
+
+        # #179: model-aware selection - only nodes reporting the requested model stay candidates.
+        # Fail-closed: nodes with an empty models list are treated as not serving the model, so an
+        # unreported model never silently routes to a node that cannot serve it. Callers that do not
+        # pass model_name keep the legacy behavior.
+        if model_name:
+            candidates = [n for n in candidates if model_name in n.models]
+            if not candidates:
+                logger.warning(f"select_nodes: 无节点可服务模型 {model_name!r} (模型感知过滤后为空)")
 
         # Issue #65: pipeline shard role hard filter - dispatch only to nodes whose role is in pipeline_shard_roles
         if mode == ParallelMode.PIPELINE and shard_roles:
@@ -1552,6 +1569,14 @@ class ClusterMaster:
     # hence an independent counter. Quota reuses per-tenant (_tenant_limit_for, 0=unlimited). Pure counting under lock,
     # no await, safe.
     #
+    # #179: cluster model inventory — union of models reported by all known nodes (online or not;
+    # callers filter by availability as needed). Used by the master /v1/models aggregation endpoint.
+    def cluster_models(self) -> list[str]:
+        models: set[str] = set()
+        for node in self.nodes.values():
+            models.update(node.models)
+        return sorted(models)
+
     async def acquire_chat_slot(self, user: str) -> bool:
         limit = self._tenant_limit_for(user)
         if limit == 0:

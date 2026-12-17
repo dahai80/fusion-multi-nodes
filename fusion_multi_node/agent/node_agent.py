@@ -241,6 +241,15 @@ class FusionMLXBackend(InferenceBackend):
         resp.raise_for_status()
         return resp.json()
 
+    async def list_models(self) -> list[str]:
+        # #179: served-model list for model-aware selection. /v1/models must carry api_key Bearer —
+        # fusion-mlx with auth enabled always 401s without it (issue #60).
+        client = await self._get_client()
+        resp = await client.get(f"{self._base_url}/v1/models", timeout=3.0, headers=self._dist_headers())
+        resp.raise_for_status()
+        data = resp.json()
+        return [m.get("id", "") for m in data.get("data", []) if m.get("id")]
+
     async def health(self) -> bool:
         try:
             client = await self._get_client()
@@ -380,6 +389,10 @@ class NodeAgent:
         # P1-14: auto-increment sequence for anonymous ids on direct calls without task_id
         # (avoids anonymous tasks colliding in _running_task_handles).
         self._anon_task_seq = 0
+        # #179: cached served-model list (fusion-mlx /v1/models), refreshed at most every 60s —
+        # heartbeat every 3s must not hammer the local backend.
+        self._models_cache: list[str] = []
+        self._models_fetched_at: float = 0.0
         # #72: last accepted fencing token — rejects stale-master dispatches with lower tokens (partition-heal).
         # 0 = never elected (single master/active-active), never rejects (backward compatible).
         # #143 companion: persist the token to agent_state.json — an agent restart must not
@@ -721,10 +734,32 @@ class NodeAgent:
     # LoadRouter's queue dimension gets true visibility of concurrent load instead of a constant 0.
     # Static hardware info is reported once at startup by report_hardware.
     #
+    # #179: served-model list for model-aware selection, cached 60s. Backends without list_models
+    # (mock/custom InferenceBackend) report an empty list — model-aware routing treats unknown as
+    # not serving (fail-closed), and a failing backend probe retries after the cache window.
+    async def _served_models(self) -> list[str]:
+        backend = getattr(self, "_backend", None)
+        if not hasattr(backend, "list_models"):
+            return []
+        now = time.time()
+        if now - self._models_fetched_at < 60.0:
+            return self._models_cache
+        try:
+            self._models_cache = await backend.list_models()
+            self._models_fetched_at = now
+        except Exception as e:
+            self._models_fetched_at = now
+            # INFO not WARNING: model-list absence is fail-closed at selection time; WARNING here
+            # would spam the steady-heartbeat-failure path (and its quiet-failure assertions).
+            logger.info(f"#179 获取模型列表失败 (60s 后重试): {type(e).__name__}: {e}")
+        return self._models_cache
+
     async def send_heartbeat(self) -> bool:
         load = await self._collect_dynamic_load()
         # #73: periodically probe fusion-sv availability, heartbeat reports supervisor_available.
         await self._refresh_supervisor_available()
+        # #179: served-model list (60s cache) rides the heartbeat for model-aware selection.
+        served_models = await self._served_models()
         try:
             client = await self._get_http_client(5.0)
             resp = await client.post(
@@ -735,6 +770,7 @@ class NodeAgent:
                     "available_memory_gb": load["available_memory_gb"],
                     "active_tasks": load["active_tasks"],
                     "supervisor_available": self._supervisor_available,
+                    "models": served_models,
                 },
             )
             ok = resp.status_code == 200
@@ -799,6 +835,9 @@ class NodeAgent:
         # P1-10: collect_hardware_info already moves system_profiler/ipconfig (up to 5s)
         # off the event loop via to_thread (audit §4.5); collect_hardware_info itself is async.
         info = await self.collect_hardware_info()
+        # #179: served-model list rides the registration payload too (selection works before the
+        # first heartbeat arrives).
+        served_models = await self._served_models()
         try:
             client = await self._get_http_client(5.0)
             resp = await client.post(
@@ -823,6 +862,7 @@ class NodeAgent:
                     "drivers": self.config.drivers,
                     # #82: resident node declaration — archived in master NodeInfo.resident + shown on /api/nodes.
                     "resident": self.config.resident,
+                    "models": served_models,
                     "active_tasks": 0,
                     "max_tasks": self.config.max_tasks,
                 },

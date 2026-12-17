@@ -281,6 +281,8 @@ _USER_PATH_PERMISSION_MAP: dict[tuple[str, str], str] = {
     ("GET", "/api/v1/kv/find"): "kv:read",
     # Inference proxy
     ("POST", "/v1/chat/completions"): "chat:complete",
+    # #179: cluster model inventory (gateway /v1/models aggregation) — read-only, VIEWER-readable.
+    ("GET", "/v1/models"): "task:list",
     # User management (ADMIN only)
     ("POST", "/api/v1/users"): "user:manage",
     ("GET", "/api/v1/users"): "user:manage",
