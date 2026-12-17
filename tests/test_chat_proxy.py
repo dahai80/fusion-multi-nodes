@@ -577,3 +577,87 @@ class TestChatProxyContract179:
         assert await master.select_nodes(ParallelMode.DATA, count=2, model_name="ghost") == []
         picked_all = await master.select_nodes(ParallelMode.DATA, count=2)
         assert {n.node_id for n in picked_all} == {"rep", "silent"}, "不传 model_name 保持旧行为"
+
+
+# #180 — gateway-originated quota attribution via the X-Fusion-Tenant trusted identity header.
+class TestChatProxyTenantQuota180:
+    def _master_server(self, monkeypatch, tmp_path, trusted: bool):
+        from fusion_multi_node.config.config import ClusterConfig
+        from fusion_multi_node.server.master_server import MasterServer
+
+        cfg = ClusterConfig()
+        cfg.set("security.trusted_identity_headers", trusted)
+        master = ClusterMaster(heartbeat_timeout=60.0)
+        master.configure_scheduling(1)
+        server = MasterServer(master=master, shared_token=TEST_TOKEN, config=cfg)
+        server._approval_manager = None
+        return server
+
+    @pytest.fixture
+    async def env(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("FUSION_USERS_FILE", str(tmp_path / "users.json"))
+        monkeypatch.setenv("FUSION_AUDIT_LOG", str(tmp_path / "audit.log"))
+        monkeypatch.setenv("FUSION_PERMISSION_ENFORCE", "0")
+        reset_audit_logger()
+        yield {}
+
+    # Gate off (default): cluster token without header keeps unlimited quota — backward compat.
+    @pytest.mark.asyncio
+    async def test_gate_off_cluster_token_unlimited(self, env, tmp_path, monkeypatch):
+        server = self._master_server(monkeypatch, tmp_path, trusted=False)
+        async with AsyncClient(transport=ASGITransport(app=server.app), base_url="http://test") as client:
+            for _ in range(5):
+                r = await client.post(
+                    "/v1/chat/completions",
+                    json={"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+                    headers=CLUSTER_AUTH,
+                )
+                assert r.status_code == 503, "无节点注册, 走到模型选择即 503 (非配额 429)"
+        assert await server.master.acquire_chat_slot("probe") is True
+
+    # Gate on + valid header: quota attributed to tenant:<id> — over limit → 429. The route releases
+    # the slot in finally on error paths, so pre-acquire the slot to observe enforcement.
+    @pytest.mark.asyncio
+    async def test_gate_on_header_attributed_and_enforced(self, env, tmp_path, monkeypatch):
+        server = self._master_server(monkeypatch, tmp_path, trusted=True)
+        headers = {**CLUSTER_AUTH, "X-Fusion-Tenant": "acme"}
+        assert await server.master.acquire_chat_slot("tenant:acme") is True
+        r = await client_post_chat(server, headers)
+        assert r.status_code == 429, f"租户在途配额满应 429: {r.status_code} {r.text[:120]}"
+        await server.master.release_chat_slot("tenant:acme")
+        r2 = await client_post_chat(server, headers)
+        assert r2.status_code == 503, "释放后配额不再拦截 (503 = 无节点, 非 429)"
+
+    # Gate on + missing header → 403 (no accidental quota bypass).
+    @pytest.mark.asyncio
+    async def test_gate_on_missing_header_rejected(self, env, tmp_path, monkeypatch):
+        server = self._master_server(monkeypatch, tmp_path, trusted=True)
+        async with AsyncClient(transport=ASGITransport(app=server.app), base_url="http://test") as client:
+            r = await client.post(
+                "/v1/chat/completions",
+                json={"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+                headers=CLUSTER_AUTH,
+            )
+        assert r.status_code == 403, f"受信任身份头开启后, 缺头内部调用必须拒绝: {r.status_code}"
+
+    # Gate on + invalid header value → 403.
+    @pytest.mark.asyncio
+    async def test_gate_on_invalid_header_rejected(self, env, tmp_path, monkeypatch):
+        server = self._master_server(monkeypatch, tmp_path, trusted=True)
+        headers = {**CLUSTER_AUTH, "X-Fusion-Tenant": "../evil"}
+        async with AsyncClient(transport=ASGITransport(app=server.app), base_url="http://test") as client:
+            r = await client.post(
+                "/v1/chat/completions",
+                json={"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+                headers=headers,
+            )
+        assert r.status_code == 403
+
+
+async def client_post_chat(server: Any, headers: dict[str, str]) -> Response:
+    async with AsyncClient(transport=ASGITransport(app=server.app), base_url="http://test") as client:
+        return await client.post(
+            "/v1/chat/completions",
+            json={"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+            headers=headers,
+        )

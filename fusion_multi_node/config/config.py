@@ -94,6 +94,8 @@ _FIELD_VALIDATORS: dict[str, Any] = {
     "security.agent_rate_limit_window_seconds": _validate_nonneg_float,
     # #164: loopback-peer allowance for same-machine clusters (see utils.auth)
     "security.allow_loopback_peers": _validate_bool,
+    # #180: trusted identity headers for internal callers (gateway quota attribution)
+    "security.trusted_identity_headers": _validate_bool,
     "security.mtls.enabled": _validate_bool,
     "security.mtls.ca_cert": _validate_str,
     "security.mtls.node_cert": _validate_str,
@@ -231,6 +233,11 @@ class ClusterConfig:
             # guard — needed for same-machine multi-node clusters where all nodes register on
             # 127.0.0.1. Default off (fail-closed unchanged).
             "allow_loopback_peers": False,
+            # #180: trust the X-Fusion-Tenant identity header on cluster-token calls to
+            # /v1/chat/completions for per-tenant quota attribution. Default off — cluster-token
+            # calls keep unlimited quota (backward compat). ON = strict: internal chat calls must
+            # carry a valid X-Fusion-Tenant or are rejected 403 (no accidental quota bypass).
+            "trusted_identity_headers": False,
             # v0.14.0 item 4: mTLS node mutual-trust config section (default off; enterprise production must enable
             # explicitly).
             # At startup mtls.configure_from_config() writes this section back to env (env-first for backward compat
