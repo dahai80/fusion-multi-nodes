@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.26
+version: 0.20.27
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,16 +23,25 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.26-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.27-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1660%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1672%20passed-brightgreen" alt="Tests">
 </p>
 
-> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.26。
+> 本文件是 fusion-multi-node 的中文 README，镜像英文 `README.md`，版本 v0.20.27。
 
 ---
+
+> **🔧 v0.20.27（2026-12-17）— chat 代理：模型感知选择 + 契约 v1 + 网关租户配额（#179/#180）**
+>
+> chat 代理升级为版本化契约（响应头 `X-Fusion-Chat-Contract: v1`）：不支持的 OpenAI 字段 `422`
+> 显式拒绝，支持的透传字段（`tools`/`tool_choice`/`stop`/`response_format`/`stream_options` 等）
+> 直达 fusion-mlx。选择模型感知 — agent 在注册/心跳上报可服务模型，仅报告节点为候选，未报告
+> 模型在生成前显式 `503`。`GET /v1/models` 暴露集群模型清单。新增 `security.trusted_identity_headers`
+> 门控：网关调用（集群令牌 + `X-Fusion-Tenant` 头）归属租户配额，严格模式缺头 `403`。1672 项
+> 测试通过，ruff 无告警。详见 [CHANGELOG](docs/CHANGELOG.md)。
 
 > **🔧 v0.20.26（2026-12-04）— 待派发队列自愈重驱：节点恢复后 requeue 任务可派发（#176）**
 >
