@@ -7,8 +7,8 @@ doc_type: changelog
 title: {zh: "fusion-multi-node 完整更新日志", en: "fusion-multi-node Full Changelog"}
 audience: engineer
 status: draft
-version: 0.20.26
-updated: 2026-12-04
+version: 0.20.27
+updated: 2026-12-17
 owner: "@dahai"
 source_of_truth:
   - docs/CHANGELOG.md
@@ -20,6 +20,28 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.20.27] - 2026-12-17 — Chat proxy: model-aware selection, contract v1, gateway tenant quotas (#179/#180)
+
+### Added
+- **#179 model-aware chat selection** — agents report their served models (fusion-mlx `/v1/models`,
+  60s cache) at register + heartbeat into `NodeInfo.models`; `select_nodes(model_name=)` filters to
+  reporting nodes (fail-closed: unknown list = not serving). `POST /v1/chat/completions` returns an
+  explicit `503` model-unavailable response before any generation when no node can serve the model.
+- **#179 versioned request contract** — `ChatCompletionsProxyRequest` sets `extra="forbid"`:
+  unsupported OpenAI fields are rejected `422`, never silently dropped. Supported passthrough fields
+  (`tools`/`tool_choice`/`stop`/`response_format`/`grammar`/`grammar_backend`/`adapters`/
+  `stream_options`) are first-class and forwarded through the agent to fusion-mlx. Response header
+  `X-Fusion-Chat-Contract: v1`; new fields bump the version.
+- **#179 cluster model inventory** — `GET /v1/models` aggregates node-reported models in OpenAI list
+  format (user-RBAC read via `task:list`) for gateway `/v1/models` aggregation.
+- **#180 gateway tenant quotas** — new `security.trusted_identity_headers` gate (default off =
+  backward-compatible unlimited cluster-token quota). On = strict: cluster-token chat calls must
+  carry a valid `X-Fusion-Tenant` header (safe path-segment value) or are rejected `403` — internal
+  callers cannot accidentally bypass per-tenant in-flight quotas. Attributed calls
+  (`tenant:<id>`) acquire/release the slot on non-streaming, streaming, client disconnect, upstream
+  error, and stream cancellation. Hot-reloadable via `/api/v1/config/reload`; contract documented in
+  README.md / README_CN.md. 1672 tests, ruff clean.
 
 ## [0.20.26] - 2026-12-04 — Pending-queue redrive: requeued tasks dispatch after nodes recover (#176)
 

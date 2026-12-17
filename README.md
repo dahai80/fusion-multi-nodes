@@ -7,7 +7,7 @@ doc_type: readme
 title: {zh: "fusion-multi-node — 分布式 Apple Silicon MLX 集群调度核心", en: "fusion-multi-node — Distributed Apple Silicon MLX Cluster Scheduling Core"}
 audience: engineer
 status: draft
-version: 0.20.26
+version: 0.20.27
 updated: 2026-11-09
 owner: "@dahai"
 source_of_truth:
@@ -23,11 +23,11 @@ source_of_truth:
 </div>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.20.26-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.20.27-blue" alt="Version">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-brightgreen" alt="macOS">
   <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
-  <img src="https://img.shields.io/badge/tests-1660%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-1672%20passed-brightgreen" alt="Tests">
 </p>
 
 ---
@@ -46,6 +46,17 @@ source_of_truth:
 > plus token/config provenance logging for faster diagnosis (#130); `start.sh`
 > accepts `FUSION_MULTINODE_ROLE` (legacy `ROLE` still works, #127).
 > 1584 tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
+
+> **🔧 v0.20.27 (2026-12-17) — Chat proxy: model-aware selection, contract v1, gateway tenant quotas (#179/#180)**
+>
+> The chat proxy is now a versioned contract (`X-Fusion-Chat-Contract: v1`): unsupported OpenAI
+> fields are rejected 422 explicitly, supported passthrough fields (`tools`/`tool_choice`/`stop`/
+> `response_format`/`stream_options`/...) reach fusion-mlx. Selection is model-aware — agents report
+> served models at register/heartbeat, only reporting nodes are candidates, an unreported model
+> returns explicit 503 before generation. `GET /v1/models` exposes the cluster inventory. New
+> `security.trusted_identity_headers` gate attributes gateway-originated calls (cluster token +
+> `X-Fusion-Tenant` header) to per-tenant quotas; missing header rejected 403 when strict. 1672
+> tests, ruff clean. See [CHANGELOG](docs/CHANGELOG.md).
 
 > **🔧 v0.20.26 (2026-12-04) — Pending-queue redrive: requeued tasks dispatch after nodes recover (#176)**
 >
